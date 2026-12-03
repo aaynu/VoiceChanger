@@ -863,3 +863,33 @@ def test_pitch_and_formant_smoothing_do_not_depend_on_the_block_size():
     assert np.allclose(states[128][0], states[256][0], rtol=1e-4)
     # the first analyses see a half-empty window (different at each hop); compare once that start-up has died away
     assert np.allclose(states[128][1][5:], states[256][1][5:], atol=2e-3)
+
+
+
+def test_chain_lets_the_reverb_fade_out_and_clear_when_a_preset_turns_it_off():
+    """The chain skipped the reverb whenever the mix was 0, so the reverb never saw the switch-off: no fade-out, and
+    the lines kept the old tail, which replayed as a ghost echo (about -18 dBFS) when a reverb preset came back."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    wet, dry = eng.VoiceParameters(reverb_mix=0.4, **base), eng.VoiceParameters(**base)
+    rng = np.random.default_rng(0)
+    silence = lambda: np.zeros(256, np.float32)
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(wet)
+    for _ in range(20):  # talking with reverb
+        chain.process_block((0.2 * rng.standard_normal(256)).astype(np.float32))
+    chain.update_parameters(dry)  # a preset without reverb
+    chain.process_block(silence())
+    assert not chain.reverb._idle  # one block fading the tail out ...
+    chain.process_block(silence())
+    assert chain.reverb._idle  # ... then cleared
+    for _ in range(60):
+        chain.process_block(silence())
+    chain.update_parameters(wet)  # back to the reverb preset, still quiet: nothing old comes out
+    for _ in range(4):
+        assert np.abs(chain.process_block(silence())).max() < 1e-6
+    # the AI voice skips the preset effects: the reverb is cleared at once, so the switch back cannot replay it either
+    for _ in range(20):
+        chain.process_block((0.2 * rng.standard_normal(256)).astype(np.float32))
+    assert any(buf.any() for buf in chain.reverb.comb_bufs)
+    chain.process_block(silence(), use_onnx=True)
+    assert chain.reverb._idle and not any(buf.any() for buf in chain.reverb.comb_bufs)

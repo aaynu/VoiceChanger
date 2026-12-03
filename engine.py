@@ -1065,13 +1065,21 @@ class VectorizedDarkReverb:
         self._write_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
 
     def reset(self) -> None:
-        """Empties the comb lines and their damping state (no allocation)."""
+        """Empties the comb lines and their damping state (no allocation); the next mix ramps in from zero."""
         for buf in self.comb_bufs:
             buf.fill(0.0)
         for zi in self._damp_zis:
             zi.fill(0.0)
         for i in range(len(self.comb_idxs)):
             self.comb_idxs[i] = 0
+        self._last_mix = 0.0
+        self._idle = True
+
+    def go_idle(self) -> None:
+        """Off at once, without the fade-out (for when its input has gone elsewhere): clears the lines the first time
+        it is called, then costs nothing."""
+        if not self._idle:
+            self.reset()
 
     def process_into(self, x: np.ndarray, mix: float) -> None:
         target = mix if mix > 0.01 else 0.0
@@ -1079,9 +1087,7 @@ class VectorizedDarkReverb:
         if target == 0.0 and prev == 0.0:
             # Off: the comb lines stop running, so they would keep the tail of whatever was said when reverb was last
             # on (minutes ago, maybe) and replay it as a ghost echo the moment a reverb preset comes back
-            if not self._idle:
-                self.reset()
-                self._idle = True
+            self.go_idle()
             return
         # A mix change (preset switch, slider) ramps over this block; switching reverb off fades it out over one
         # block before the lines go idle, instead of cutting the tail and the dry level in one step
@@ -2390,6 +2396,7 @@ class RealTimeDSPChain:
             # the preset effects are skipped while the AI voice runs; keep their input history current for the switch back
             self.human_shifter.process_into(x, 0.0)
             self.formant_engine.process_into(x, 0.0, 0.0)
+            self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
             if self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
@@ -2488,8 +2495,10 @@ class RealTimeDSPChain:
                 self._drive_norm_applied = snap.drive_norm if drive_on else 1.0
 
             # 4e. Vectorized Schroeder Dark Reverb (Direct _linear_filter damping)
-            if p.reverb_mix > 0.01:
-                self.reverb.process_into(x, p.reverb_mix)
+            # Called at every mix, 0 included: a preset without reverb must reach it so it can fade its tail out over
+            # one block and clear its lines. Skipping it froze the old tail, which replayed as a ghost echo (about
+            # -18 dBFS) the moment a reverb preset came back. While off and cleared the call returns at once.
+            self.reverb.process_into(x, p.reverb_mix)
 
         # 9. Output Gain & Soft-Knee Limiter (-1.0 dBFS Ceiling = 0.891)
         ceiling = np.float32(0.891)
