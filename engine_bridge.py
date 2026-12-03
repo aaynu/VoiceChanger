@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import math
 import re
 import shutil
 import threading
@@ -591,7 +592,11 @@ class EngineBridge(QObject):
         """Slider moves arrive far faster than filters should be redesigned, so they are coalesced."""
         if name not in PARAM_NAMES:
             return
-        self._pending[name] = float(value)
+        value = float(value)
+        if not math.isfinite(value):  # a NaN would pass straight into the filter designs and the audio callback
+            return
+        lo, hi = eng.PARAM_RANGES.get(name, (-math.inf, math.inf))
+        self._pending[name] = min(max(value, lo), hi)  # the bridge is the door to the engine: enforce the slider range
         if not self._flush_timer.isActive():
             self._flush_timer.start()
 
@@ -689,7 +694,9 @@ class EngineBridge(QObject):
 
     @pyqtSlot(float)
     def set_monitor_volume(self, volume: float) -> None:
-        self.config.monitor_volume = min(max(float(volume), 0.0), 1.0)
+        volume = float(volume)
+        if math.isfinite(volume):  # min/max let NaN through, and it would reach the headphones as the monitor gain
+            self.config.monitor_volume = min(max(volume, 0.0), 1.0)
 
     # ======================================================================================================
     # the player's own presets (a JSON library next to the profile) and preset files

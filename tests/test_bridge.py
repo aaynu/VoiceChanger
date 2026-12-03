@@ -119,8 +119,11 @@ def test_presets_and_sliders(bridge, seed):
     for v in values:
         bridge.call("set_param", key, float(v))
     bridge.call("set_param", "not_a_param", 1.0)
+    bridge.call("set_param", key, float("nan"))  # ignored
     assert pump(lambda: abs(getattr(bridge.obj.engine.dsp._snapshot.params, key) - values[-1]) < 1e-9)
     assert abs(getattr(bridge.obj.config.current_params, key) - values[-1]) < 1e-9
+    bridge.call("set_param", key, hi + 1000.0)  # out of range: clamped to the slider's end
+    assert pump(lambda: getattr(bridge.obj.engine.dsp._snapshot.params, key) == hi)
     bridge.call("reset_to_preset")
     assert pump(lambda: bridge.obj.engine.dsp._snapshot.params == eng.TACTICAL_PRESETS[name])
     bridge.call("apply_preset", "No Such Preset")
@@ -350,6 +353,9 @@ def test_flags_and_telemetry(bridge):
     bridge.call("set_flag", "nonsense", True)
     bridge.call("set_monitor_volume", 7.0)
     assert pump(lambda: bridge.obj.config.monitor_volume == 1.0)
+    bridge.call("set_monitor_volume", float("nan"))
+    pump(timeout=0.05)
+    assert bridge.obj.config.monitor_volume == 1.0
     assert bridge.obj._telemetry_timer.interval() == 100  # Lite mode: 10 Hz meters
     status = bridge.wait("status_updated", where=lambda s: s["tag"] == "MUTED")
     assert set(status) >= {"running", "in_db", "out_db", "dsp_ms", "load", "roundtrip_ms", "xruns"}
