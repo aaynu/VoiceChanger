@@ -584,6 +584,26 @@ def test_mute_fades_instead_of_cutting(fake_sd):
     manager.stop_engine()
 
 
+def test_nothing_said_before_a_mute_replays_after_it(fake_sd):
+    """While muted the effects stopped running, so the pitch shifter's delay line and the reverb kept the last syllable
+    before the mute and played it again (pitched, 0.15 peak here) the moment the mic came back."""
+    manager, stream, _ = started_engine(fake_sd, current_params=eng.preset_parameters("Deep Shadow (Omen)"))
+    k = np.arange(256)
+    talk = lambda i: np.stack([(0.2 * np.sin(2 * np.pi * 140 * (k + 256 * i) / 48000)).astype(np.float32)] * 2, axis=1)
+    for i in range(40):  # talking
+        stream.run_block(talk(i))
+    manager.config.mic_muted = True
+    for i in range(40, 100):  # muted (the first block fades out), still talking: the mic must not reach anything
+        out = stream.run_block(talk(i))
+        assert i == 40 or not out.any()
+    manager.config.mic_muted = False  # the mic comes back, quiet: nothing from before (or during) the mute comes out
+    silence = np.zeros((256, 2), np.float32)
+    for _ in range(6):
+        assert np.abs(stream.run_block(silence)).max() < 1e-3
+    assert not manager._silence.any()
+    manager.stop_engine()
+
+
 def test_bypass_toggle_crossfades(fake_sd):
     """The bypass hotkey switched between the processed and the raw voice mid-waveform; it now crossfades over one
     block (the raw voice can be much louder: it skips the limiter). A second engine that never bypasses gives the

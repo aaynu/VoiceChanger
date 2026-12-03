@@ -2601,6 +2601,7 @@ class AudioEngineManager:
         self._fade_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
         self._fade_gain = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_out = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._silence = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # what the effects hear while muted (never written)
         self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
         self._mic_layout_votes: int = 0  # consecutive blocks that asked for another layout
 
@@ -2730,6 +2731,17 @@ class AudioEngineManager:
         if muted and self._mute_gain == 0.0:  # fully muted (the fade-out already ran)
             outdata.fill(0.0)
             self.latest_out_db = -80.0
+            if not self.config.enable_onnx:
+                # The preset effects hear silence while muted, so their delay lines, reverb and filters settle as if
+                # the player had stopped talking. Left frozen, they replayed the last syllable before the mute (pitched,
+                # up to about -17 dBFS) the moment the mic came back. The mic itself never reaches them while muted. (The AI
+                # voice is left alone: it drops whatever was queued before a pause by itself.)
+                try:
+                    self.dsp.process_block(self._silence[:frames], use_onnx=False)
+                except Exception as exc:
+                    self.callback_errors += 1
+                    if self.callback_errors == 1:
+                        self.last_callback_error = f"{type(exc).__name__}: {exc}"
             dsp_ms = (time.perf_counter() - t0) * 1000.0
             self.latest_dsp_ms = dsp_ms
             if dsp_ms > self.peak_dsp_ms:
