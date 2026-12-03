@@ -358,3 +358,41 @@ def test_a_stopped_worker_never_writes_into_the_new_workers_ring(onnx_models):
     finally:
         gate.set()
         streamer.unload()
+
+
+def test_worker_drops_a_backlog_instead_of_building_latency(onnx_models):
+    """When inference stalls (GPU hiccup) the microphone keeps arriving. Once more than four hops are queued the worker
+    must jump to the newest audio, not convert the whole backlog and stay seconds behind for the rest of the match."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    real_convert = streamer._convert
+    gate, entered = threading.Event(), threading.Event()
+    calls = {"n": 0}
+
+    def stalling_convert(chunk, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            gate.wait(2.0)
+        return real_convert(chunk, **kwargs)
+
+    streamer._convert = stalling_convert
+    hop, chunk = eng.ONNXVoiceStreamer.HOP_SAMPLES, eng.ONNXVoiceStreamer.CHUNK_SAMPLES
+    voice = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(48000 * 2) / 48000)).astype(np.float32)
+    try:
+        streamer.process_into(voice[:chunk].copy())
+        assert entered.wait(2.0)
+        for i in range(chunk, len(voice) - 256, 256):  # ~1.8 s more arrives while the worker is stuck
+            streamer.process_into(voice[i : i + 256].copy())
+        assert streamer._in_ring.available_read() > hop * 4
+        gate.set()
+        deadline = time.time() + 3.0
+        while streamer._in_ring.available_read() >= chunk and time.time() < deadline:
+            time.sleep(0.01)
+        # the backlog went in one jump: one or two chunks were converted after the stall, not the ~11 queued
+        assert streamer._in_ring.available_read() < chunk
+        assert calls["n"] <= 4
+        assert streamer.error_count == 0, streamer.last_error
+    finally:
+        gate.set()
+        streamer.unload()
