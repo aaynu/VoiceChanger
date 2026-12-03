@@ -1431,9 +1431,12 @@ class ONNXVoiceStreamer:
 
         # Shape sibilant brightness slightly for target vocal tract (brighter for female shift, darker for deep shift)
         if self.current_pitch_semitones > 1.5 and n > 1:
-            raw_hf = np.empty_like(raw_hf)
-            raw_hf[0] = 0.0
-            raw_hf[1:] = raw_hf[1:] - 0.35 * raw_hf[:-1]
+            # First-order pre-emphasis computed from the filtered band (not from a fresh np.empty_like buffer, which
+            # injected uninitialised memory - NaN / 1e38 bursts - into every upward-shifted chunk)
+            emphasized = np.empty_like(raw_hf)
+            emphasized[0] = raw_hf[0]
+            emphasized[1:] = raw_hf[1:] - 0.35 * raw_hf[:-1]
+            raw_hf = emphasized
 
         # Compute per-frame (18 x 480 samples = 10 ms) unvoiced consonant blend mask
         frame_len = 480

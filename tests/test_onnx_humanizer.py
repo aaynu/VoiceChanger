@@ -54,3 +54,22 @@ def test_unvoiced_sibilant_preserved_and_callback_realtime(onnx_models):
 
     assert np.percentile(timings, 99) < 5.33
     dsp.onnx_streamer.unload()
+
+
+def test_upward_shift_sibilant_bypass_stays_finite_and_tracks_the_input():
+    """The upward-shift pre-emphasis once ran on a fresh np.empty_like buffer, so uninitialised memory (NaN, 1e38)
+    was mixed into every chunk shifted up by more than 1.5 semitones."""
+    rng = np.random.default_rng(7)
+    streamer = eng.ONNXVoiceStreamer(sample_rate=48000)
+    n = streamer.CHUNK_SAMPLES
+    for semis in (0.0, 4.0, 9.0):
+        streamer._reset_stream_state()
+        streamer.set_pitch(semis)
+        for _ in range(20):
+            noise = (0.05 * rng.standard_normal(n)).astype(np.float32)  # sibilant-like burst, unvoiced
+            synth = np.zeros(n, np.float32)
+            out = streamer._apply_bio_acoustics(synth, noise, np.ones((1, 18), np.int64), 0.05)
+            assert np.all(np.isfinite(out))
+            assert np.abs(out).max() < 1.0
+            # with a silent generator, all that comes out is the bypassed raw high band: it must be correlated with it
+            assert np.abs(out).max() > 1e-3
