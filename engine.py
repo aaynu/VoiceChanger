@@ -1049,6 +1049,9 @@ class VectorizedDarkReverb:
         self._damp_sos = np.array([[1.0 - damp, 0.0, 0.0, 1.0, -damp, 0.0]], dtype=np.float32)
         self._damp_zis = [np.zeros((1, 1, 2), dtype=np.float32) for _ in range(3)]
         self._idle = True  # comb lines are empty (reverb off since they were cleared)
+        self._last_mix = 0.0  # the mix the last block ended on
+        self._ramp_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
+        self._mix_ramp = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._feedback = np.float32(0.62)
 
         # Pre-allocated scratch buffers
@@ -1067,22 +1070,30 @@ class VectorizedDarkReverb:
             self.comb_idxs[i] = 0
 
     def process_into(self, x: np.ndarray, mix: float) -> None:
-        if mix <= 0.01:
+        target = mix if mix > 0.01 else 0.0
+        prev = self._last_mix
+        if target == 0.0 and prev == 0.0:
             # Off: the comb lines stop running, so they would keep the tail of whatever was said when reverb was last
             # on (minutes ago, maybe) and replay it as a ghost echo the moment a reverb preset comes back
             if not self._idle:
                 self.reset()
                 self._idle = True
             return
+        # A mix change (preset switch, slider) ramps over this block; switching reverb off fades it out over one
+        # block before the lines go idle, instead of cutting the tail and the dry level in one step
         self._idle = False
+        self._last_mix = target
         n = len(x)
         if n <= self._max_piece:
-            self._process_piece(x, mix)
+            self._process_piece(x, prev, target)
             return
         for start in range(0, n, self._max_piece):
-            self._process_piece(x[start : start + self._max_piece], mix)
+            end = min(n, start + self._max_piece)
+            self._process_piece(
+                x[start:end], prev + (target - prev) * start / n, prev + (target - prev) * end / n
+            )
 
-    def _process_piece(self, x: np.ndarray, mix: float) -> None:
+    def _process_piece(self, x: np.ndarray, mix: float, mix_end: Optional[float] = None) -> None:
         n = len(x)
         wet = self._wet[:n]
         delayed = self._delayed[:n]
@@ -1127,7 +1138,13 @@ class VectorizedDarkReverb:
         # In-place wet/dry blend: x = x + mix * (0.33 * wet - x)
         np.multiply(wet, 0.33, out=wet)
         np.subtract(wet, x, out=wet)
-        np.multiply(wet, mix, out=wet)
+        if mix_end is None or mix_end == mix:
+            np.multiply(wet, mix, out=wet)
+        else:
+            ramp = self._mix_ramp[:n]
+            np.multiply(self._ramp_steps[:n], (mix_end - mix) / n, out=ramp)
+            np.add(ramp, mix, out=ramp)
+            np.multiply(wet, ramp, out=wet)
         np.add(x, wet, out=x)
 
 

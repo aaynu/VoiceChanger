@@ -329,6 +329,8 @@ def test_reverb_any_block_size_up_to_max(seed):
     x = (rng.standard_normal(4096) * 0.3).astype(np.float32)
     big = int(rng.choice([1117, 1500, 2048]))
     a, b = eng.VectorizedDarkReverb(SR), eng.VectorizedDarkReverb(SR)
+    for rv in (a, b):  # reverb already on (switching it on ramps the mix over the first block)
+        rv.process_into(np.zeros(64, np.float32), 0.3)
     ya, yb = x.copy(), x.copy()
     for i in range(0, 4096, big):
         a.process_into(ya[i : i + big], 0.3)
@@ -532,6 +534,7 @@ def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
     rng = np.random.default_rng(seed)
     n = int(rng.choice([128, 256, 512, 1024]))
     rv = eng.VectorizedDarkReverb(SR)
+    rv.process_into(np.zeros(64, np.float32), 0.3)  # already on: the mix ramp at switch-on is tested separately
     # reference: the original lfilter-damped Schroeder combs
     bufs = [np.zeros(d, np.float32) for d in rv.comb_delays]
     idxs, zis = [0, 0, 0], [np.zeros(1, np.float32) for _ in range(3)]
@@ -753,3 +756,24 @@ def test_ring_mod_fades_in_and_out_with_the_preset():
     switched.process_block(x(40))
     steady_tail = [steady.process_block(x(i)).copy() for i in range(31, 42)][-1]
     assert np.allclose(switched.process_block(x(41)), steady_tail, atol=1e-6)
+
+
+def test_reverb_mix_ramps_and_fades_out_before_going_idle():
+    rng = np.random.default_rng(1)
+    on, ramped = eng.VectorizedDarkReverb(SR), eng.VectorizedDarkReverb(SR)
+    on.process_into(np.zeros(64, np.float32), 0.4)
+    x = (0.2 * rng.standard_normal(256)).astype(np.float32)
+    full, half = x.copy(), x.copy()
+    on.process_into(full, 0.4)
+    ramped.process_into(half, 0.4)  # switched on with this block: mix 0 -> 0.4 across it
+    # the first block's wet is the same (empty lines), only the mix differs: x + m(t) * (0.33 * wet - x)
+    m = 0.4 * np.arange(1, 257) / 256
+    assert np.allclose(half, x + m * ((full - x) / 0.4), atol=1e-5)
+    for _ in range(8):  # longer than the combs, so a tail exists
+        ramped.process_into((0.2 * rng.standard_normal(256)).astype(np.float32), 0.4)
+    tail = np.zeros(256, np.float32)
+    ramped.process_into(tail, 0.0)  # switched off: one block fading the tail out ...
+    assert np.abs(tail[:32]).max() > 0 and abs(tail[-1]) < np.abs(tail).max() * 0.05 + 1e-7
+    nothing = np.zeros(256, np.float32)
+    ramped.process_into(nothing, 0.0)  # ... then idle (and cleared)
+    assert not nothing.any() and ramped._idle
