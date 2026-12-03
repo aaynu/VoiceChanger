@@ -1048,6 +1048,7 @@ class VectorizedDarkReverb:
         damp = 0.45
         self._damp_sos = np.array([[1.0 - damp, 0.0, 0.0, 1.0, -damp, 0.0]], dtype=np.float32)
         self._damp_zis = [np.zeros((1, 1, 2), dtype=np.float32) for _ in range(3)]
+        self._idle = True  # comb lines are empty (reverb off since they were cleared)
         self._feedback = np.float32(0.62)
 
         # Pre-allocated scratch buffers
@@ -1056,9 +1057,24 @@ class VectorizedDarkReverb:
         self._filtered_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
         self._write_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
 
+    def reset(self) -> None:
+        """Empties the comb lines and their damping state (no allocation)."""
+        for buf in self.comb_bufs:
+            buf.fill(0.0)
+        for zi in self._damp_zis:
+            zi.fill(0.0)
+        for i in range(len(self.comb_idxs)):
+            self.comb_idxs[i] = 0
+
     def process_into(self, x: np.ndarray, mix: float) -> None:
         if mix <= 0.01:
+            # Off: the comb lines stop running, so they would keep the tail of whatever was said when reverb was last
+            # on (minutes ago, maybe) and replay it as a ghost echo the moment a reverb preset comes back
+            if not self._idle:
+                self.reset()
+                self._idle = True
             return
+        self._idle = False
         n = len(x)
         if n <= self._max_piece:
             self._process_piece(x, mix)

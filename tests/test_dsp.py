@@ -682,3 +682,21 @@ def test_output_gain_change_ramps_over_one_block():
     assert r[0] < 1.2 and abs(r[-1] - target) < 0.1 * target  # from the old gain to the new one, in one block
     per_sample = np.diff(r) / np.diff(pos)
     assert np.all(per_sample > -1e-3) and per_sample.max() < 0.1  # smoothly: ~0.06 per sample, no step
+
+
+def test_reverb_switched_back_on_does_not_replay_an_old_tail():
+    """Reverb off used to freeze the comb lines with the tail of the last words; turning a reverb preset back on
+    (minutes later) replayed it as a ghost echo before any new sound."""
+    rv = eng.VectorizedDarkReverb(SR)
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        rv.process_into((0.3 * rng.standard_normal(256)).astype(np.float32), 0.3)  # talking with reverb
+    for _ in range(5):
+        rv.process_into(np.zeros(256, np.float32), 0.0)  # preset without reverb
+    out = np.zeros(256, np.float32)
+    rv.process_into(out, 0.3)  # back on, silence in: silence out
+    assert not out.any()
+    x = (0.3 * rng.standard_normal(256)).astype(np.float32)
+    y = x.copy()
+    rv.process_into(y, 0.3)
+    assert np.all(np.isfinite(y)) and np.abs(y).max() > 0  # and it works normally again
