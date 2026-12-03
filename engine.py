@@ -2185,6 +2185,7 @@ class RealTimeDSPChain:
         self._scratch_a = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_b = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._time_steps = np.arange(MAX_BLOCK_SIZE, dtype=np.float32) / float(sample_rate)
+        self._ramp_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)  # 1..n: per-sample gain ramps
 
         # Atomic RCU snapshot pointer
         self._snapshot: DSPImmutableSnapshot = self._compile_snapshot(VoiceParameters())
@@ -2303,8 +2304,16 @@ class RealTimeDSPChain:
         block_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
         target_gate = 1.0 if block_rms >= snap.thresh_lin else 0.0
         alpha = 0.65 if target_gate > self.gate_env else 0.08
-        self.gate_env = alpha * target_gate + (1.0 - alpha) * self.gate_env
-        np.multiply(x, self.gate_env, out=x)
+        prev_gate = self.gate_env
+        self.gate_env = alpha * target_gate + (1.0 - alpha) * prev_gate
+        if abs(self.gate_env - prev_gate) < 1e-6:
+            np.multiply(x, self.gate_env, out=x)
+        else:
+            # ramp from the last block's gain to the new one across this block: a step (up to 0.65 when the gate
+            # opens) at the block edge is an audible click on every word onset and tail
+            np.multiply(self._ramp_steps[:n], (self.gate_env - prev_gate) / n, out=scratch_a)
+            np.add(scratch_a, prev_gate, out=scratch_a)
+            np.multiply(x, scratch_a, out=x)
 
         # 3. Optional ONNX AI Voice Model Inference (Zero-Roll Mirror Buffer / Asynchronous SPSC Neural Pipeline)
         if use_onnx:

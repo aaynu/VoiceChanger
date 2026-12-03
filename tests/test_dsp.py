@@ -608,3 +608,28 @@ def test_spsc_consumer_only_skips():
     ring.write(np.ones(32, np.float32))
     ring.read_into(out)
     assert not out.any()  # 32 < the 64-sample cushion: still priming, silence
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_noise_gate_gain_ramps_instead_of_stepping(seed):
+    """The gate's gain used to change in one step at the block edge (0 -> 0.65 when it opens): a click on every word.
+    It now ramps across the block, so the applied gain never jumps between two samples. (Levels just either side of
+    the threshold keep the plosive/sibilant guards out of it, so out / band-filtered input is the gate's gain.)"""
+    rng = np.random.default_rng(seed)
+    n = int(rng.choice([128, 256, 512]))
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(gate_threshold_db=-50.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0))
+    f = float(rng.uniform(200, 400))
+    blocks = 60
+    k = np.arange(n * blocks)
+    quiet, loud = 10 ** (-54 / 20) * np.sqrt(2), 10 ** (-47 / 20) * np.sqrt(2)  # sine peak for that RMS
+    level = np.where((k >= n * 20) & (k < n * 40), loud, quiet)
+    x = (level * np.sin(2 * np.pi * f * k / SR)).astype(np.float32)
+    out = np.concatenate([chain.process_block(x[i * n : (i + 1) * n].copy()).copy() for i in range(blocks)])
+    ref = signal.sosfilt(chain._snapshot.band_sos.astype(np.float64), x.astype(np.float64))
+    idx = np.flatnonzero(np.abs(ref) > 0.5 * quiet)
+    gain = out[idx] / ref[idx]
+    close = np.diff(idx) == 1  # consecutive samples only
+    jumps = np.abs(np.diff(gain))[close]
+    assert gain.max() > 0.9  # it opens fully
+    assert jumps.max() < 0.05, jumps.max()
