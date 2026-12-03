@@ -2359,7 +2359,14 @@ class RealTimeDSPChain:
         np.multiply(x, x, out=scratch_a)
         block_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
         target_gate = 1.0 if block_rms >= snap.thresh_lin else 0.0
-        alpha = 0.65 if target_gate > self.gate_env else 0.08
+        # The coefficients were tuned per 256-sample block at 48 kHz. Scaled to this block's real duration, so the gate
+        # opens and releases equally fast with the 128 or 512 buffer (it used to release 2x faster at 128, cutting
+        # word tails, and 2x slower at 512, letting breaths through)
+        blocks_elapsed = n * 187.5 / self.sr  # 48000 / 256 = 187.5 reference blocks per second
+        if target_gate > self.gate_env:
+            alpha = 1.0 - 0.35 ** blocks_elapsed
+        else:
+            alpha = 1.0 - 0.92 ** blocks_elapsed
         prev_gate = self.gate_env
         self.gate_env = alpha * target_gate + (1.0 - alpha) * prev_gate
         if abs(self.gate_env - prev_gate) < 1e-6:
@@ -2397,7 +2404,8 @@ class RealTimeDSPChain:
             np.multiply(sib_2d[0], sib_2d[0], out=scratch_a)
             sib_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
             sib_ratio = min(1.0, sib_rms / (block_rms + 1e-7))
-            self.slow_rms = 0.88 * self.slow_rms + 0.12 * block_rms
+            keep = 0.88 ** blocks_elapsed  # same time constant at every block size (see the gate above)
+            self.slow_rms = keep * self.slow_rms + (1.0 - keep) * block_rms
             onset_crest = float(np.clip((block_rms / (self.slow_rms + 1e-5)) - 1.6, 0.0, 1.0))
             sibilant_blend = float(np.clip((sib_ratio - 0.32) * 1.45, 0.0, 0.70))
             plosive_blend = float(np.clip(onset_crest * 0.45, 0.0, 0.40))

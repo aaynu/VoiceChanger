@@ -777,3 +777,37 @@ def test_reverb_mix_ramps_and_fades_out_before_going_idle():
     nothing = np.zeros(256, np.float32)
     ramped.process_into(nothing, 0.0)  # ... then idle (and cleared)
     assert not nothing.any() and ramped._idle
+
+
+def test_gate_and_onset_timing_do_not_depend_on_the_block_size():
+    """The gate's attack/release (and the onset detector's slow level) were per-block constants, so with the 128 buffer
+    the gate released twice as fast and with 512 twice as slow. Measured every 512 samples they must now agree."""
+    params = eng.VoiceParameters(gate_threshold_db=-40.0)
+    rng = np.random.default_rng(5)
+    total = 512 * 40
+    k = np.arange(total)
+    level = np.where((k >= 512 * 8) & (k < 512 * 20), 0.2, 10 ** (-70 / 20))  # a word, then near-silence
+    x = (level * np.sin(2 * np.pi * 220 * k / SR) + 1e-5 * rng.standard_normal(total)).astype(np.float32)
+    traces = {}
+    for n in (128, 256, 512):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(params)
+        env, slow = [], []
+        for i in range(0, total, n):
+            chain.process_block(x[i : i + n].copy())
+            if (i + n) % 512 == 0:
+                env.append(chain.gate_env)
+                slow.append(chain.slow_rms)
+        traces[n] = (np.array(env), np.array(slow))
+    for n in (128, 256, 512):
+        env, slow = traces[n]
+        # during the release (well after the word, all three decaying): the same decay per 512 samples, which is the
+        # 256-block tuning applied twice (0.92^2 for the gate, 0.88^2 for the slow level). A larger block may start
+        # the release up to one block later (it detects the end of the word once per block); the rate is what changed.
+        assert np.allclose(env[23:32] / env[22:31], 0.92 ** 2, atol=2e-3), (n, env[22:32])
+        ref_slow = traces[256][1]
+        # (the slow level decays toward the quiet floor, so its ratio drifts a little: compare with the 256 buffer)
+        assert np.allclose(slow[23:32] / slow[22:31], ref_slow[23:32] / ref_slow[22:31], atol=2e-3), (n, slow[22:32])
+        assert abs(slow[23] / slow[22] - 0.88 ** 2) < 3e-3
+        # and the attack reaches the same level after the same time
+        assert abs(env[8] - traces[256][0][8]) < 0.02 and abs(env[9] - traces[256][0][9]) < 0.02, n
