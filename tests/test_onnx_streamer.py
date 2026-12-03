@@ -303,3 +303,26 @@ def test_unload_is_quick_and_complete(onnx_models, seed):
     x = np.ones(256, np.float32)
     streamer.process_into(x)  # unloaded: leaves the block alone (the DSP chain decides to mute)
     assert np.all(x == 1)
+
+
+def test_worker_mutes_non_finite_model_output(onnx_models):
+    """NaN from the generator is dropped in the worker, so the callback's filter states never see it."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    real_convert = streamer._convert
+
+    def nan_convert(chunk, **kwargs):
+        y = real_convert(chunk, **kwargs)
+        y[100:200] = np.nan
+        return y
+
+    streamer._convert = nan_convert
+    try:
+        n = 48000
+        raw = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(n) / 48000)).astype(np.float32)
+        out = _stream(streamer, raw)
+        assert np.all(np.isfinite(out))
+        assert streamer.error_count >= 1 and "Non-finite" in streamer.last_error
+        assert streamer._worker_thread.is_alive()
+    finally:
+        streamer.unload()

@@ -1596,6 +1596,17 @@ class ONNXVoiceStreamer:
                 # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, shimmer, spectral tilt)
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
 
+                if not np.isfinite(synth).all():
+                    # A model that emits NaN/Inf (fp16 overflow, a broken export) must not reach the callback: one
+                    # NaN there poisons the formant filter state and the limiter for the rest of the session. Drop
+                    # the chunk to silence, reset the filter states it went through, and record it.
+                    self.error_count += 1
+                    self.last_error = "Non-finite model output (NaN/Inf): chunk muted"
+                    prev_tail = None
+                    self._reset_stream_state()
+                    self._out_ring.write(np.zeros(hop, dtype=np.float32))
+                    continue
+
                 if len(synth) == total_chunk:
                     if prev_tail is not None and len(prev_tail) == overlap:
                         blended_head = prev_tail * self._fade_out + synth[:overlap] * self._fade_in
