@@ -811,3 +811,31 @@ def test_gate_and_onset_timing_do_not_depend_on_the_block_size():
         assert abs(slow[23] / slow[22] - 0.88 ** 2) < 3e-3
         # and the attack reaches the same level after the same time
         assert abs(env[8] - traces[256][0][8]) < 0.02 and abs(env[9] - traces[256][0][9]) < 0.02, n
+
+
+def test_drive_change_crossfades_over_one_block():
+    """Switching to a driven preset (Radio: 11 dB) applied the saturation at a block edge, a small-signal jump of
+    11 dB. The old and new drive settings are now crossfaded over one block."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    steady, switched = eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR)
+    for c in (steady, switched):
+        c.update_parameters(eng.VoiceParameters(**base))
+    k = np.arange(256)
+    x = lambda i: (0.003 * np.sin(2 * np.pi * 997 * (k + 256 * i) / SR)).astype(np.float32)
+    for i in range(30):
+        steady.process_block(x(i))
+        switched.process_block(x(i))
+    driven = eng.VoiceParameters(drive_db=11.0, **base)
+    switched.update_parameters(driven)
+    a = steady.process_block(x(30)).astype(np.float64)
+    b = switched.process_block(x(30)).astype(np.float64)
+    c = steady.process_block(x(31)).astype(np.float64)
+    d = switched.process_block(x(31)).astype(np.float64)
+    ok = np.abs(a) > 3e-4
+    pos = np.flatnonzero(ok)
+    gain = b[ok] / a[ok]
+    target = 10 ** (11 / 20)  # small signals: the driven stage is ~linear with the drive gain (norm = 1 at 11 dB)
+    assert gain[0] < 1.1 and abs(gain[-1] - target) < 0.1 * target
+    assert np.all(np.abs(np.diff(gain) / np.diff(pos)) < 0.05)
+    ok2 = np.abs(c) > 3e-4
+    assert abs(np.median(d[ok2] / c[ok2]) - target) < 0.03 * target  # then the drive is simply on

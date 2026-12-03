@@ -2204,6 +2204,9 @@ class RealTimeDSPChain:
         self.gate_env: float = 0.0
         self.slow_rms: float = 0.01
         self._applied_out_gain: float = 1.0    # output gain the last block ended on
+        self._drive_gain_applied: float = 0.0  # drive gain / norm the last block used (gain 0.0 = drive off)
+        self._drive_norm_applied: float = 1.0
+        self._drive_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._ring_mix_applied: float = 0.0    # ring-mod mix the last block ended on
         self._ring_hz: float = 50.0            # its carrier (kept while the effect fades out)
         self._prev_sib_blend: float = 0.0      # last block's sibilant / plosive restore amounts (ramped from)
@@ -2452,10 +2455,33 @@ class RealTimeDSPChain:
             self._ring_mix_applied = ring_target
 
             # 4d. Comms Drive / Saturation (In-place Rational Pade Approximant)
-            if p.drive_db > 0.1:
-                np.multiply(x, snap.drive_gain, out=x)
-                fast_pade_tanh_inplace(x, scratch_a, scratch_b)
-                np.multiply(x, snap.drive_norm, out=x)
+            drive_on = p.drive_db > 0.1
+            drive_gain_now = snap.drive_gain if drive_on else 0.0  # 0.0 = off (plain floats: nothing allocated)
+            drive_gain_was = self._drive_gain_applied
+            if drive_gain_now == drive_gain_was and (not drive_on or snap.drive_norm == self._drive_norm_applied):
+                if drive_on:
+                    np.multiply(x, snap.drive_gain, out=x)
+                    fast_pade_tanh_inplace(x, scratch_a, scratch_b)
+                    np.multiply(x, snap.drive_norm, out=x)
+            else:
+                # Drive switched on/off or changed (Radio has 11 dB: a small-signal jump of 11 dB at a block edge):
+                # crossfade the old setting's output into the new one's over this block
+                old_y = self._drive_scratch[:n]
+                np.copyto(old_y, x)
+                if drive_gain_was > 0.0:
+                    np.multiply(old_y, drive_gain_was, out=old_y)
+                    fast_pade_tanh_inplace(old_y, scratch_a, scratch_b)
+                    np.multiply(old_y, self._drive_norm_applied, out=old_y)
+                if drive_on:
+                    np.multiply(x, snap.drive_gain, out=x)
+                    fast_pade_tanh_inplace(x, scratch_a, scratch_b)
+                    np.multiply(x, snap.drive_norm, out=x)
+                np.subtract(x, old_y, out=x)  # x = old + r * (new - old), r = 1/n .. 1
+                np.multiply(self._ramp_steps[:n], 1.0 / n, out=scratch_a)
+                np.multiply(x, scratch_a, out=x)
+                np.add(x, old_y, out=x)
+                self._drive_gain_applied = drive_gain_now
+                self._drive_norm_applied = snap.drive_norm if drive_on else 1.0
 
             # 4e. Vectorized Schroeder Dark Reverb (Direct _linear_filter damping)
             if p.reverb_mix > 0.01:
