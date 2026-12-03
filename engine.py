@@ -446,6 +446,11 @@ class WaitFreeSpscRingBuffer:
         self._read_pos += n
         return out
 
+    def skip_to(self, position: int) -> None:
+        """Consumer only: moves the read cursor forward to ``position`` (never backwards, never past the writer)."""
+        if position > self._read_pos:
+            self._read_pos = min(position, self._write_pos)
+
     def discard_unread(self) -> None:
         """Consumer only: drops everything written so far and waits for a fresh cushion (the producer's cursor is
         never touched, so this is as safe as a read)."""
@@ -1208,6 +1213,10 @@ class ONNXVoiceStreamer:
         self.last_error = ""
         self.error_count = 0
         self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
+        # After a pause the callback publishes where the new audio starts (then bumps the generation); the worker skips
+        # the input written before it and drops any chunk it was converting from it
+        self._resume_write_pos: int = 0
+        self._feed_generation: int = 0
 
         # Precompute raised-cosine overlap-add crossfade envelopes
         self._fade_out = (np.cos(np.linspace(0.0, np.pi / 2.0, self.OVERLAP_SAMPLES, dtype=np.float32)) ** 2)
@@ -1591,6 +1600,7 @@ class ONNXVoiceStreamer:
         overlap = self.OVERLAP_SAMPLES
         total_chunk = self.CHUNK_SAMPLES
         prev_tail: Optional[np.ndarray] = None
+        seen_generation = self._feed_generation
 
         while not stop.is_set():
             if not self.active or self.session is None or self.hubert_session is None:
@@ -1598,6 +1608,15 @@ class ONNXVoiceStreamer:
                 prev_tail = None
                 self._reset_stream_state()
                 continue
+
+            generation = self._feed_generation
+            if generation != seen_generation:
+                # the callback paused (mute / bypass / AI off) and resumed: speech still queued from before the pause
+                # must not be converted and played now
+                seen_generation = generation
+                self._in_ring.skip_to(self._resume_write_pos)
+                prev_tail = None
+                self._reset_stream_state()
 
             avail = self._in_ring.available_read()
             if avail < total_chunk:
@@ -1670,6 +1689,8 @@ class ONNXVoiceStreamer:
 
                 # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, shimmer, spectral tilt)
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
+                if self._feed_generation != seen_generation:
+                    continue  # this chunk is from before a pause that ended while it was converted: drop it
                 if stop.is_set():
                     # a reload stopped this worker while it was still busy (the join gave up after 0.2 s) and a new
                     # worker may already own the rings: a write from here would make the SPSC ring two-producer
@@ -2084,6 +2105,8 @@ class ONNXVoiceStreamer:
         now = time.perf_counter()
         if now - self._last_feed_t > self.STALE_OUTPUT_S:
             self._out_ring.discard_unread()
+            self._resume_write_pos = self._in_ring._write_pos  # first, then the generation the worker watches
+            self._feed_generation += 1
         self._last_feed_t = now
 
         # 1. Enqueue incoming microphone audio to the neural inference queue

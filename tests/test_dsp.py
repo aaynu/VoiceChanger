@@ -588,3 +588,23 @@ def test_period_locked_shifter_splice_search_matches_direct_correlation(seed):
         jump = (ps.MAX_JUMP - best) if direction == -1 else (ps.MIN_JUMP + best)
         want = float(np.clip(ps.delay_a + direction * jump, 420.0, 1850.0))
         assert abs(got - want) <= 1.0 + 1e-6  # the parabolic refinement moves it by at most half a sample either way
+
+
+def test_spsc_consumer_only_skips():
+    ring = eng.WaitFreeSpscRingBuffer(capacity=1024, max_lag_samples=512, target_cushion=64)
+    ring.write(np.arange(300, dtype=np.float32))
+    ring.skip_to(100)
+    assert ring.available_read() == 200 and ring.peek_chunk(1)[0] == 100
+    ring.skip_to(50)  # never backwards
+    assert ring.available_read() == 200
+    ring.skip_to(10_000)  # never past the writer
+    assert ring.available_read() == 0
+    ring.write(np.ones(100, np.float32))
+    out = np.zeros(64, np.float32)
+    ring.read_into(out)
+    assert out.all()
+    ring.discard_unread()  # drops the rest and waits for a fresh cushion
+    assert ring.available_read() == 0
+    ring.write(np.ones(32, np.float32))
+    ring.read_into(out)
+    assert not out.any()  # 32 < the 64-sample cushion: still priming, silence

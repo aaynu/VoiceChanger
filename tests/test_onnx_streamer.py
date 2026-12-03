@@ -429,8 +429,9 @@ def test_queued_voice_is_dropped_after_a_pause_in_feeding(onnx_models):
         time.sleep(0.05)
         assert streamer._out_ring.available_read() > 0  # and some of it is still queued
         time.sleep(eng.ONNXVoiceStreamer.STALE_OUTPUT_S + 0.1)  # the pause (muted)
-        resumed = _stream(streamer, np.zeros(4800, np.float32))
-        assert np.abs(resumed).max() < 1e-6
+        resumed = _stream(streamer, np.zeros(24000, np.float32))
+        # neither queued output nor the unconverted speech still waiting in the input ring may come out after a pause
+        assert np.abs(resumed).max() < 1e-6, np.abs(resumed).max()
         # a normal, continuous stream is unaffected (blocks every ~4 ms never count as a pause)
         assert streamer.error_count == 0
     finally:
