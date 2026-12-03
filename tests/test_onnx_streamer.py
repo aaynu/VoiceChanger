@@ -415,3 +415,23 @@ def test_worker_drops_a_backlog_instead_of_building_latency(onnx_models):
     finally:
         gate.set()
         streamer.unload()
+
+
+def test_queued_voice_is_dropped_after_a_pause_in_feeding(onnx_models):
+    """Mute, bypass or switching the AI voice off stops the callback feeding the pipeline while converted speech is
+    still queued for output. Resuming must not play that old speech (it could be from minutes ago)."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        speech = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(48000) / 48000)).astype(np.float32)
+        out = _stream(streamer, speech)
+        assert np.abs(out[-4800:]).max() > 0.05  # converted speech is flowing
+        time.sleep(0.05)
+        assert streamer._out_ring.available_read() > 0  # and some of it is still queued
+        time.sleep(eng.ONNXVoiceStreamer.STALE_OUTPUT_S + 0.1)  # the pause (muted)
+        resumed = _stream(streamer, np.zeros(4800, np.float32))
+        assert np.abs(resumed).max() < 1e-6
+        # a normal, continuous stream is unaffected (blocks every ~4 ms never count as a pause)
+        assert streamer.error_count == 0
+    finally:
+        streamer.unload()

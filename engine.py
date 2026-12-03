@@ -446,6 +446,13 @@ class WaitFreeSpscRingBuffer:
         self._read_pos += n
         return out
 
+    def discard_unread(self) -> None:
+        """Consumer only: drops everything written so far and waits for a fresh cushion (the producer's cursor is
+        never touched, so this is as safe as a read)."""
+        self._read_pos = self._write_pos
+        self._primed = False
+        self._underrun_blocks = 0
+
     def skip_to_latest(self, keep_samples: int) -> None:
         """Discards older unread samples so only the most recent keep_samples remain unread."""
         w_pos = self._write_pos
@@ -1172,6 +1179,7 @@ class ONNXVoiceStreamer:
     TOTAL_FRAMES_100HZ = CTX_FRAMES_100HZ + CHUNK_FRAMES_100HZ  # 26 frames (fixed shape for DirectML/ORT)
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 200      # +/- 4.17 ms search range @ 48kHz (covers half-period down to 120 Hz)
+    STALE_OUTPUT_S = 0.25    # a gap this long between callback feeds means queued output is from before a pause
 
     # f0 search range and YIN thresholds (see _extract_f0)
     F0_MIN_HZ = 50.0
@@ -1199,6 +1207,7 @@ class ONNXVoiceStreamer:
         self._speech_hangover: int = 0
         self.last_error = ""
         self.error_count = 0
+        self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
 
         # Precompute raised-cosine overlap-add crossfade envelopes
         self._fade_out = (np.cos(np.linspace(0.0, np.pi / 2.0, self.OVERLAP_SAMPLES, dtype=np.float32)) ** 2)
@@ -2070,6 +2079,13 @@ class ONNXVoiceStreamer:
             return
 
         # RVC Model Pipeline: asynchronous inference via wait-free SPSC ring buffers
+        # 0. The callback stopped feeding us for a while (mic muted, bypass, AI voice switched off): whatever is still
+        #    queued for output is speech from before that pause. Drop it instead of playing it on resume.
+        now = time.perf_counter()
+        if now - self._last_feed_t > self.STALE_OUTPUT_S:
+            self._out_ring.discard_unread()
+        self._last_feed_t = now
+
         # 1. Enqueue incoming microphone audio to the neural inference queue
         self._in_ring.write(x)
 
