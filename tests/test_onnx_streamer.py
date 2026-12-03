@@ -133,6 +133,7 @@ def test_load_failures_are_reported(onnx_models, tmp_path):
     assert streamer.load_model(str(tmp_path / "missing.onnx")) == (False, "Model file not found.")
     ok, msg = streamer.load_model(str(onnx_models["rvc_no_hubert"]))
     assert not ok and msg.startswith("NEED_HUBERT")
+    assert streamer.session is None and not streamer.is_rvc  # the generator is not kept resident meanwhile
     ok, msg = streamer.load_model(str(onnx_models["rvc_unknown_input"]))
     assert not ok and "'mystery'" in msg, msg
     ok, msg = streamer.load_model(str(onnx_models["rvc_wrong_dim"]))  # reported at load, not as endless silence
@@ -142,6 +143,7 @@ def test_load_failures_are_reported(onnx_models, tmp_path):
     garbage.write_bytes(b"not a model at all")
     ok, msg = streamer.load_model(str(garbage))
     assert not ok and msg
+    assert streamer.session is None and streamer.hubert_session is None and not streamer.is_rvc
 
 
 @pytest.mark.parametrize("model", ["rvc_okada", "rvc_webui", "rvc_fp16"])
@@ -179,6 +181,25 @@ def test_direct_model_runs_in_the_callback(onnx_models):
     streamer.unload()
 
 
+def test_direct_model_failures_are_counted_and_silent(onnx_models):
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["direct"]))[0]
+
+    class Broken:
+        def run(self, *_args, **_kwargs):
+            raise RuntimeError("device removed")
+
+    streamer.session = Broken()
+    for _ in range(5):
+        x = np.full(256, 0.3, np.float32)
+        streamer.process_into(x)
+        assert not x.any()  # silence, never the microphone
+    assert streamer.error_count == 5 and streamer.last_error == "RuntimeError: device removed"
+    assert streamer.load_model(str(onnx_models["direct"]))[0]  # a fresh load starts a clean error record
+    assert streamer.error_count == 0 and streamer.last_error == ""
+    streamer.unload()
+
+
 def test_session_threads_follow_the_allowed_cores():
     rt = eng._load_onnxruntime()
     opts = eng.ONNXVoiceStreamer._session_options(rt)
@@ -212,8 +233,11 @@ def test_worker_streams_converted_voice_and_never_leaks_the_raw_one(onnx_models,
         out = _stream(streamer, raw)
         first = np.flatnonzero(np.abs(out) > 1e-6)
         assert first.size, "nothing was converted"
-        assert not out[: first[0]].any()  # before the first converted chunk: exact silence, not the microphone
-        assert first[0] >= eng.ONNXVoiceStreamer.CHUNK_SAMPLES - 256  # it cannot be ready before one chunk was heard
+        # The first converted chunk fades in from exact zero (raised-cosine head), so its leading samples can sit just
+        # under 1e-6: everything before the first non-zero sample must be exact silence, never the microphone.
+        onset = int(np.flatnonzero(out)[0])
+        assert onset <= first[0] and not out[:onset].any()
+        assert onset >= eng.ONNXVoiceStreamer.CHUNK_SAMPLES - 256  # it cannot be ready before one chunk was heard
         assert len(out) - first[0] > 2 * eng.ONNXVoiceStreamer.HOP_SAMPLES
         want = f * 2 ** (semis / 12)
         assert abs(streamed_freq(out, first[0]) - want) / want < 0.02
@@ -270,12 +294,15 @@ def test_worker_records_errors_instead_of_hiding_them(onnx_models):
     streamer = eng.ONNXVoiceStreamer(48000)
     assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
 
-    def broken(_chunk):
+    def broken(_chunk, **_kwargs):
         raise RuntimeError("GPU lost")
 
     streamer._convert = broken
     try:
-        streamer.process_into(np.full(eng.ONNXVoiceStreamer.CHUNK_SAMPLES + 256, 0.1, np.float32))
+        # a voiced tone, so the silence gate hands the chunk to the (broken) model instead of muting it
+        n = eng.ONNXVoiceStreamer.CHUNK_SAMPLES + 256
+        voiced = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(n) / 48000)).astype(np.float32)
+        streamer.process_into(voiced)
         deadline = time.time() + 2
         while streamer.error_count == 0 and time.time() < deadline:
             time.sleep(0.01)
@@ -297,3 +324,115 @@ def test_unload_is_quick_and_complete(onnx_models, seed):
     x = np.ones(256, np.float32)
     streamer.process_into(x)  # unloaded: leaves the block alone (the DSP chain decides to mute)
     assert np.all(x == 1)
+
+
+def test_worker_mutes_non_finite_model_output(onnx_models):
+    """NaN from the generator is dropped in the worker, so the callback's filter states never see it."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    real_convert = streamer._convert
+
+    def nan_convert(chunk, **kwargs):
+        y = real_convert(chunk, **kwargs)
+        y[100:200] = np.nan
+        return y
+
+    streamer._convert = nan_convert
+    try:
+        n = 48000
+        raw = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(n) / 48000)).astype(np.float32)
+        out = _stream(streamer, raw)
+        assert np.all(np.isfinite(out))
+        assert streamer.error_count >= 1 and "Non-finite" in streamer.last_error
+        assert streamer._worker_thread.is_alive()
+    finally:
+        streamer.unload()
+
+
+def test_a_stopped_worker_never_writes_into_the_new_workers_ring(onnx_models):
+    """A reload gives up joining the old worker after 0.2 s. If that worker was past inference (in the post-processing)
+    it must not write its chunk into the output ring the new worker now owns."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    real_bio = streamer._apply_bio_acoustics
+    entered, gate = threading.Event(), threading.Event()
+
+    def slow_bio(*args):
+        entered.set()
+        gate.wait(2.0)
+        return real_bio(*args)
+
+    streamer._apply_bio_acoustics = slow_bio
+    try:
+        n = eng.ONNXVoiceStreamer.CHUNK_SAMPLES + 256
+        streamer.process_into((0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(n) / 48000)).astype(np.float32))
+        assert entered.wait(2.0)
+        old_worker = streamer._worker_thread
+        streamer._start_worker()  # what a reload does: the old worker is still held inside post-processing
+        written = streamer._out_ring._write_pos
+        gate.set()
+        old_worker.join(2.0)
+        assert not old_worker.is_alive()
+        assert streamer._out_ring._write_pos == written
+    finally:
+        gate.set()
+        streamer.unload()
+
+
+def test_worker_drops_a_backlog_instead_of_building_latency(onnx_models):
+    """When inference stalls (GPU hiccup) the microphone keeps arriving. Once more than four hops are queued the worker
+    must jump to the newest audio, not convert the whole backlog and stay seconds behind for the rest of the match."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    real_convert = streamer._convert
+    gate, entered = threading.Event(), threading.Event()
+    calls = {"n": 0}
+
+    def stalling_convert(chunk, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            gate.wait(2.0)
+        return real_convert(chunk, **kwargs)
+
+    streamer._convert = stalling_convert
+    hop, chunk = eng.ONNXVoiceStreamer.HOP_SAMPLES, eng.ONNXVoiceStreamer.CHUNK_SAMPLES
+    voice = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(48000 * 2) / 48000)).astype(np.float32)
+    try:
+        streamer.process_into(voice[:chunk].copy())
+        assert entered.wait(2.0)
+        for i in range(chunk, len(voice) - 256, 256):  # ~1.8 s more arrives while the worker is stuck
+            streamer.process_into(voice[i : i + 256].copy())
+        assert streamer._in_ring.available_read() > hop * 4
+        gate.set()
+        deadline = time.time() + 3.0
+        while streamer._in_ring.available_read() >= chunk and time.time() < deadline:
+            time.sleep(0.01)
+        # the backlog went in one jump: one or two chunks were converted after the stall, not the ~11 queued
+        assert streamer._in_ring.available_read() < chunk
+        assert calls["n"] <= 4
+        assert streamer.error_count == 0, streamer.last_error
+    finally:
+        gate.set()
+        streamer.unload()
+
+
+def test_queued_voice_is_dropped_after_a_pause_in_feeding(onnx_models):
+    """Mute, bypass or switching the AI voice off stops the callback feeding the pipeline while converted speech is
+    still queued for output. Resuming must not play that old speech (it could be from minutes ago)."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        speech = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(48000) / 48000)).astype(np.float32)
+        out = _stream(streamer, speech)
+        assert np.abs(out[-4800:]).max() > 0.05  # converted speech is flowing
+        time.sleep(0.05)
+        assert streamer._out_ring.available_read() > 0  # and some of it is still queued
+        time.sleep(eng.ONNXVoiceStreamer.STALE_OUTPUT_S + 0.1)  # the pause (muted)
+        resumed = _stream(streamer, np.zeros(24000, np.float32))
+        # neither queued output nor the unconverted speech still waiting in the input ring may come out after a pause
+        assert np.abs(resumed).max() < 1e-6, np.abs(resumed).max()
+        # a normal, continuous stream is unaffected (blocks every ~4 ms never count as a pause)
+        assert streamer.error_count == 0
+    finally:
+        streamer.unload()

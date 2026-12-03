@@ -91,7 +91,8 @@ def test_post_report_outcomes(seed):
             return result
         return opener
 
-    ok_cases = [FakeResponse(200, b'{"ok": true}'), FakeResponse(201, b""), FakeResponse(200, b"not json")]
+    ok_cases = [FakeResponse(200, b'{"ok": true}'), FakeResponse(201, b""), FakeResponse(200, b"not json"),
+                FakeResponse(200, b"[" * 100000)]  # a 2xx body nested past the recursion limit is not a crash
     bad_cases = [FakeResponse(500), FakeResponse(200, b'{"ok": false}'), FakeResponse(200, b'{"errors": ["x"]}'),
                  urllib.error.HTTPError("u", 403, "no", {}, None), urllib.error.URLError("dns"), TimeoutError()]
     reply = rnd.choice(["", "me@example.com"])
@@ -218,12 +219,14 @@ def test_diagnostics_text(isolated_home):
     snapshot = {"input": "Mic [WASAPI]", "output": "CABLE Input [WASAPI]", "monitor": "", "sample_rate": 48000,
                 "block_size": 256, "preset": "Deep Shadow (Omen)", "flags": {"bypass_effects": True}, "lite_mode": False,
                 "stability_buffer": True, "engine": {"blocks": 10, "running": True, "mean_dsp_ms": 0.1,
-                                                     "worst_dsp_ms": 0.4, "xruns": 2},
+                                                     "worst_dsp_ms": 0.4, "xruns": 2, "callback_errors": 4,
+                                                     "last_callback_error": "ValueError: boom"},
                 "ai_model": {"loaded": True, "kind": "RVC", "errors": 3, "last_error": "RuntimeError: boom"},
                 "qt_versions": "Qt x"}
     text = diagnostics.build_diagnostics(snapshot)
     assert "Block size: 256 samples (5.3 ms)" in text and "Bypass: on" in text and "dropouts: 2" in text
     assert "AI model: loaded (RVC)  |  3 conversion errors, last: RuntimeError: boom" in text
+    assert "Audio callback errors: 4 blocks muted, first: ValueError: boom" in text
     assert "hello from the test" in text
     assert "not started" in diagnostics.build_diagnostics({})
 
@@ -357,3 +360,18 @@ def test_hubert_downloader(isolated_home, qapp, monkeypatch, seed):
         results.clear()
         worker.run()
         assert results == []  # cancelled: no message at all
+
+
+def test_launchers_run_the_self_test_and_ignore_unknown_arguments(monkeypatch):
+    """Both entry points route --self-test to the DSP self-test (no GUI); an argument the launcher does not know must
+    not stop it (the windowed exe has no console to show argparse's usage error on)."""
+    import val_voice_changer
+    import vcomms_main
+
+    ran = []
+    monkeypatch.setattr(val_voice_changer, "run_production_self_test", lambda: ran.append("self-test") or 0)
+    monkeypatch.setattr(val_voice_changer, "run_gui", lambda background=False: ran.append(("gui", background)) or 0)
+    assert val_voice_changer.main(["--self-test"]) == 0
+    assert vcomms_main.main(["--self-test", "--some-shell-flag"]) == 0
+    assert val_voice_changer.main(["--background", "-unknown"]) == 0
+    assert ran == ["self-test", "self-test", ("gui", True)]

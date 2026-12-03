@@ -329,6 +329,8 @@ def test_reverb_any_block_size_up_to_max(seed):
     x = (rng.standard_normal(4096) * 0.3).astype(np.float32)
     big = int(rng.choice([1117, 1500, 2048]))
     a, b = eng.VectorizedDarkReverb(SR), eng.VectorizedDarkReverb(SR)
+    for rv in (a, b):  # reverb already on (switching it on ramps the mix over the first block)
+        rv.process_into(np.zeros(64, np.float32), 0.3)
     ya, yb = x.copy(), x.copy()
     for i in range(0, 4096, big):
         a.process_into(ya[i : i + big], 0.3)
@@ -499,3 +501,442 @@ def test_production_self_test_passes(capsys):
     assert eng.run_production_self_test() == 0
     out = capsys.readouterr().out
     assert "ALL PRODUCTION CHECKS PASSED" in out and "Memory audit" in out
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_formant_engine_warp_interpolation_matches_np_interp(seed):
+    """The vocal-tract warp reads the envelope through indices and weights made when the sliders move (no np.interp
+    allocation per block); they must give exactly what np.interp(grid, bins, env, right=env[-1]) gives."""
+    rng = np.random.default_rng(seed)
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    pitch, formant = float(rng.uniform(-12, 12)), float(rng.uniform(-6, 6))
+    for _ in range(4):
+        x = (0.1 * rng.standard_normal(256)).astype(np.float32)
+        fe.process_into(x, pitch, formant)
+        assert np.all(np.isfinite(x))
+    want = np.interp(fe._warp_grid, fe.bin_idx, fe._env_sh, right=float(fe._env_sh[-1]))
+    assert np.allclose(fe._env_target, want, atol=1e-4)
+
+
+def test_fft_helpers_match_numpy():
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal(512).astype(np.float32)
+    spec = np.zeros(257, np.complex64)
+    assert eng._rfft_into(x, spec) is spec and np.allclose(spec, np.fft.rfft(x), atol=1e-4)
+    back = np.zeros(512, np.float32)
+    assert eng._irfft_into(spec, back) is back and np.allclose(back, x, atol=1e-4)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
+    """The comb damping runs in place through _sosfilt; it must be the same one-pole lfilter it replaced, and a
+    block must not allocate block-sized arrays (lfilter returned two per comb)."""
+    rng = np.random.default_rng(seed)
+    n = int(rng.choice([128, 256, 512, 1024]))
+    rv = eng.VectorizedDarkReverb(SR)
+    rv.process_into(np.zeros(64, np.float32), 0.3)  # already on: the mix ramp at switch-on is tested separately
+    # reference: the original lfilter-damped Schroeder combs
+    bufs = [np.zeros(d, np.float32) for d in rv.comb_delays]
+    idxs, zis = [0, 0, 0], [np.zeros(1, np.float32) for _ in range(3)]
+    b, a = np.array([0.55], np.float32), np.array([1.0, -0.45], np.float32)
+    for _ in range(12):
+        x = (0.2 * rng.standard_normal(n)).astype(np.float32)
+        want, wet = x.copy(), np.zeros(n, np.float32)
+        for start in range(0, n, rv._max_piece):
+            piece = want[start : start + rv._max_piece]
+            m = len(piece)
+            wet_p = np.zeros(m, np.float32)
+            for c, buf in enumerate(bufs):
+                d = len(buf)
+                pos = (idxs[c] + np.arange(m)) % d
+                delayed = buf[pos]
+                filt, zis[c] = signal.lfilter(b, a, delayed, zi=zis[c])
+                buf[pos] = piece + np.float32(0.62) * filt.astype(np.float32)
+                idxs[c] = (idxs[c] + m) % d
+                wet_p += delayed
+            piece += 0.3 * (0.33 * wet_p - piece)
+        got = x.copy()
+        rv.process_into(got, 0.3)
+        assert np.allclose(got, want, atol=1e-5)
+    blk = (0.2 * rng.standard_normal(n)).astype(np.float32)
+    tracemalloc.start()
+    for _ in range(20):
+        rv.process_into(blk.copy(), 0.3)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < n * 4 + 4096, f"{peak} bytes allocated by a reverb block"
+
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_period_locked_shifter_splice_search_matches_direct_correlation(seed):
+    """The splice search's FFT correlation (now written into scratch arrays) must pick the same target delay as a
+    plain normalised cross-correlation computed directly."""
+    rng = np.random.default_rng(seed)
+    ps = eng.CubicPeriodLockedPitchShifter(SR)
+    ps.buffer[:] = (0.2 * np.sin(2 * np.pi * rng.uniform(60, 180) * np.arange(ps.CAPACITY) / SR)
+                    + 0.02 * rng.standard_normal(ps.CAPACITY)).astype(np.float32)
+    ps.delay_a = float(rng.uniform(500, 1700))
+    w = int(rng.integers(0, ps.CAPACITY))
+    for direction in (-1, 1):
+        got = ps._find_period_locked_delay(w, direction)
+        ref_start = int(w - ps.delay_a)
+        ref = ps.buffer[(ref_start + np.arange(ps.REF_LEN)) & ps.MASK].astype(np.float64)
+        cand_start = int(w - ps.delay_a - direction * ps.MAX_JUMP)
+        cand = ps.buffer[(cand_start + np.arange(ps.SPAN)) & ps.MASK].astype(np.float64)
+        lags = ps.MAX_JUMP - ps.MIN_JUMP + 1
+        corr = np.array([ref @ cand[k : k + ps.REF_LEN] for k in range(lags)])
+        energy = np.array([cand[k : k + ps.REF_LEN] @ cand[k : k + ps.REF_LEN] for k in range(lags)])
+        best = int(np.argmax(corr / np.sqrt(np.maximum(energy, 1e-8))))
+        jump = (ps.MAX_JUMP - best) if direction == -1 else (ps.MIN_JUMP + best)
+        want = float(np.clip(ps.delay_a + direction * jump, 420.0, 1850.0))
+        assert abs(got - want) <= 1.0 + 1e-6  # the parabolic refinement moves it by at most half a sample either way
+
+
+def test_spsc_consumer_only_skips():
+    ring = eng.WaitFreeSpscRingBuffer(capacity=1024, max_lag_samples=512, target_cushion=64)
+    ring.write(np.arange(300, dtype=np.float32))
+    ring.skip_to(100)
+    assert ring.available_read() == 200 and ring.peek_chunk(1)[0] == 100
+    ring.skip_to(50)  # never backwards
+    assert ring.available_read() == 200
+    ring.skip_to(10_000)  # never past the writer
+    assert ring.available_read() == 0
+    ring.write(np.ones(100, np.float32))
+    out = np.zeros(64, np.float32)
+    ring.read_into(out)
+    assert out.all()
+    ring.discard_unread()  # drops the rest and waits for a fresh cushion
+    assert ring.available_read() == 0
+    ring.write(np.ones(32, np.float32))
+    ring.read_into(out)
+    assert not out.any()  # 32 < the 64-sample cushion: still priming, silence
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_noise_gate_gain_ramps_instead_of_stepping(seed):
+    """The gate's gain used to change in one step at the block edge (0 -> 0.65 when it opens): a click on every word.
+    It now ramps across the block, so the applied gain never jumps between two samples. (Levels just either side of
+    the threshold keep the plosive/sibilant guards out of it, so out / band-filtered input is the gate's gain.)"""
+    rng = np.random.default_rng(seed)
+    n = int(rng.choice([128, 256, 512]))
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(gate_threshold_db=-50.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0))
+    f = float(rng.uniform(200, 400))
+    blocks = 60
+    k = np.arange(n * blocks)
+    quiet, loud = 10 ** (-54 / 20) * np.sqrt(2), 10 ** (-47 / 20) * np.sqrt(2)  # sine peak for that RMS
+    level = np.where((k >= n * 20) & (k < n * 40), loud, quiet)
+    x = (level * np.sin(2 * np.pi * f * k / SR)).astype(np.float32)
+    out = np.concatenate([chain.process_block(x[i * n : (i + 1) * n].copy()).copy() for i in range(blocks)])
+    ref = signal.sosfilt(chain._snapshot.band_sos.astype(np.float64), x.astype(np.float64))
+    idx = np.flatnonzero(np.abs(ref) > 0.5 * quiet)
+    gain = out[idx] / ref[idx]
+    close = np.diff(idx) == 1  # consecutive samples only
+    jumps = np.abs(np.diff(gain))[close]
+    assert gain.max() > 0.9  # it opens fully
+    assert jumps.max() < 0.05, jumps.max()
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_consonant_restore_blend_ramps_and_lands_on_the_new_amount(seed):
+    """The sibilant / plosive restore mixes used to switch amount at the block edge. The ramped blend must follow
+    x * (1 - duck * b) + src * b exactly, with b going from the last block's amount to this one's."""
+    rng = np.random.default_rng(seed)
+    chain = eng.RealTimeDSPChain(SR)
+    n = int(rng.choice([64, 256, 1024]))
+    x = rng.standard_normal(n).astype(np.float32)
+    src = rng.standard_normal(n).astype(np.float32)
+    prev, new, duck = float(rng.uniform(0, 0.7)), float(rng.uniform(0, 0.7)), float(rng.choice([0.55, 1.0]))
+    b = prev + (new - prev) * np.arange(1, n + 1) / n
+    want = x * (1 - duck * b) + src * b
+    got = x.copy()
+    chain._blend_ramped(got, src, prev, new, duck, np.zeros(n, np.float32), np.zeros(n, np.float32))
+    assert np.allclose(got, want, atol=1e-5)
+    untouched = x.copy()
+    chain._blend_ramped(untouched, src, 0.0, 0.005, duck, np.zeros(n, np.float32), np.zeros(n, np.float32))
+    assert np.array_equal(untouched, x)  # both amounts negligible: nothing mixed in
+
+
+def test_output_gain_change_ramps_over_one_block():
+    """Switching preset (or moving the gain slider) can change the output gain by up to 24 dB: it is ramped over the
+    next block, then held, instead of stepping at the block edge."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    steady, switched = eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR)
+    for c in (steady, switched):
+        c.update_parameters(eng.VoiceParameters(output_gain_db=-12.0, **base))
+    x = (0.003 * np.sin(2 * np.pi * 997 * np.arange(256 * 60) / SR)).astype(np.float32)  # limiter stays linear
+    blocks = [x[i * 256 : (i + 1) * 256] for i in range(60)]
+    for b in blocks[:50]:
+        steady.process_block(b.copy())
+        switched.process_block(b.copy())
+    switched.update_parameters(eng.VoiceParameters(output_gain_db=12.0, **base))
+    ratio = []
+    for b in blocks[50:52]:
+        a = steady.process_block(b.copy()).astype(np.float64)
+        s2 = switched.process_block(b.copy()).astype(np.float64)
+        ok = np.abs(a) > 1e-4
+        ratio.append(np.where(ok, s2 / np.where(ok, a, 1.0), np.nan))
+    ramp, held = ratio
+    target = 10 ** (24 / 20)
+    assert abs(np.nanmedian(held) - target) < 0.02 * target  # the new gain is reached and held
+    pos = np.flatnonzero(~np.isnan(ramp))
+    r = ramp[pos]
+    assert r[0] < 1.2 and abs(r[-1] - target) < 0.1 * target  # from the old gain to the new one, in one block
+    per_sample = np.diff(r) / np.diff(pos)
+    assert np.all(per_sample > -1e-3) and per_sample.max() < 0.1  # smoothly: ~0.06 per sample, no step
+
+
+def test_reverb_switched_back_on_does_not_replay_an_old_tail():
+    """Reverb off used to freeze the comb lines with the tail of the last words; turning a reverb preset back on
+    (minutes later) replayed it as a ghost echo before any new sound."""
+    rv = eng.VectorizedDarkReverb(SR)
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        rv.process_into((0.3 * rng.standard_normal(256)).astype(np.float32), 0.3)  # talking with reverb
+    for _ in range(5):
+        rv.process_into(np.zeros(256, np.float32), 0.0)  # preset without reverb
+    out = np.zeros(256, np.float32)
+    rv.process_into(out, 0.3)  # back on, silence in: silence out
+    assert not out.any()
+    x = (0.3 * rng.standard_normal(256)).astype(np.float32)
+    y = x.copy()
+    rv.process_into(y, 0.3)
+    assert np.all(np.isfinite(y)) and np.abs(y).max() > 0  # and it works normally again
+
+
+def test_pitched_preset_coming_back_does_not_replay_old_speech():
+    """With a pitch-0 preset on, the pitch shifter's delay line was not fed; switching back to a pitched preset read
+    ~170 ms of the speech from before the switch (here a 500 Hz tone, shifted to ~397 Hz) into the new audio."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    chain = eng.RealTimeDSPChain(SR)
+    pitched = eng.VoiceParameters(pitch_semitones=-4.0, **base)
+    chain.update_parameters(pitched)
+    k = np.arange(256)
+    old = lambda i: (0.2 * np.sin(2 * np.pi * 500 * (k + 256 * i) / SR)).astype(np.float32)
+    new = lambda i: (0.2 * np.sin(2 * np.pi * 150 * (k + 256 * i) / SR)).astype(np.float32)
+    for i in range(100):
+        chain.process_block(old(i))
+    chain.update_parameters(eng.VoiceParameters(pitch_semitones=0.0, **base))  # e.g. the Radio preset
+    for i in range(100):
+        chain.process_block(new(i))
+    chain.update_parameters(pitched)
+    out = np.concatenate([chain.process_block(new(100 + i)).copy() for i in range(8)])
+    spec = np.abs(np.fft.rfft(out * np.hanning(len(out))))
+    freqs = np.fft.rfftfreq(len(out), 1 / SR)
+    ghost = spec[(freqs > 370) & (freqs < 420)].max()
+    voice = spec[(freqs > 100) & (freqs < 160)].max()
+    assert ghost < 0.05 * voice, (ghost, voice)
+
+
+def test_ring_mod_fades_in_and_out_with_the_preset():
+    """Switching to or from a ring-mod preset (KAY/O) used to apply or drop the full mix at a block edge."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    plain, ringed = eng.VoiceParameters(**base), eng.VoiceParameters(ring_mod_hz=52.0, ring_mod_mix=0.8, **base)
+    steady, switched = eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR)
+    for c in (steady, switched):
+        c.update_parameters(plain)
+    k = np.arange(256)
+    x = lambda i: (0.003 * np.sin(2 * np.pi * 997 * (k + 256 * i) / SR)).astype(np.float32)
+    for i in range(30):
+        steady.process_block(x(i))
+        switched.process_block(x(i))
+    switched.update_parameters(ringed)
+    a = steady.process_block(x(30)).astype(np.float64)
+    b = switched.process_block(x(30)).astype(np.float64)
+    ok = np.abs(a) > 3e-4
+    gain = b[ok] / a[ok]
+    # the ring modulator multiplies by 1 + mix * (sin - 1); with the mix ramping from 0, the first samples are ~unity
+    assert abs(gain[0] - 1.0) < 0.05
+    pos = np.flatnonzero(ok)
+    assert np.all(np.abs(np.diff(gain) / np.diff(pos)) < 0.05)
+    for i in range(31, 40):
+        switched.process_block(x(i))
+    switched.update_parameters(plain)  # and out again: the effect fades over a block, then is gone
+    switched.process_block(x(40))
+    steady_tail = [steady.process_block(x(i)).copy() for i in range(31, 42)][-1]
+    assert np.allclose(switched.process_block(x(41)), steady_tail, atol=1e-6)
+
+
+def test_reverb_mix_ramps_and_fades_out_before_going_idle():
+    rng = np.random.default_rng(1)
+    on, ramped = eng.VectorizedDarkReverb(SR), eng.VectorizedDarkReverb(SR)
+    on.process_into(np.zeros(64, np.float32), 0.4)
+    x = (0.2 * rng.standard_normal(256)).astype(np.float32)
+    full, half = x.copy(), x.copy()
+    on.process_into(full, 0.4)
+    ramped.process_into(half, 0.4)  # switched on with this block: mix 0 -> 0.4 across it
+    # the first block's wet is the same (empty lines), only the mix differs: x + m(t) * (0.33 * wet - x)
+    m = 0.4 * np.arange(1, 257) / 256
+    assert np.allclose(half, x + m * ((full - x) / 0.4), atol=1e-5)
+    for _ in range(8):  # longer than the combs, so a tail exists
+        ramped.process_into((0.2 * rng.standard_normal(256)).astype(np.float32), 0.4)
+    tail = np.zeros(256, np.float32)
+    ramped.process_into(tail, 0.0)  # switched off: one block fading the tail out ...
+    assert np.abs(tail[:32]).max() > 0 and abs(tail[-1]) < np.abs(tail).max() * 0.05 + 1e-7
+    nothing = np.zeros(256, np.float32)
+    ramped.process_into(nothing, 0.0)  # ... then idle (and cleared)
+    assert not nothing.any() and ramped._idle
+
+
+def test_gate_and_onset_timing_do_not_depend_on_the_block_size():
+    """The gate's attack/release (and the onset detector's slow level) were per-block constants, so with the 128 buffer
+    the gate released twice as fast and with 512 twice as slow. Measured every 512 samples they must now agree."""
+    params = eng.VoiceParameters(gate_threshold_db=-40.0)
+    rng = np.random.default_rng(5)
+    total = 512 * 40
+    k = np.arange(total)
+    level = np.where((k >= 512 * 8) & (k < 512 * 20), 0.2, 10 ** (-70 / 20))  # a word, then near-silence
+    x = (level * np.sin(2 * np.pi * 220 * k / SR) + 1e-5 * rng.standard_normal(total)).astype(np.float32)
+    traces = {}
+    for n in (128, 256, 512):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(params)
+        env, slow = [], []
+        for i in range(0, total, n):
+            chain.process_block(x[i : i + n].copy())
+            if (i + n) % 512 == 0:
+                env.append(chain.gate_env)
+                slow.append(chain.slow_rms)
+        traces[n] = (np.array(env), np.array(slow))
+    for n in (128, 256, 512):
+        env, slow = traces[n]
+        # during the release (well after the word, all three decaying): the same decay per 512 samples, which is the
+        # 256-block tuning applied twice (0.92^2 for the gate, 0.88^2 for the slow level). A larger block may start
+        # the release up to one block later (it detects the end of the word once per block); the rate is what changed.
+        assert np.allclose(env[23:32] / env[22:31], 0.92 ** 2, atol=2e-3), (n, env[22:32])
+        ref_slow = traces[256][1]
+        # (the slow level decays toward the quiet floor, so its ratio drifts a little: compare with the 256 buffer)
+        assert np.allclose(slow[23:32] / slow[22:31], ref_slow[23:32] / ref_slow[22:31], atol=2e-3), (n, slow[22:32])
+        assert abs(slow[23] / slow[22] - 0.88 ** 2) < 3e-3
+        # and the attack reaches the same level after the same time
+        assert abs(env[8] - traces[256][0][8]) < 0.02 and abs(env[9] - traces[256][0][9]) < 0.02, n
+
+
+def test_drive_change_crossfades_over_one_block():
+    """Switching to a driven preset (Radio: 11 dB) applied the saturation at a block edge, a small-signal jump of
+    11 dB. The old and new drive settings are now crossfaded over one block."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    steady, switched = eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR)
+    for c in (steady, switched):
+        c.update_parameters(eng.VoiceParameters(**base))
+    k = np.arange(256)
+    x = lambda i: (0.003 * np.sin(2 * np.pi * 997 * (k + 256 * i) / SR)).astype(np.float32)
+    for i in range(30):
+        steady.process_block(x(i))
+        switched.process_block(x(i))
+    driven = eng.VoiceParameters(drive_db=11.0, **base)
+    switched.update_parameters(driven)
+    a = steady.process_block(x(30)).astype(np.float64)
+    b = switched.process_block(x(30)).astype(np.float64)
+    c = steady.process_block(x(31)).astype(np.float64)
+    d = switched.process_block(x(31)).astype(np.float64)
+    ok = np.abs(a) > 3e-4
+    pos = np.flatnonzero(ok)
+    gain = b[ok] / a[ok]
+    target = 10 ** (11 / 20)  # small signals: the driven stage is ~linear with the drive gain (norm = 1 at 11 dB)
+    assert gain[0] < 1.1 and abs(gain[-1] - target) < 0.1 * target
+    assert np.all(np.abs(np.diff(gain) / np.diff(pos)) < 0.05)
+    ok2 = np.abs(c) > 3e-4
+    assert abs(np.median(d[ok2] / c[ok2]) - target) < 0.03 * target  # then the drive is simply on
+
+
+def test_pitch_and_formant_smoothing_do_not_depend_on_the_block_size():
+    """The shifter's level tracker and the formant engine's envelope smoothing advanced once per piece (at most 256
+    samples), so with the 128 buffer they ran twice as fast. A tone of exactly 375 Hz repeats every 128 samples, so
+    every analysis frame is identical whatever the hop, and the smoothing states must match at shared instants."""
+    k = np.arange(512 * 16)
+    x = (0.1 * np.sin(2 * np.pi * 375.0 * k / SR)).astype(np.float32)
+    states = {}
+    for n in (128, 256):
+        ps = eng.CubicPeriodLockedPitchShifter(SR)
+        fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+        trk, smooth = [], []
+        for i in range(0, len(x), n):
+            blk = x[i : i + n]
+            ps.process_into(blk.copy(), -4.0, 0.08 if i < 512 * 8 else 0.01)  # loud, then quiet: the tracker moves
+            fe.process_into(blk.copy(), -4.0, -2.0)
+            if (i + n) % 512 == 0:
+                trk.append(ps.env_tracker)
+                smooth.append(fe.smooth_delta.copy())
+        states[n] = (np.array(trk), np.array(smooth))
+    assert np.allclose(states[128][0], states[256][0], rtol=1e-4)
+    # the first analyses see a half-empty window (different at each hop); compare once that start-up has died away
+    assert np.allclose(states[128][1][5:], states[256][1][5:], atol=2e-3)
+
+
+
+def test_chain_lets_the_reverb_fade_out_and_clear_when_a_preset_turns_it_off():
+    """The chain skipped the reverb whenever the mix was 0, so the reverb never saw the switch-off: no fade-out, and
+    the lines kept the old tail, which replayed as a ghost echo (about -18 dBFS) when a reverb preset came back."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    wet, dry = eng.VoiceParameters(reverb_mix=0.4, **base), eng.VoiceParameters(**base)
+    rng = np.random.default_rng(0)
+    silence = lambda: np.zeros(256, np.float32)
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(wet)
+    for _ in range(20):  # talking with reverb
+        chain.process_block((0.2 * rng.standard_normal(256)).astype(np.float32))
+    chain.update_parameters(dry)  # a preset without reverb
+    chain.process_block(silence())
+    assert not chain.reverb._idle  # one block fading the tail out ...
+    chain.process_block(silence())
+    assert chain.reverb._idle  # ... then cleared
+    for _ in range(60):
+        chain.process_block(silence())
+    chain.update_parameters(wet)  # back to the reverb preset, still quiet: nothing old comes out
+    for _ in range(4):
+        assert np.abs(chain.process_block(silence())).max() < 1e-6
+    # the AI voice skips the preset effects: the reverb is cleared at once, so the switch back cannot replay it either
+    for _ in range(20):
+        chain.process_block((0.2 * rng.standard_normal(256)).astype(np.float32))
+    assert any(buf.any() for buf in chain.reverb.comb_bufs)
+    for _ in range(2):  # (the first block after the switch still fades the preset effects out)
+        chain.process_block(silence(), use_onnx=True)
+    assert chain.reverb._idle and not any(buf.any() for buf in chain.reverb.comb_bufs)
+
+
+def test_switching_the_ai_voice_off_does_not_click():
+    """While the AI voice ran, the consonant guard's sibilant filter kept the state it had mid-word, and switching the
+    AI voice off replayed it as a click (0.08 peak here, with silence going in). Its slow level was frozen too."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(**base))
+    rng = np.random.default_rng(0)
+    for _ in range(20):  # talking with a preset
+        chain.process_block((0.2 * rng.standard_normal(256)).astype(np.float32))
+    for _ in range(60):  # the AI voice (no model loaded: silence), the player quiet
+        chain.process_block(np.zeros(256, np.float32), use_onnx=True)
+    assert chain.slow_rms < 1e-3  # the onset detector's level followed the quiet
+    for _ in range(3):  # AI voice off, still quiet: nothing comes out
+        assert np.abs(chain.process_block(np.zeros(256, np.float32))).max() < 1e-6
+
+
+def test_switching_the_ai_voice_fades_instead_of_cutting():
+    """Switching the AI voice on or off cut from one path to the other at a block edge: mid-word, and often from the
+    voice to silence (no model yet, or the AI filling its buffer), a click. The path in use now fades out over one
+    block and the requested one fades in over the next."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    steady, switched = eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR)
+    for c in (steady, switched):
+        c.update_parameters(eng.VoiceParameters(**base))
+    k = np.arange(256)
+    x = lambda i: (0.05 * np.sin(2 * np.pi * 997 * (k + 256 * i) / SR)).astype(np.float32)
+    for i in range(30):
+        steady.process_block(x(i))
+        switched.process_block(x(i))
+    fade_out, fade_in = 1.0 - (k + 1) / 256, (k + 1) / 256
+    ref = steady.process_block(x(30)).astype(np.float64)
+    out = switched.process_block(x(30), use_onnx=True)  # AI voice on (no model loaded: its output is silence)
+    assert np.allclose(out, ref * fade_out, atol=2e-4)  # the voice fades out over this block, ending silent ...
+    steady.process_block(x(31))
+    assert not switched.process_block(x(31), use_onnx=True).any()  # ... then the AI path (silent) comes in
+    for i in range(32, 40):
+        steady.process_block(x(i))
+        assert not switched.process_block(x(i), use_onnx=True).any()
+    steady.process_block(x(40))
+    assert not switched.process_block(x(40)).any()  # AI voice off: its (silent) output fades out ...
+    ref = steady.process_block(x(41)).astype(np.float64)
+    assert np.allclose(switched.process_block(x(41)), ref * fade_in, atol=2e-4)  # ... and the voice fades back in
+    for i in range(42, 45):
+        assert np.allclose(switched.process_block(x(i)), steady.process_block(x(i)), atol=1e-6)

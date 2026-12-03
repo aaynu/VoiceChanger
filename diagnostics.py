@@ -108,6 +108,11 @@ def build_diagnostics(snapshot: Dict, log_lines: int = LOG_LINES_IN_REPORT) -> s
             f"DSP time per block: mean {stats['mean_dsp_ms']:.2f} ms, worst {stats['worst_dsp_ms']:.2f} ms "
             f"over {stats['blocks']} blocks  |  dropouts: {stats.get('xruns', 0)}"
         )
+        if stats.get("callback_errors"):
+            lines.append(
+                f"Audio callback errors: {stats['callback_errors']} blocks muted, first: "
+                f"{str(stats.get('last_callback_error', ''))[:200]}"
+            )
     else:
         lines.append("Audio engine: not started since launch (no DSP timing yet)")
     ai = s.get("ai_model") or {}
