@@ -665,6 +665,11 @@ class CubicPeriodLockedPitchShifter:
         self._ref_pad = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_buf = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_sq = np.zeros(self.SPAN + 1, dtype=np.float32)
+        # splice-search scratch: the cross-correlation runs without allocating in the audio callback
+        self._spec_r = np.zeros(self.SPAN // 2 + 1, dtype=np.complex64)
+        self._spec_c = np.zeros(self.SPAN // 2 + 1, dtype=np.complex64)
+        self._corr_full = np.zeros(self.SPAN, dtype=np.float32)
+        self._norm = np.zeros(self.MAX_JUMP - self.MIN_JUMP + 1, dtype=np.float32)
 
     def _next_bound_jitter(self) -> float:
         self._jitter_state = (self._jitter_state * 1664525 + 1013904223) & 0xFFFFFFFF
@@ -700,15 +705,20 @@ class CubicPeriodLockedPitchShifter:
         cand_start = int(w - self.delay_a - search_dir * self.MAX_JUMP)
         self._read_slice(cand_start, self.SPAN, self._cand_buf)
 
-        spec_r = np.fft.rfft(self._ref_pad)
-        spec_c = np.fft.rfft(self._cand_buf)
-        corr = np.fft.irfft(np.conj(spec_r) * spec_c)[: self.MAX_JUMP - self.MIN_JUMP + 1]
+        spec_r = _rfft_into(self._ref_pad, self._spec_r)
+        spec_c = _rfft_into(self._cand_buf, self._spec_c)
+        np.conjugate(spec_r, out=spec_r)
+        np.multiply(spec_r, spec_c, out=spec_r)
+        corr = _irfft_into(spec_r, self._corr_full)[: self.MAX_JUMP - self.MIN_JUMP + 1]
 
         self._cand_sq[0] = 0.0
         np.multiply(self._cand_buf, self._cand_buf, out=self._cand_sq[1:])
         np.cumsum(self._cand_sq[1:], out=self._cand_sq[1:])
-        energy = self._cand_sq[self.REF_LEN :] - self._cand_sq[: -self.REF_LEN]
-        norm_corr = corr / np.sqrt(np.maximum(energy, 1e-8))
+        norm_corr = self._norm
+        np.subtract(self._cand_sq[self.REF_LEN :], self._cand_sq[: -self.REF_LEN], out=norm_corr)  # window energy
+        np.maximum(norm_corr, 1e-8, out=norm_corr)
+        np.sqrt(norm_corr, out=norm_corr)
+        np.divide(corr, norm_corr, out=norm_corr)
 
         best_i = int(np.argmax(norm_corr))
         sub_shift = 0.0

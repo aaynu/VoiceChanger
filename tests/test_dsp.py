@@ -562,3 +562,29 @@ def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert peak < n * 4 + 4096, f"{peak} bytes allocated by a reverb block"
+
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_period_locked_shifter_splice_search_matches_direct_correlation(seed):
+    """The splice search's FFT correlation (now written into scratch arrays) must pick the same target delay as a
+    plain normalised cross-correlation computed directly."""
+    rng = np.random.default_rng(seed)
+    ps = eng.CubicPeriodLockedPitchShifter(SR)
+    ps.buffer[:] = (0.2 * np.sin(2 * np.pi * rng.uniform(60, 180) * np.arange(ps.CAPACITY) / SR)
+                    + 0.02 * rng.standard_normal(ps.CAPACITY)).astype(np.float32)
+    ps.delay_a = float(rng.uniform(500, 1700))
+    w = int(rng.integers(0, ps.CAPACITY))
+    for direction in (-1, 1):
+        got = ps._find_period_locked_delay(w, direction)
+        ref_start = int(w - ps.delay_a)
+        ref = ps.buffer[(ref_start + np.arange(ps.REF_LEN)) & ps.MASK].astype(np.float64)
+        cand_start = int(w - ps.delay_a - direction * ps.MAX_JUMP)
+        cand = ps.buffer[(cand_start + np.arange(ps.SPAN)) & ps.MASK].astype(np.float64)
+        lags = ps.MAX_JUMP - ps.MIN_JUMP + 1
+        corr = np.array([ref @ cand[k : k + ps.REF_LEN] for k in range(lags)])
+        energy = np.array([cand[k : k + ps.REF_LEN] @ cand[k : k + ps.REF_LEN] for k in range(lags)])
+        best = int(np.argmax(corr / np.sqrt(np.maximum(energy, 1e-8))))
+        jump = (ps.MAX_JUMP - best) if direction == -1 else (ps.MIN_JUMP + best)
+        want = float(np.clip(ps.delay_a + direction * jump, 420.0, 1850.0))
+        assert abs(got - want) <= 1.0 + 1e-6  # the parabolic refinement moves it by at most half a sample either way
