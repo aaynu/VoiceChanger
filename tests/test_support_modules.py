@@ -360,3 +360,18 @@ def test_hubert_downloader(isolated_home, qapp, monkeypatch, seed):
         results.clear()
         worker.run()
         assert results == []  # cancelled: no message at all
+
+
+def test_launchers_run_the_self_test_and_ignore_unknown_arguments(monkeypatch):
+    """Both entry points route --self-test to the DSP self-test (no GUI); an argument the launcher does not know must
+    not stop it (the windowed exe has no console to show argparse's usage error on)."""
+    import val_voice_changer
+    import vcomms_main
+
+    ran = []
+    monkeypatch.setattr(val_voice_changer, "run_production_self_test", lambda: ran.append("self-test") or 0)
+    monkeypatch.setattr(val_voice_changer, "run_gui", lambda background=False: ran.append(("gui", background)) or 0)
+    assert val_voice_changer.main(["--self-test"]) == 0
+    assert vcomms_main.main(["--self-test", "--some-shell-flag"]) == 0
+    assert val_voice_changer.main(["--background", "-unknown"]) == 0
+    assert ran == ["self-test", "self-test", ("gui", True)]
