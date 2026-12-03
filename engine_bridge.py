@@ -153,6 +153,7 @@ class EngineBridge(QObject):
         self._report_sending = False
         self._flush_timer: Optional[QTimer] = None
         self._telemetry_timer: Optional[QTimer] = None
+        self._callback_errors_logged = 0  # muted-block count already written to the log
 
     # ======================================================================================================
     # lifecycle (call from the GUI thread)
@@ -541,6 +542,16 @@ class EngineBridge(QObject):
     def _tick(self) -> None:
         cfg = self.config
         t = self.engine.read_telemetry()
+        errors = int(t.get("callback_errors", 0))
+        if errors < self._callback_errors_logged:  # the engine restarted and its count began again
+            self._callback_errors_logged = 0
+        if errors > self._callback_errors_logged:
+            # once per burst, not per block: the log is what a problem report carries
+            applog.get_logger().warning(
+                "Audio callback raised; %d block(s) muted so far (first: %s)",
+                errors, self.engine.last_callback_error or "unknown",
+            )
+            self._callback_errors_logged = errors
         block_size = self._block_size()
         block_ms = block_size / cfg.sample_rate * 1000.0
         peak = t["peak_dsp_ms"] or t["dsp_ms"]
@@ -558,7 +569,8 @@ class EngineBridge(QObject):
                 "load": peak / block_ms if block_ms else 0.0,
                 "roundtrip_ms": block_ms * 2.0 + t["dsp_ms"] + driver_ms,
                 "driver_ms": driver_ms,
-                "xruns": int(t["xruns"]) + int(t["stalls"]),   # "dropouts" on screen: the driver's flags plus real stalls
+                # "dropouts" on screen: the driver's flags, real stalls, and blocks muted because the DSP raised
+                "xruns": int(t["xruns"]) + int(t["stalls"]) + errors,
                 "tag": "MUTED" if cfg.mic_muted else ("BYPASS" if cfg.bypass_effects else ((f"AI: {Path(cfg.onnx_model_path).stem}" if cfg.onnx_model_path else "AI Voice Model") if cfg.enable_onnx else cfg.active_preset)),
             }
         )

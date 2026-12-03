@@ -2396,6 +2396,7 @@ class AudioEngineManager:
             "peak_dsp_ms": peak,
             "xruns": self.xruns,
             "stalls": self.stalls,
+            "callback_errors": self.callback_errors,
         }
 
     def read_session_stats(self) -> Dict[str, float]:

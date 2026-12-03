@@ -359,6 +359,13 @@ def test_flags_and_telemetry(bridge):
     assert bridge.obj._telemetry_timer.interval() == 100  # Lite mode: 10 Hz meters
     status = bridge.wait("status_updated", where=lambda s: s["tag"] == "MUTED")
     assert set(status) >= {"running", "in_db", "out_db", "dsp_ms", "load", "roundtrip_ms", "xruns"}
+    # blocks the callback muted because the DSP raised are dropouts too, and are logged once per burst
+    engine = bridge.obj.engine
+    engine.last_callback_error, engine.callback_errors = "ValueError: boom", 3
+    status = bridge.wait("status_updated", where=lambda s: s["xruns"] >= 3)
+    assert bridge.obj._callback_errors_logged == 3
+    engine.callback_errors = 0  # a restart begins the count again
+    assert pump(lambda: bridge.obj._callback_errors_logged == 0)
     bridge.call("set_telemetry_active", False)
     pump(timeout=0.05)
     count = len(bridge.got["status_updated"])
