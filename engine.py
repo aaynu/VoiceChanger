@@ -2170,6 +2170,7 @@ class RealTimeDSPChain:
         self.ring_phase: float = 0.0
         self.gate_env: float = 0.0
         self.slow_rms: float = 0.01
+        self._applied_out_gain: float = 1.0    # output gain the last block ended on
         self._prev_sib_blend: float = 0.0      # last block's sibilant / plosive restore amounts (ramped from)
         self._prev_plosive_blend: float = 0.0
         self.band_zi = np.zeros((1, 2, 2), dtype=np.float32)
@@ -2404,7 +2405,16 @@ class RealTimeDSPChain:
         # 9. Output Gain & Soft-Knee Limiter (-1.0 dBFS Ceiling = 0.891)
         ceiling = np.float32(0.891)
         inv_ceiling = np.float32(1.0 / 0.891)
-        np.multiply(x, snap.out_gain * inv_ceiling, out=x)
+        prev_gain, gain = self._applied_out_gain, snap.out_gain
+        if prev_gain == gain:
+            np.multiply(x, gain * inv_ceiling, out=x)
+        else:
+            # a preset hotkey or a gain slider changes the output level: ramp it over this block instead of stepping
+            # (up to 24 dB between presets, a loud click in the middle of a word)
+            np.multiply(self._ramp_steps[:n], (gain - prev_gain) * inv_ceiling / n, out=scratch_a)
+            np.add(scratch_a, prev_gain * inv_ceiling, out=scratch_a)
+            np.multiply(x, scratch_a, out=x)
+            self._applied_out_gain = gain
         fast_pade_tanh_inplace(x, scratch_a, scratch_b)
         np.multiply(x, ceiling, out=x)
 

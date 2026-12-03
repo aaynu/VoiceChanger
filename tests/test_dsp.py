@@ -653,3 +653,32 @@ def test_consonant_restore_blend_ramps_and_lands_on_the_new_amount(seed):
     untouched = x.copy()
     chain._blend_ramped(untouched, src, 0.0, 0.005, duck, np.zeros(n, np.float32), np.zeros(n, np.float32))
     assert np.array_equal(untouched, x)  # both amounts negligible: nothing mixed in
+
+
+def test_output_gain_change_ramps_over_one_block():
+    """Switching preset (or moving the gain slider) can change the output gain by up to 24 dB: it is ramped over the
+    next block, then held, instead of stepping at the block edge."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    steady, switched = eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR)
+    for c in (steady, switched):
+        c.update_parameters(eng.VoiceParameters(output_gain_db=-12.0, **base))
+    x = (0.003 * np.sin(2 * np.pi * 997 * np.arange(256 * 60) / SR)).astype(np.float32)  # limiter stays linear
+    blocks = [x[i * 256 : (i + 1) * 256] for i in range(60)]
+    for b in blocks[:50]:
+        steady.process_block(b.copy())
+        switched.process_block(b.copy())
+    switched.update_parameters(eng.VoiceParameters(output_gain_db=12.0, **base))
+    ratio = []
+    for b in blocks[50:52]:
+        a = steady.process_block(b.copy()).astype(np.float64)
+        s2 = switched.process_block(b.copy()).astype(np.float64)
+        ok = np.abs(a) > 1e-4
+        ratio.append(np.where(ok, s2 / np.where(ok, a, 1.0), np.nan))
+    ramp, held = ratio
+    target = 10 ** (24 / 20)
+    assert abs(np.nanmedian(held) - target) < 0.02 * target  # the new gain is reached and held
+    pos = np.flatnonzero(~np.isnan(ramp))
+    r = ramp[pos]
+    assert r[0] < 1.2 and abs(r[-1] - target) < 0.1 * target  # from the old gain to the new one, in one block
+    per_sample = np.diff(r) / np.diff(pos)
+    assert np.all(per_sample > -1e-3) and per_sample.max() < 0.1  # smoothly: ~0.06 per sample, no step
