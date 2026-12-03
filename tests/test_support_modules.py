@@ -91,7 +91,8 @@ def test_post_report_outcomes(seed):
             return result
         return opener
 
-    ok_cases = [FakeResponse(200, b'{"ok": true}'), FakeResponse(201, b""), FakeResponse(200, b"not json")]
+    ok_cases = [FakeResponse(200, b'{"ok": true}'), FakeResponse(201, b""), FakeResponse(200, b"not json"),
+                FakeResponse(200, b"[" * 100000)]  # a 2xx body nested past the recursion limit is not a crash
     bad_cases = [FakeResponse(500), FakeResponse(200, b'{"ok": false}'), FakeResponse(200, b'{"errors": ["x"]}'),
                  urllib.error.HTTPError("u", 403, "no", {}, None), urllib.error.URLError("dns"), TimeoutError()]
     reply = rnd.choice(["", "me@example.com"])

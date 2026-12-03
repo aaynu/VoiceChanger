@@ -193,7 +193,7 @@ def post_report(
         raise ReportError(f"the service answered HTTP {status}")
     try:
         answer = json.loads(raw.decode("utf-8")) if raw else {}
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         answer = {}
     if isinstance(answer, dict) and (answer.get("ok") is False or answer.get("success") is False or answer.get("errors")):
         raise ReportError("the service rejected the report")

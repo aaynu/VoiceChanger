@@ -111,6 +111,8 @@ def test_hotkey_store(isolated_home, seed):
     assert [p.name for p in path.parent.iterdir()] == ["hotkeys.json"]
     path.write_text("{ damaged", encoding="utf-8")
     assert hk.load_store() is None
+    path.write_text("[" * 100000, encoding="utf-8")  # nested past the recursion limit: unreadable, not a crash
+    assert hk.load_store() is None
     path.write_text(json.dumps({"hotkeys": "nope"}), encoding="utf-8")
     assert hk.load_store() is None
     path.write_text("﻿" + json.dumps({"version": 1, "hotkeys": {"mute": "Ctrl+M"}}), encoding="utf-8")
