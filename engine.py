@@ -821,7 +821,9 @@ class CubicPeriodLockedPitchShifter:
         self.lfo_phase2 = (self.lfo_phase2 + 2.0 * np.pi * 1.9 * dt) % (2.0 * np.pi)
         laryngeal_drift = 0.045 * np.sin(self.lfo_phase1) + 0.025 * np.cos(self.lfo_phase2)
 
-        self.env_tracker = 0.92 * self.env_tracker + 0.08 * max(block_rms, 0.005)
+        # tuned per 256-sample piece at 48 kHz; scaled to this piece's duration so a 128 buffer tracks equally fast
+        keep = 0.92 ** (n * 187.5 / self.sr)
+        self.env_tracker = keep * self.env_tracker + (1.0 - keep) * max(block_rms, 0.005)
         stress_ratio = float(np.clip((block_rms - self.env_tracker) / (self.env_tracker + 0.01), -0.8, 1.2))
         prosody_mod = stress_ratio * (0.12 if semitones > 0 else 0.06)
 
@@ -1003,8 +1005,10 @@ class PsychoacousticFormantAndGlottalEngine:
         np.subtract(self._delta_log, mean_pass, out=self._delta_log)
         np.clip(self._delta_log, -3.0, 3.0, out=self._delta_log)
 
-        np.multiply(self.smooth_delta, 0.62, out=self.smooth_delta)
-        np.multiply(self._delta_log, 0.38, out=self._delta_log)
+        # envelope smoothing tuned per 256-sample piece; scaled so a 128 buffer (one analysis per 128) smooths the same
+        keep = 0.62 ** (n * 187.5 / self.sr)
+        np.multiply(self.smooth_delta, keep, out=self.smooth_delta)
+        np.multiply(self._delta_log, 1.0 - keep, out=self._delta_log)
         np.add(self.smooth_delta, self._delta_log, out=self.smooth_delta)
 
         c_diff = _irfft_into(self.smooth_delta, self._cep)

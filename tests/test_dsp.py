@@ -839,3 +839,27 @@ def test_drive_change_crossfades_over_one_block():
     assert np.all(np.abs(np.diff(gain) / np.diff(pos)) < 0.05)
     ok2 = np.abs(c) > 3e-4
     assert abs(np.median(d[ok2] / c[ok2]) - target) < 0.03 * target  # then the drive is simply on
+
+
+def test_pitch_and_formant_smoothing_do_not_depend_on_the_block_size():
+    """The shifter's level tracker and the formant engine's envelope smoothing advanced once per piece (at most 256
+    samples), so with the 128 buffer they ran twice as fast. A tone of exactly 375 Hz repeats every 128 samples, so
+    every analysis frame is identical whatever the hop, and the smoothing states must match at shared instants."""
+    k = np.arange(512 * 16)
+    x = (0.1 * np.sin(2 * np.pi * 375.0 * k / SR)).astype(np.float32)
+    states = {}
+    for n in (128, 256):
+        ps = eng.CubicPeriodLockedPitchShifter(SR)
+        fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+        trk, smooth = [], []
+        for i in range(0, len(x), n):
+            blk = x[i : i + n]
+            ps.process_into(blk.copy(), -4.0, 0.08 if i < 512 * 8 else 0.01)  # loud, then quiet: the tracker moves
+            fe.process_into(blk.copy(), -4.0, -2.0)
+            if (i + n) % 512 == 0:
+                trk.append(ps.env_tracker)
+                smooth.append(fe.smooth_delta.copy())
+        states[n] = (np.array(trk), np.array(smooth))
+    assert np.allclose(states[128][0], states[256][0], rtol=1e-4)
+    # the first analyses see a half-empty window (different at each hop); compare once that start-up has died away
+    assert np.allclose(states[128][1][5:], states[256][1][5:], atol=2e-3)
