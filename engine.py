@@ -1213,6 +1213,7 @@ class ONNXVoiceStreamer:
         self.last_error = ""
         self.error_count = 0
         self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
+        self.loaded_path = ""  # the model file currently loaded ("" when none)
         # After a pause the callback publishes where the new audio starts (then bumps the generation); the worker skips
         # the input written before it and drops any chunk it was converting from it
         self._resume_write_pos: int = 0
@@ -1963,12 +1964,14 @@ class ONNXVoiceStreamer:
                 self._reset_stream_state()
                 self.active = True
                 self._start_worker()
+                self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
                 return True, f"RVC Loaded on {prov_str}"
             else:
                 self.is_rvc = False
                 self.input_name = inputs[0].name
                 self.active = True
+                self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
                 return True, f"Direct Model Loaded on {prov_str}"
         except Exception as exc:
@@ -1981,6 +1984,7 @@ class ONNXVoiceStreamer:
         """Forgets the model (and frees its memory). Stops the background worker thread."""
         self.active = False
         self._stop_worker()
+        self.loaded_path = ""
         self.session = None
         self.hubert_session = None
         self.is_rvc = False

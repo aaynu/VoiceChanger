@@ -252,6 +252,12 @@ def test_ai_model_paths(bridge, onnx_models):
     pump(lambda: bridge.obj.config.enable_onnx)
     status = bridge.wait("status_updated", where=lambda s: s["tag"].startswith("AI:"))
     assert status["tag"] == "AI: rvc_okada"
+    # a profile that names another model loads it at once (not only at the next engine start)
+    profile = Path(onnx_models["rvc_webui"]).parent / "ai_profile.json"
+    eng.save_profile(eng.AppConfig(enable_onnx=True, onnx_model_path=str(onnx_models["rvc_webui"])), profile)
+    bridge.call("load_profile", str(profile))
+    assert pump(lambda: bridge.obj.engine.dsp.onnx_streamer.loaded_path == str(onnx_models["rvc_webui"]))
+    assert bridge.obj.engine.dsp.onnx_streamer.active and bridge.obj.config.enable_onnx
     bridge.call("prepare_report", "Qt test")
     diag = bridge.wait("report_ready")["diagnostics"]
     assert "AI model: loaded (RVC)" in diag

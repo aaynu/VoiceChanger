@@ -1128,6 +1128,22 @@ class EngineBridge(QObject):
         self._publish_everything()
         self.profile_changed.emit({"path": str(Path(path).resolve()), "autoloaded": False})
         self._notify("success", "Profile loaded", Path(path).name)
+        self._sync_ai_model_with_config()
+
+    def _sync_ai_model_with_config(self) -> None:
+        """A loaded profile can switch the AI voice on, or name another model. Without loading it here the callback
+        would mute the voice (AI on, no model) until the next engine start, with nothing on screen saying why."""
+        cfg = self.config
+        streamer = self.engine.dsp.onnx_streamer
+        if not cfg.enable_onnx or (streamer.active and streamer.loaded_path == cfg.onnx_model_path):
+            return
+        if cfg.onnx_model_path:
+            self.load_onnx_model(cfg.onnx_model_path)  # reports success, a failure, or the HuBERT download
+            return
+        cfg.enable_onnx = False
+        self._notify("warning", "No Model Selected", "The profile turns the AI voice on but names no model.")
+        self.flags_changed.emit(self._flags_payload())
+        self.onnx_changed.emit(self._onnx_payload("No model selected."))
 
     @pyqtSlot(str)
     def load_onnx_model(self, path: str) -> None:
