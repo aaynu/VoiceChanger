@@ -2741,32 +2741,38 @@ class AudioEngineManager:
             return
 
         bypass = self.config.bypass_effects
-        if bypass and self._bypass_applied:
-            processed = mono_in
-        else:
-            try:
-                processed = self.dsp.process_block(mono_in, use_onnx=self.config.enable_onnx)
-                if bypass != self._bypass_applied:
-                    # the bypass hotkey: crossfade between the effect and the raw voice over this block instead of
-                    # switching mid-waveform (a click, and a level jump since the raw voice skips the limiter)
-                    src, dst = (processed, mono_in) if bypass else (mono_in, processed)
-                    ramp = self._fade_gain[:frames]
-                    np.multiply(self._fade_steps[:frames], 1.0 / frames, out=ramp)
-                    mixed = self._scratch_out[:frames]
-                    np.subtract(dst, src, out=mixed)
-                    np.multiply(mixed, ramp, out=mixed)
-                    np.add(mixed, src, out=mixed)
-                    processed = mixed
-                    self._bypass_applied = bypass
-            except Exception as exc:
+        bypassed = bypass and self._bypass_applied
+        try:
+            # The effects run while bypassed too, their output unused, so their filters, delay lines, reverb and AI
+            # voice stay current: turning the bypass off fades into the effect as it is now. Skipping them froze
+            # whatever they held when the bypass went on, and the reverb tail of the words said just before it came
+            # back as a ghost echo after it.
+            processed = self.dsp.process_block(mono_in, use_onnx=self.config.enable_onnx)
+            if bypassed:
+                processed = mono_in
+            elif bypass != self._bypass_applied:
+                # the bypass hotkey: crossfade between the effect and the raw voice over this block instead of
+                # switching mid-waveform (a click, and a level jump since the raw voice skips the limiter)
+                src, dst = (processed, mono_in) if bypass else (mono_in, processed)
+                ramp = self._fade_gain[:frames]
+                np.multiply(self._fade_steps[:frames], 1.0 / frames, out=ramp)
+                mixed = self._scratch_out[:frames]
+                np.subtract(dst, src, out=mixed)
+                np.multiply(mixed, ramp, out=mixed)
+                np.add(mixed, src, out=mixed)
+                processed = mixed
+                self._bypass_applied = bypass
+        except Exception as exc:
+            self.callback_errors += 1
+            if self.callback_errors == 1:
+                self.last_callback_error = f"{type(exc).__name__}: {exc}"
+            if not bypassed:
                 # sounddevice aborts the stream on any exception that leaves the callback: the voice would be gone
                 # until a restart. Send silence for this block (never the raw mic), count it, and keep streaming.
                 outdata.fill(0.0)
                 self.latest_out_db = -80.0
-                self.callback_errors += 1
-                if self.callback_errors == 1:
-                    self.last_callback_error = f"{type(exc).__name__}: {exc}"
                 return
+            processed = mono_in  # bypassed: the raw voice was going out anyway, and still does
 
         target = 0.0 if muted else 1.0
         if self._mute_gain != target:
