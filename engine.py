@@ -2354,6 +2354,9 @@ class RealTimeDSPChain:
 
         # 3. Optional ONNX AI Voice Model Inference (Zero-Roll Mirror Buffer / Asynchronous SPSC Neural Pipeline)
         if use_onnx:
+            # the preset effects are skipped while the AI voice runs; keep their input history current for the switch back
+            self.human_shifter.process_into(x, 0.0)
+            self.formant_engine.process_into(x, 0.0, 0.0)
             if self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
@@ -2381,12 +2384,12 @@ class RealTimeDSPChain:
             plosive_blend = float(np.clip(onset_crest * 0.45, 0.0, 0.40))
 
             # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter with Laryngeal Micro-Drift
-            if abs(p.pitch_semitones) >= 0.05:
-                self.human_shifter.process_into(x, p.pitch_semitones, block_rms)
+            # Called even at 0 semitones (it then only records the input): a delay line left unfed while a pitch-0
+            # preset is on would replay ~170 ms of old speech when a pitched preset comes back
+            self.human_shifter.process_into(x, p.pitch_semitones, block_rms)
 
             # 4b. Minimum-Phase Cepstral Formant, Piriform Anchor & Glottal OQ Engine
-            if abs(p.pitch_semitones) >= 0.05 or snap.has_formant:
-                self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)
+            self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)  # same: keeps its window current
 
             # Restore crisp natural sibilants and plosive attacks during unvoiced phonemes
             # (ramped from the previous block's amounts: a blend that jumps at the block edge is a gain step, a click)

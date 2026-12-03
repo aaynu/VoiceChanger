@@ -700,3 +700,27 @@ def test_reverb_switched_back_on_does_not_replay_an_old_tail():
     y = x.copy()
     rv.process_into(y, 0.3)
     assert np.all(np.isfinite(y)) and np.abs(y).max() > 0  # and it works normally again
+
+
+def test_pitched_preset_coming_back_does_not_replay_old_speech():
+    """With a pitch-0 preset on, the pitch shifter's delay line was not fed; switching back to a pitched preset read
+    ~170 ms of the speech from before the switch (here a 500 Hz tone, shifted to ~397 Hz) into the new audio."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    chain = eng.RealTimeDSPChain(SR)
+    pitched = eng.VoiceParameters(pitch_semitones=-4.0, **base)
+    chain.update_parameters(pitched)
+    k = np.arange(256)
+    old = lambda i: (0.2 * np.sin(2 * np.pi * 500 * (k + 256 * i) / SR)).astype(np.float32)
+    new = lambda i: (0.2 * np.sin(2 * np.pi * 150 * (k + 256 * i) / SR)).astype(np.float32)
+    for i in range(100):
+        chain.process_block(old(i))
+    chain.update_parameters(eng.VoiceParameters(pitch_semitones=0.0, **base))  # e.g. the Radio preset
+    for i in range(100):
+        chain.process_block(new(i))
+    chain.update_parameters(pitched)
+    out = np.concatenate([chain.process_block(new(100 + i)).copy() for i in range(8)])
+    spec = np.abs(np.fft.rfft(out * np.hanning(len(out))))
+    freqs = np.fft.rfftfreq(len(out), 1 / SR)
+    ghost = spec[(freqs > 370) & (freqs < 420)].max()
+    voice = spec[(freqs > 100) & (freqs < 160)].max()
+    assert ghost < 0.05 * voice, (ghost, voice)
