@@ -94,7 +94,10 @@ class FakeSoundDevice:
 
     def rec(self, frames, samplerate, channels, dtype, device=None, extra_settings=None):
         data = self.rec_result if self.rec_result is not None else np.zeros(frames, np.float32)
-        return np.asarray(data[:frames], dtype=np.float32).reshape(-1, 1)
+        data = np.asarray(data[:frames], dtype=np.float32)
+        if data.ndim == 2:  # a test gave per-channel data: hand back as many channels as were asked for
+            return data[:, :channels]
+        return np.tile(data.reshape(-1, 1), (1, channels))
 
     def playrec(self, data, samplerate, channels, dtype, device=None, extra_settings=None):
         out = self.playrec_fn(np.asarray(data)[:, 0]) if self.playrec_fn else np.zeros(len(data), np.float32)

@@ -2790,17 +2790,33 @@ def run_audio_path_test(
     def to_db(value: float) -> float:
         return max(-80.0, 20.0 * float(np.log10(value + 1e-12)))
 
-    # 1. Microphone capture
-    mic = sd.rec(
+    # 1. Microphone capture, with as many channels as the engine opens (up to 2): a headset that only talks on its
+    # right channel is fine for the engine (it picks the live channel) and must not fail this test as "silent"
+    try:
+        mic_channels = min(2, max(1, int(sd.query_devices(in_idx)["max_input_channels"])))
+    except Exception:
+        mic_channels = 1
+    rec = sd.rec(
         int(2.0 * sample_rate),
         samplerate=sample_rate,
-        channels=1,
+        channels=mic_channels,
         dtype="float32",
         device=in_idx,
         extra_settings=shared_settings(in_idx),
     )
     sd.wait()
-    mic = np.ascontiguousarray(mic[:, 0])
+    rec = np.asarray(rec, dtype=np.float32).reshape(len(rec), -1)
+    if rec.shape[1] >= 2:
+        e0, e1 = float(np.dot(rec[:, 0], rec[:, 0])), float(np.dot(rec[:, 1], rec[:, 1]))
+        if e0 > 1e-7 and e1 < 1e-8:      # the same choice the callback makes
+            mic = rec[:, 0]
+        elif e1 > 1e-7 and e0 < 1e-8:
+            mic = rec[:, 1]
+        else:
+            mic = 0.5 * (rec[:, 0] + rec[:, 1])
+    else:
+        mic = rec[:, 0]
+    mic = np.ascontiguousarray(mic, dtype=np.float32)
     mic_peak_db = to_db(float(np.max(np.abs(mic))))
     mic_rms_db = to_db(float(np.sqrt(np.mean(mic * mic))))
     if mic_peak_db < -50.0:

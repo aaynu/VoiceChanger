@@ -246,6 +246,10 @@ def test_audio_path_test_failures(fake_sd):
     fake_sd.playrec_fn = lambda sent: (0.5 * np.sign(np.sin(2 * np.pi * 333 * np.arange(len(sent)) / 48000))).astype(np.float32)
     passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
     assert not passed and "distorted" in lines[-1]
+    right_only = np.stack([np.zeros(96000, np.float32), mic_take(0.3)], axis=1)  # headset talking on the right
+    fake_sd.rec_result = right_only
+    passed, lines = eng.run_audio_path_test(MIC, SPEAKERS, eng.VoiceParameters())
+    assert passed and lines[0].startswith("[PASS] Mic"), lines
     fake_sd.devices[CABLE_OUT]["max_input_channels"] = 0
     passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
     assert not passed and "could not find" in lines[-1]
