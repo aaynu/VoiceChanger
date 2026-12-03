@@ -2470,6 +2470,10 @@ class AudioEngineManager:
         self._current_out_idx: Optional[int] = None
         self._current_mon_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._mute_gain: float = 1.0  # 1 = live, 0 = muted; a change is faded over one block
+        self._fade_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
+        self._fade_gain = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._scratch_out = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
         self._mic_layout_votes: int = 0  # consecutive blocks that asked for another layout
 
@@ -2595,7 +2599,8 @@ class AudioEngineManager:
         in_rms = math.sqrt(float(np.dot(mono_in, mono_in)) / max(frames, 1) + 1e-12)
         self.latest_in_db = max(-80.0, 20.0 * math.log10(in_rms))
 
-        if self.config.mic_muted:
+        muted = self.config.mic_muted
+        if muted and self._mute_gain == 0.0:  # fully muted (the fade-out already ran)
             outdata.fill(0.0)
             self.latest_out_db = -80.0
             dsp_ms = (time.perf_counter() - t0) * 1000.0
@@ -2622,6 +2627,18 @@ class AudioEngineManager:
                 if self.callback_errors == 1:
                     self.last_callback_error = f"{type(exc).__name__}: {exc}"
                 return
+
+        target = 0.0 if muted else 1.0
+        if self._mute_gain != target:
+            # mute / unmute fades over this one block (~5 ms) instead of cutting mid-waveform: no click for the team
+            prev = self._mute_gain
+            ramp = self._fade_gain[:frames]
+            np.multiply(self._fade_steps[:frames], (target - prev) / frames, out=ramp)
+            np.add(ramp, prev, out=ramp)
+            faded = self._scratch_out[:frames]
+            np.multiply(processed, ramp, out=faded)  # into scratch: in bypass, processed is the driver's input buffer
+            processed = faded
+            self._mute_gain = target
 
         out_rms = math.sqrt(float(np.dot(processed, processed)) / max(frames, 1) + 1e-12)
         self.latest_out_db = max(-80.0, 20.0 * math.log10(out_rms))
@@ -2693,6 +2710,7 @@ class AudioEngineManager:
             self.last_callback_error = ""
             self._mic_layout = -1
             self._mic_layout_votes = 0
+            self._mute_gain = 0.0 if self.config.mic_muted else 1.0
             self._last_cb_t0 = 0.0
             self.peak_dsp_ms = 0.0
             self._dsp_blocks = 0

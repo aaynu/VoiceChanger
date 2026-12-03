@@ -145,8 +145,10 @@ def test_mute_bypass_and_monitor(fake_sd, seed):
     indata = np.stack([mono, mono], axis=1)
     cfg = manager.config
     cfg.mic_muted = True
+    stream.run_block(indata)  # the fade-out block (see test_mute_fades_instead_of_cutting)
     assert not stream.run_block(indata).any() and manager.latest_out_db == -80.0
     cfg.mic_muted, cfg.bypass_effects = False, True
+    stream.run_block(indata)  # the fade-in block
     assert np.allclose(stream.run_block(indata)[:, 0], mono)  # raw voice, unprocessed
     cfg.bypass_effects = False
     heard = []
@@ -556,4 +558,27 @@ def test_meters_are_plain_floats_in_dbfs(fake_sd):
     assert abs(manager.latest_in_db - 20 * np.log10(rms)) < 1e-3 and abs(manager.latest_out_db - manager.latest_in_db) < 1e-3
     stream.run_block(np.zeros((256, 2), np.float32))
     assert manager.latest_in_db == -80.0 and manager.latest_out_db == -80.0
+    manager.stop_engine()
+
+
+def test_mute_fades_instead_of_cutting(fake_sd):
+    """Muting used to zero the output mid-waveform (a click everyone in the channel hears); it now fades over one
+    block, then is exact silence, and unmuting fades back in. An engine started muted begins silent, with no fade."""
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)  # bypass: output = input, easy to compare
+    mono = tone(256, 300.0, amp=0.5)
+    indata = np.stack([mono, mono], axis=1)
+    assert np.allclose(stream.run_block(indata)[:, 0], mono)
+    manager.config.mic_muted = True
+    fade = stream.run_block(indata)[:, 0]
+    gain = np.arange(256, 0, -1, dtype=np.float32) / 256 - 1 / 256  # 1 - k/256 for k = 1..256
+    assert np.allclose(fade, mono * gain, atol=1e-6) and fade[-1] == 0.0
+    assert not stream.run_block(indata).any()
+    manager.config.mic_muted = False
+    fade_in = stream.run_block(indata)[:, 0]
+    assert np.allclose(fade_in, mono * (np.arange(1, 257, dtype=np.float32) / 256), atol=1e-6)
+    assert np.allclose(stream.run_block(indata)[:, 0], mono)
+    assert np.array_equal(indata[:, 0], mono)  # the driver's input buffer is never written to
+    manager.stop_engine()
+    manager, stream, _ = started_engine(fake_sd, mic_muted=True)
+    assert not stream.run_block(indata).any()
     manager.stop_engine()
