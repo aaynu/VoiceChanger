@@ -133,6 +133,7 @@ def test_load_failures_are_reported(onnx_models, tmp_path):
     assert streamer.load_model(str(tmp_path / "missing.onnx")) == (False, "Model file not found.")
     ok, msg = streamer.load_model(str(onnx_models["rvc_no_hubert"]))
     assert not ok and msg.startswith("NEED_HUBERT")
+    assert streamer.session is None and not streamer.is_rvc  # the generator is not kept resident meanwhile
     ok, msg = streamer.load_model(str(onnx_models["rvc_unknown_input"]))
     assert not ok and "'mystery'" in msg, msg
     ok, msg = streamer.load_model(str(onnx_models["rvc_wrong_dim"]))  # reported at load, not as endless silence
@@ -142,6 +143,7 @@ def test_load_failures_are_reported(onnx_models, tmp_path):
     garbage.write_bytes(b"not a model at all")
     ok, msg = streamer.load_model(str(garbage))
     assert not ok and msg
+    assert streamer.session is None and streamer.hubert_session is None and not streamer.is_rvc
 
 
 @pytest.mark.parametrize("model", ["rvc_okada", "rvc_webui", "rvc_fp16"])

@@ -1841,7 +1841,7 @@ class ONNXVoiceStreamer:
                 ]
                 hubert_path = next((c for c in candidates if os.path.isfile(c) and os.path.getsize(c) > 10_000_000), None)
                 if not hubert_path:
-                    self.active = False
+                    self.unload()  # do not keep the generator (hundreds of MB) resident while the download is offered
                     return False, "NEED_HUBERT:RVC model detected! HuBERT base model (vec-768-layer-12.onnx) is required."
 
                 self.hubert_session = rt.InferenceSession(hubert_path, sess_options=sess_opts, providers=available)
@@ -1869,7 +1869,9 @@ class ONNXVoiceStreamer:
                 prov_str = self._format_provider(self.session.get_providers()[0])
                 return True, f"Direct Model Loaded on {prov_str}"
         except Exception as exc:
-            self.active = False
+            # e.g. HuBERT fails to open after the generator did: leave nothing half loaded (is_rvc set, a session
+            # held, the old worker's rings) that a status read or the next load would trip over
+            self.unload()
             return False, str(exc)
 
     def unload(self) -> None:
