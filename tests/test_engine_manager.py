@@ -521,3 +521,23 @@ def test_a_dsp_exception_mutes_the_block_instead_of_ending_the_stream(fake_sd, m
     stats = manager.read_session_stats()
     assert stats["callback_errors"] == 3 and "ValueError: boom" in stats["last_callback_error"]
     manager.stop_engine()
+
+
+def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
+    """A mic on the left channel whose right channel carries a noise floor near the 'dead channel' threshold used to
+    flip between left-only and the average block by block: a 6 dB level step every 5 ms."""
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)  # bypass: the output is the chosen mono input
+    rng = np.random.default_rng(3)
+    peaks = []
+    for k in range(40):
+        mono = tone(256, 220.0, amp=0.3)
+        level = 3e-6 if k % 2 else 1e-5  # right-channel energy alternates just under / over 1e-8 per block
+        right = (level * rng.standard_normal(256)).astype(np.float32)
+        out = stream.run_block(np.stack([mono, right], axis=1))
+        peaks.append(float(np.abs(out[:, 0]).max()))
+    assert max(peaks[1:]) - min(peaks[1:]) < 0.01, peaks
+    # a real change (the mic moves to the right channel) is still followed, after a short hold
+    for _ in range(12):
+        out = stream.run_block(np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1))
+    assert abs(float(np.abs(out[:, 0]).max()) - 0.3) < 0.01
+    manager.stop_engine()

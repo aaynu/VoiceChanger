@@ -2346,6 +2346,8 @@ class AudioEngineManager:
     so the audio thread never touches a UI object or emits a signal.
     """
 
+    MIC_LAYOUT_SWITCH_BLOCKS = 8  # ~43 ms at 256 samples: a stereo mic's channel choice changes only when it holds
+
     def __init__(self, config: AppConfig, on_status: Optional[Callable[[str], None]] = None):
         self.config = config
         self.on_status = on_status  # called synchronously by start/stop_engine, on the caller's thread
@@ -2380,6 +2382,8 @@ class AudioEngineManager:
         self._current_out_idx: Optional[int] = None
         self._current_mon_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
+        self._mic_layout_votes: int = 0  # consecutive blocks that asked for another layout
 
     def _set_status(self, text: str) -> None:
         self.status_text = text
@@ -2474,8 +2478,24 @@ class AudioEngineManager:
                 e0 = float(np.dot(ch0, ch0))
                 e1 = float(np.dot(ch1, ch1))
                 if e0 > 1e-7 and e1 < 1e-8:
-                    mono_in = ch0
+                    wanted = 1
                 elif e1 > 1e-7 and e0 < 1e-8:
+                    wanted = 2
+                else:
+                    wanted = 0
+                # Hysteresis: a dead channel whose noise floor sits near the threshold would otherwise flip the
+                # layout block by block, and every flip is a 6 dB step (one channel vs. the average with silence)
+                if wanted == self._mic_layout:
+                    self._mic_layout_votes = 0
+                else:
+                    self._mic_layout_votes += 1
+                    if self._mic_layout_votes >= self.MIC_LAYOUT_SWITCH_BLOCKS or self._mic_layout < 0:
+                        self._mic_layout = wanted
+                        self._mic_layout_votes = 0
+                layout = self._mic_layout
+                if layout == 1:
+                    mono_in = ch0
+                elif layout == 2:
                     mono_in = ch1
                 else:
                     mono_in = self._scratch_mono[:frames]
@@ -2582,6 +2602,8 @@ class AudioEngineManager:
             self.stalls = 0
             self.callback_errors = 0
             self.last_callback_error = ""
+            self._mic_layout = -1
+            self._mic_layout_votes = 0
             self._last_cb_t0 = 0.0
             self.peak_dsp_ms = 0.0
             self._dsp_blocks = 0
