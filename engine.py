@@ -2187,6 +2187,8 @@ class RealTimeDSPChain:
         self.gate_env: float = 0.0
         self.slow_rms: float = 0.01
         self._applied_out_gain: float = 1.0    # output gain the last block ended on
+        self._ring_mix_applied: float = 0.0    # ring-mod mix the last block ended on
+        self._ring_hz: float = 50.0            # its carrier (kept while the effect fades out)
         self._prev_sib_blend: float = 0.0      # last block's sibilant / plosive restore amounts (ramped from)
         self._prev_plosive_blend: float = 0.0
         self.band_zi = np.zeros((1, 2, 2), dtype=np.float32)
@@ -2399,17 +2401,30 @@ class RealTimeDSPChain:
             self._prev_plosive_blend = plosive_blend
 
             # 4c. Phase-Continuous Ring Modulator (In-place algebraic blend)
-            if p.ring_mod_mix > 0.01 and p.ring_mod_hz > 1.0:
-                rad_freq = 2.0 * np.pi * p.ring_mod_hz
+            # (the mix ramps from the last block's amount, so switching to or from a ring-mod preset fades the
+            # effect in or out over one block instead of jumping the gain by up to 2x mid-waveform)
+            ring_on = p.ring_mod_mix > 0.01 and p.ring_mod_hz > 1.0
+            ring_target = p.ring_mod_mix if ring_on else 0.0
+            ring_prev = self._ring_mix_applied
+            if ring_on:
+                self._ring_hz = p.ring_mod_hz
+            if ring_target > 0.01 or ring_prev > 0.01:
+                rad_freq = 2.0 * np.pi * self._ring_hz
                 np.multiply(self._time_steps[:n], rad_freq, out=scratch_a)
                 np.add(scratch_a, self.ring_phase, out=scratch_a)
                 np.sin(scratch_a, out=scratch_a)
                 self.ring_phase = float((self.ring_phase + rad_freq * (n / self.sr)) % (2.0 * np.pi))
 
                 np.subtract(scratch_a, 1.0, out=scratch_a)
-                np.multiply(scratch_a, p.ring_mod_mix, out=scratch_a)
+                if ring_target == ring_prev:
+                    np.multiply(scratch_a, ring_target, out=scratch_a)
+                else:
+                    np.multiply(self._ramp_steps[:n], (ring_target - ring_prev) / n, out=scratch_b)
+                    np.add(scratch_b, ring_prev, out=scratch_b)
+                    np.multiply(scratch_a, scratch_b, out=scratch_a)
                 np.add(scratch_a, 1.0, out=scratch_a)
                 np.multiply(x, scratch_a, out=x)
+            self._ring_mix_applied = ring_target
 
             # 4d. Comms Drive / Saturation (In-place Rational Pade Approximant)
             if p.drive_db > 0.1:

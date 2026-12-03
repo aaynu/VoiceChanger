@@ -724,3 +724,32 @@ def test_pitched_preset_coming_back_does_not_replay_old_speech():
     ghost = spec[(freqs > 370) & (freqs < 420)].max()
     voice = spec[(freqs > 100) & (freqs < 160)].max()
     assert ghost < 0.05 * voice, (ghost, voice)
+
+
+def test_ring_mod_fades_in_and_out_with_the_preset():
+    """Switching to or from a ring-mod preset (KAY/O) used to apply or drop the full mix at a block edge."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    plain, ringed = eng.VoiceParameters(**base), eng.VoiceParameters(ring_mod_hz=52.0, ring_mod_mix=0.8, **base)
+    steady, switched = eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR)
+    for c in (steady, switched):
+        c.update_parameters(plain)
+    k = np.arange(256)
+    x = lambda i: (0.003 * np.sin(2 * np.pi * 997 * (k + 256 * i) / SR)).astype(np.float32)
+    for i in range(30):
+        steady.process_block(x(i))
+        switched.process_block(x(i))
+    switched.update_parameters(ringed)
+    a = steady.process_block(x(30)).astype(np.float64)
+    b = switched.process_block(x(30)).astype(np.float64)
+    ok = np.abs(a) > 3e-4
+    gain = b[ok] / a[ok]
+    # the ring modulator multiplies by 1 + mix * (sin - 1); with the mix ramping from 0, the first samples are ~unity
+    assert abs(gain[0] - 1.0) < 0.05
+    pos = np.flatnonzero(ok)
+    assert np.all(np.abs(np.diff(gain) / np.diff(pos)) < 0.05)
+    for i in range(31, 40):
+        switched.process_block(x(i))
+    switched.update_parameters(plain)  # and out again: the effect fades over a block, then is gone
+    switched.process_block(x(40))
+    steady_tail = [steady.process_block(x(i)).copy() for i in range(31, 42)][-1]
+    assert np.allclose(switched.process_block(x(41)), steady_tail, atol=1e-6)
