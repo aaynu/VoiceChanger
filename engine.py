@@ -1153,6 +1153,7 @@ class ONNXVoiceStreamer:
         self._last_coarse_bin: int = 1
         self._mean_log_f0: float = float(np.log2(160.0))
         self._slow_chunk_rms: float = 0.025
+        self._prosody_primed: bool = False  # the trackers above are seeded from the first voiced chunk of a stream
         self._prev_env_gain: float = 1.0
         self._tilt_state: float = 0.0
 
@@ -1201,6 +1202,7 @@ class ONNXVoiceStreamer:
         self._last_coarse_bin = 1
         self._prev_env_gain = 1.0
         self._tilt_state = 0.0
+        self._prosody_primed = False
         self._sib_bp_zi.fill(0.0)
         self._synth_lp_zi.fill(0.0)
         self._glot_bp_zi.fill(0.0)
@@ -1262,6 +1264,13 @@ class ONNXVoiceStreamer:
             # 1. Track running mean log2(f0) & apply natural prosodic range scaling
             voiced_f0 = f0[voiced_mask]
             curr_log_mean = float(np.mean(np.log2(np.maximum(voiced_f0, 50.0))))
+            if not self._prosody_primed:
+                # Seed the trackers from this speaker instead of a fixed 160 Hz / -32 dBFS guess: measured against the
+                # guess, a 290 Hz voice read as 0.86 octave "above its mean" and the range expansion pushed the whole
+                # first second of every stream ~0.8 semitone sharp (and a loud voice got a permanent stress boost).
+                self._mean_log_f0 = curr_log_mean
+                self._slow_chunk_rms = max(chunk_rms, 0.008)
+                self._prosody_primed = True
             self._mean_log_f0 = 0.88 * self._mean_log_f0 + 0.12 * curr_log_mean
 
             # Subtle prosodic expressiveness when shifting up (e.g. male -> female RVC)

@@ -212,8 +212,11 @@ def test_worker_streams_converted_voice_and_never_leaks_the_raw_one(onnx_models,
         out = _stream(streamer, raw)
         first = np.flatnonzero(np.abs(out) > 1e-6)
         assert first.size, "nothing was converted"
-        assert not out[: first[0]].any()  # before the first converted chunk: exact silence, not the microphone
-        assert first[0] >= eng.ONNXVoiceStreamer.CHUNK_SAMPLES - 256  # it cannot be ready before one chunk was heard
+        # The first converted chunk fades in from exact zero (raised-cosine head), so its leading samples can sit just
+        # under 1e-6: everything before the first non-zero sample must be exact silence, never the microphone.
+        onset = int(np.flatnonzero(out)[0])
+        assert onset <= first[0] and not out[:onset].any()
+        assert onset >= eng.ONNXVoiceStreamer.CHUNK_SAMPLES - 256  # it cannot be ready before one chunk was heard
         assert len(out) - first[0] > 2 * eng.ONNXVoiceStreamer.HOP_SAMPLES
         want = f * 2 ** (semis / 12)
         assert abs(streamed_freq(out, first[0]) - want) / want < 0.02
@@ -270,12 +273,15 @@ def test_worker_records_errors_instead_of_hiding_them(onnx_models):
     streamer = eng.ONNXVoiceStreamer(48000)
     assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
 
-    def broken(_chunk):
+    def broken(_chunk, **_kwargs):
         raise RuntimeError("GPU lost")
 
     streamer._convert = broken
     try:
-        streamer.process_into(np.full(eng.ONNXVoiceStreamer.CHUNK_SAMPLES + 256, 0.1, np.float32))
+        # a voiced tone, so the silence gate hands the chunk to the (broken) model instead of muting it
+        n = eng.ONNXVoiceStreamer.CHUNK_SAMPLES + 256
+        voiced = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(n) / 48000)).astype(np.float32)
+        streamer.process_into(voiced)
         deadline = time.time() + 2
         while streamer.error_count == 0 and time.time() < deadline:
             time.sleep(0.01)
