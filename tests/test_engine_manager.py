@@ -541,3 +541,15 @@ def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
         out = stream.run_block(np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1))
     assert abs(float(np.abs(out[:, 0]).max()) - 0.3) < 0.01
     manager.stop_engine()
+
+
+def test_meters_are_plain_floats_in_dbfs(fake_sd):
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)
+    mono = tone(256, 1000.0, amp=0.5)
+    stream.run_block(np.stack([mono, mono], axis=1))
+    rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
+    assert type(manager.latest_in_db) is float and type(manager.latest_out_db) is float
+    assert abs(manager.latest_in_db - 20 * np.log10(rms)) < 1e-3 and abs(manager.latest_out_db - manager.latest_in_db) < 1e-3
+    stream.run_block(np.zeros((256, 2), np.float32))
+    assert manager.latest_in_db == -80.0 and manager.latest_out_db == -80.0
+    manager.stop_engine()

@@ -20,6 +20,7 @@ import ctypes
 from ctypes import wintypes
 import importlib.util
 import json
+import math
 import os
 import platform
 import queue
@@ -2503,8 +2504,9 @@ class AudioEngineManager:
                     np.multiply(mono_in, 0.5, out=mono_in)
         else:
             mono_in = indata
-        in_rms = float(np.sqrt(np.dot(mono_in, mono_in) / float(max(frames, 1)) + 1e-12))
-        self.latest_in_db = max(-80.0, 20.0 * np.log10(in_rms))
+        # meters through math on plain floats: no NumPy scalar objects (or their ufunc dispatch) per block
+        in_rms = math.sqrt(float(np.dot(mono_in, mono_in)) / max(frames, 1) + 1e-12)
+        self.latest_in_db = max(-80.0, 20.0 * math.log10(in_rms))
 
         if self.config.mic_muted:
             outdata.fill(0.0)
@@ -2534,8 +2536,8 @@ class AudioEngineManager:
                     self.last_callback_error = f"{type(exc).__name__}: {exc}"
                 return
 
-        out_rms = float(np.sqrt(np.dot(processed, processed) / float(max(frames, 1)) + 1e-12))
-        self.latest_out_db = max(-80.0, 20.0 * np.log10(out_rms))
+        out_rms = math.sqrt(float(np.dot(processed, processed)) / max(frames, 1) + 1e-12)
+        self.latest_out_db = max(-80.0, 20.0 * math.log10(out_rms))
 
         if outdata.ndim > 1:
             outdata[:] = processed[:, None]  # one broadcast copy fills every channel
