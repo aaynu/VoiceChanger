@@ -891,7 +891,8 @@ def test_chain_lets_the_reverb_fade_out_and_clear_when_a_preset_turns_it_off():
     for _ in range(20):
         chain.process_block((0.2 * rng.standard_normal(256)).astype(np.float32))
     assert any(buf.any() for buf in chain.reverb.comb_bufs)
-    chain.process_block(silence(), use_onnx=True)
+    for _ in range(2):  # (the first block after the switch still fades the preset effects out)
+        chain.process_block(silence(), use_onnx=True)
     assert chain.reverb._idle and not any(buf.any() for buf in chain.reverb.comb_bufs)
 
 
@@ -909,3 +910,33 @@ def test_switching_the_ai_voice_off_does_not_click():
     assert chain.slow_rms < 1e-3  # the onset detector's level followed the quiet
     for _ in range(3):  # AI voice off, still quiet: nothing comes out
         assert np.abs(chain.process_block(np.zeros(256, np.float32))).max() < 1e-6
+
+
+def test_switching_the_ai_voice_fades_instead_of_cutting():
+    """Switching the AI voice on or off cut from one path to the other at a block edge: mid-word, and often from the
+    voice to silence (no model yet, or the AI filling its buffer), a click. The path in use now fades out over one
+    block and the requested one fades in over the next."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    steady, switched = eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR)
+    for c in (steady, switched):
+        c.update_parameters(eng.VoiceParameters(**base))
+    k = np.arange(256)
+    x = lambda i: (0.05 * np.sin(2 * np.pi * 997 * (k + 256 * i) / SR)).astype(np.float32)
+    for i in range(30):
+        steady.process_block(x(i))
+        switched.process_block(x(i))
+    fade_out, fade_in = 1.0 - (k + 1) / 256, (k + 1) / 256
+    ref = steady.process_block(x(30)).astype(np.float64)
+    out = switched.process_block(x(30), use_onnx=True)  # AI voice on (no model loaded: its output is silence)
+    assert np.allclose(out, ref * fade_out, atol=2e-4)  # the voice fades out over this block, ending silent ...
+    steady.process_block(x(31))
+    assert not switched.process_block(x(31), use_onnx=True).any()  # ... then the AI path (silent) comes in
+    for i in range(32, 40):
+        steady.process_block(x(i))
+        assert not switched.process_block(x(i), use_onnx=True).any()
+    steady.process_block(x(40))
+    assert not switched.process_block(x(40)).any()  # AI voice off: its (silent) output fades out ...
+    ref = steady.process_block(x(41)).astype(np.float64)
+    assert np.allclose(switched.process_block(x(41)), ref * fade_in, atol=2e-4)  # ... and the voice fades back in
+    for i in range(42, 45):
+        assert np.allclose(switched.process_block(x(i)), steady.process_block(x(i)), atol=1e-6)

@@ -2221,6 +2221,8 @@ class RealTimeDSPChain:
         self._ring_hz: float = 50.0            # its carrier (kept while the effect fades out)
         self._prev_sib_blend: float = 0.0      # last block's sibilant / plosive restore amounts (ramped from)
         self._prev_plosive_blend: float = 0.0
+        self._onnx_applied: Optional[bool] = None  # the path (AI voice or preset effects) the last block ran
+        self._path_fade_in = False                 # the last block faded its path out: fade the next one in
         self.band_zi = np.zeros((1, 2, 2), dtype=np.float32)
         self.formant_zi = np.zeros((1, 2, 2), dtype=np.float32)
 
@@ -2400,6 +2402,19 @@ class RealTimeDSPChain:
         keep = 0.88 ** blocks_elapsed  # same time constant at every block size (see the gate above)
         self.slow_rms = keep * self.slow_rms + (1.0 - keep) * block_rms
 
+        # The AI voice switched on or off: the path in use fades out over this block and the requested one fades in
+        # over the next. Cutting from one to the other at a block edge (mid-word, and often to silence while the AI
+        # voice fills its buffer or loads) was a click the whole team heard.
+        path_fade = 0
+        if self._path_fade_in:
+            self._path_fade_in = False
+            path_fade = 1  # the last block ended silent: whichever path is wanted now comes in from zero
+        elif self._onnx_applied is not None and use_onnx != self._onnx_applied:
+            use_onnx = self._onnx_applied  # one more block of the path being left, fading out
+            self._path_fade_in = True
+            path_fade = -1
+        self._onnx_applied = use_onnx
+
         # 3. Optional ONNX AI Voice Model Inference (Zero-Roll Mirror Buffer / Asynchronous SPSC Neural Pipeline)
         if use_onnx:
             # the preset effects are skipped while the AI voice runs; keep their input history current for the switch back
@@ -2505,6 +2520,13 @@ class RealTimeDSPChain:
             # one block and clear its lines. Skipping it froze the old tail, which replayed as a ghost echo (about
             # -18 dBFS) the moment a reverb preset came back. While off and cleared the call returns at once.
             self.reverb.process_into(x, p.reverb_mix)
+
+        if path_fade:
+            # 1/n .. 1 bringing the new path in, or 1 - 1/n .. 0 taking the old one out (it ends exactly silent)
+            np.multiply(self._ramp_steps[:n], path_fade / n, out=scratch_a)
+            if path_fade < 0:
+                np.add(scratch_a, 1.0, out=scratch_a)
+            np.multiply(x, scratch_a, out=x)
 
         # 9. Output Gain & Soft-Knee Limiter (-1.0 dBFS Ceiling = 0.891)
         ceiling = np.float32(0.891)
