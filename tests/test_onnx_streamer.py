@@ -195,6 +195,8 @@ def test_direct_model_failures_are_counted_and_silent(onnx_models):
         streamer.process_into(x)
         assert not x.any()  # silence, never the microphone
     assert streamer.error_count == 5 and streamer.last_error == "RuntimeError: device removed"
+    assert streamer.load_model(str(onnx_models["direct"]))[0]  # a fresh load starts a clean error record
+    assert streamer.error_count == 0 and streamer.last_error == ""
     streamer.unload()
 
 

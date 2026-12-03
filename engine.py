@@ -1853,6 +1853,9 @@ class ONNXVoiceStreamer:
         if not os.path.isfile(model_path):
             return False, "Model file not found."
         self.unload()
+        # errors belong to the model that made them: a fresh load must not report the previous model's failures
+        self.error_count = 0
+        self.last_error = ""
         try:
             rt = _load_onnxruntime()
             # Hardware Execution Provider Selection:
