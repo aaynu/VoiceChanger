@@ -499,3 +499,27 @@ def test_production_self_test_passes(capsys):
     assert eng.run_production_self_test() == 0
     out = capsys.readouterr().out
     assert "ALL PRODUCTION CHECKS PASSED" in out and "Memory audit" in out
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_formant_engine_warp_interpolation_matches_np_interp(seed):
+    """The vocal-tract warp reads the envelope through indices and weights made when the sliders move (no np.interp
+    allocation per block); they must give exactly what np.interp(grid, bins, env, right=env[-1]) gives."""
+    rng = np.random.default_rng(seed)
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    pitch, formant = float(rng.uniform(-12, 12)), float(rng.uniform(-6, 6))
+    for _ in range(4):
+        x = (0.1 * rng.standard_normal(256)).astype(np.float32)
+        fe.process_into(x, pitch, formant)
+        assert np.all(np.isfinite(x))
+    want = np.interp(fe._warp_grid, fe.bin_idx, fe._env_sh, right=float(fe._env_sh[-1]))
+    assert np.allclose(fe._env_target, want, atol=1e-4)
+
+
+def test_fft_helpers_match_numpy():
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal(512).astype(np.float32)
+    spec = np.zeros(257, np.complex64)
+    assert eng._rfft_into(x, spec) is spec and np.allclose(spec, np.fft.rfft(x), atol=1e-4)
+    back = np.zeros(512, np.float32)
+    assert eng._irfft_into(spec, back) is back and np.allclose(back, x, atol=1e-4)

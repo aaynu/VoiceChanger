@@ -53,6 +53,34 @@ except (ImportError, OSError):  # OSError: the module is there but the PortAudio
     sd = None
     SOUNDDEVICE_AVAILABLE = False
 
+def _probe_fft_out() -> bool:
+    """NumPy 2.0+ FFTs write into a caller's array (``out=``); 1.26 (still allowed by requirements.txt) cannot."""
+    try:
+        buf = np.zeros(5, dtype=np.complex64)
+        return np.fft.rfft(np.zeros(8, dtype=np.float32), out=buf) is buf
+    except TypeError:
+        return False
+
+
+_FFT_OUT = _probe_fft_out()
+
+
+def _rfft_into(x: np.ndarray, out: np.ndarray) -> np.ndarray:
+    """rfft(x) written into ``out`` (complex64) without a temporary on NumPy 2."""
+    if _FFT_OUT:
+        return np.fft.rfft(x, out=out)
+    out[:] = np.fft.rfft(x)
+    return out
+
+
+def _irfft_into(spec: np.ndarray, out: np.ndarray) -> np.ndarray:
+    """irfft(spec, len(out)) written into ``out`` (float32) without a temporary on NumPy 2."""
+    if _FFT_OUT:
+        return np.fft.irfft(spec, len(out), out=out)
+    out[:] = np.fft.irfft(spec, len(out))
+    return out
+
+
 STABILITY_LATENCY_S = 0.06  # suggested stream latency, in seconds, while the Stability buffer is on
 
 # onnxruntime is only needed once an AI model is loaded, and importing it costs tens of megabytes, so it is looked for
@@ -875,6 +903,17 @@ class PsychoacousticFormantAndGlottalEngine:
         self._last_pitch: Optional[float] = None
         self._last_formant: Optional[float] = None
         self._cached_oq = np.zeros(self.BINS, dtype=np.float32)
+        # FFT / interpolation scratch: the callback path writes into these instead of allocating ~28 KB per block
+        self._spec = np.zeros(self.BINS, dtype=np.complex64)
+        self._cep = np.zeros(self.N_FFT, dtype=np.float32)
+        self._env_sh = np.zeros(self.BINS, dtype=np.float32)
+        self._env_target = np.zeros(self.BINS, dtype=np.float32)
+        self._env_next = np.zeros(self.BINS, dtype=np.float32)
+        self._h_full = np.zeros(self.N_FFT, dtype=np.float32)
+        # the warp grid only changes with the sliders, so its interpolation indices and weights are made then
+        self._warp_i0 = np.zeros(self.BINS, dtype=np.intp)
+        self._warp_i1 = np.zeros(self.BINS, dtype=np.intp)
+        self._warp_frac = np.zeros(self.BINS, dtype=np.float32)
 
     def _peak_dilate_log_mag(self, log_mag: np.ndarray, radius: int = 2) -> np.ndarray:
         out = self._peak_scratch
@@ -899,15 +938,16 @@ class PsychoacousticFormantAndGlottalEngine:
 
         n = len(x)
         np.multiply(frame, self.win, out=self._windowed)
-        spec = np.fft.rfft(self._windowed)
+        spec = _rfft_into(self._windowed, self._spec)
         np.abs(spec, out=self._log_mag)
         np.add(self._log_mag, 1e-6, out=self._log_mag)
         np.log(self._log_mag, out=self._log_mag)
 
         peak_log = self._peak_dilate_log_mag(self._log_mag, radius=2)
-        cep = np.fft.irfft(peak_log)
+        cep = _irfft_into(peak_log, self._cep)
         cep[self.LIFTER_CUT : self.N_FFT - self.LIFTER_CUT + 1] = 0.0
-        env_sh = np.fft.rfft(cep).real
+        env_sh = self._env_sh
+        np.copyto(env_sh, _rfft_into(cep, self._spec).real)
 
         if pitch_semitones != self._last_pitch or formant_semitones != self._last_formant:
             self._last_pitch = pitch_semitones
@@ -919,8 +959,20 @@ class PsychoacousticFormantAndGlottalEngine:
             np.multiply(self.bin_idx, self._warp_grid, out=self._warp_grid)
             oq_amount = float(np.clip(pitch_semitones / 6.0, -1.0, 1.2))
             np.multiply(self.oq_curve, oq_amount, out=self._cached_oq)
+            # np.interp(grid, bin_idx, env, right=env[-1]) as fixed indices + weights (grid >= 0 always)
+            last = float(self.BINS - 1)
+            pos = np.clip(self._warp_grid, 0.0, last)
+            i0 = np.minimum(np.floor(pos), last - 1.0)
+            self._warp_i0[:] = i0
+            self._warp_i1[:] = i0 + 1.0
+            self._warp_frac[:] = pos - i0
 
-        env_target = np.interp(self._warp_grid, self.bin_idx, env_sh, right=float(env_sh[-1]))
+        env_target = self._env_target
+        np.take(env_sh, self._warp_i0, out=env_target)
+        np.take(env_sh, self._warp_i1, out=self._env_next)
+        np.subtract(self._env_next, env_target, out=self._env_next)
+        np.multiply(self._env_next, self._warp_frac, out=self._env_next)
+        np.add(env_target, self._env_next, out=env_target)
         np.subtract(env_target, env_sh, out=self._delta_log)
         np.add(self._delta_log, self._cached_oq, out=self._delta_log)
 
@@ -929,14 +981,16 @@ class PsychoacousticFormantAndGlottalEngine:
         np.clip(self._delta_log, -3.0, 3.0, out=self._delta_log)
 
         np.multiply(self.smooth_delta, 0.62, out=self.smooth_delta)
-        np.add(self.smooth_delta, 0.38 * self._delta_log, out=self.smooth_delta)
+        np.multiply(self._delta_log, 0.38, out=self._delta_log)
+        np.add(self.smooth_delta, self._delta_log, out=self.smooth_delta)
 
-        c_diff = np.fft.irfft(self.smooth_delta)
+        c_diff = _irfft_into(self.smooth_delta, self._cep)
         c_diff[1 : self.LIFTER_CUT] *= 2.0
         c_diff[self.LIFTER_CUT :] = 0.0
 
-        H_min = np.exp(np.fft.rfft(c_diff))
-        h_raw = np.fft.irfft(H_min)[: self.FIR_TAPS]
+        H_min = _rfft_into(c_diff, self._spec)
+        np.exp(H_min, out=H_min)
+        h_raw = _irfft_into(H_min, self._h_full)[: self.FIR_TAPS]
         np.multiply(h_raw, self.win_tap, out=self._h_min)
 
         filtered, new_zi = _linear_filter(self._h_min, self.a_unity, x, -1, self.zi)
