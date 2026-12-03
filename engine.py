@@ -2057,8 +2057,13 @@ class ONNXVoiceStreamer:
                     x[:] = out_flat[-n:]
                 else:
                     x.fill(0.0)
-            except Exception:
-                x.fill(0.0)
+            except Exception as exc:
+                x.fill(0.0)  # silence, never the raw voice
+                # counted like the RVC worker's failures, so the AI-model state and a problem report show it (the
+                # message is formatted once, not on every failing block of the callback)
+                self.error_count += 1
+                if self.error_count == 1:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
             return
 
         # RVC Model Pipeline: asynchronous inference via wait-free SPSC ring buffers

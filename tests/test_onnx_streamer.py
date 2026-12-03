@@ -181,6 +181,23 @@ def test_direct_model_runs_in_the_callback(onnx_models):
     streamer.unload()
 
 
+def test_direct_model_failures_are_counted_and_silent(onnx_models):
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["direct"]))[0]
+
+    class Broken:
+        def run(self, *_args, **_kwargs):
+            raise RuntimeError("device removed")
+
+    streamer.session = Broken()
+    for _ in range(5):
+        x = np.full(256, 0.3, np.float32)
+        streamer.process_into(x)
+        assert not x.any()  # silence, never the microphone
+    assert streamer.error_count == 5 and streamer.last_error == "RuntimeError: device removed"
+    streamer.unload()
+
+
 def test_session_threads_follow_the_allowed_cores():
     rt = eng._load_onnxruntime()
     opts = eng.ONNXVoiceStreamer._session_options(rt)
