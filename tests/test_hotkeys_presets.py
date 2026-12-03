@@ -298,6 +298,7 @@ def test_library_never_loses_presets_on_a_failed_write(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         lib.delete("Keep")
     assert lib.names() == ["Keep"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [pr.LIBRARY_FILENAME]  # no temp file left behind
 
 
 @pytest.mark.parametrize("content", [b"{", b"[]", json.dumps({"format": "x", "version": 1}).encode(),
