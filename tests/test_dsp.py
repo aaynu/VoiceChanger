@@ -633,3 +633,23 @@ def test_noise_gate_gain_ramps_instead_of_stepping(seed):
     jumps = np.abs(np.diff(gain))[close]
     assert gain.max() > 0.9  # it opens fully
     assert jumps.max() < 0.05, jumps.max()
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_consonant_restore_blend_ramps_and_lands_on_the_new_amount(seed):
+    """The sibilant / plosive restore mixes used to switch amount at the block edge. The ramped blend must follow
+    x * (1 - duck * b) + src * b exactly, with b going from the last block's amount to this one's."""
+    rng = np.random.default_rng(seed)
+    chain = eng.RealTimeDSPChain(SR)
+    n = int(rng.choice([64, 256, 1024]))
+    x = rng.standard_normal(n).astype(np.float32)
+    src = rng.standard_normal(n).astype(np.float32)
+    prev, new, duck = float(rng.uniform(0, 0.7)), float(rng.uniform(0, 0.7)), float(rng.choice([0.55, 1.0]))
+    b = prev + (new - prev) * np.arange(1, n + 1) / n
+    want = x * (1 - duck * b) + src * b
+    got = x.copy()
+    chain._blend_ramped(got, src, prev, new, duck, np.zeros(n, np.float32), np.zeros(n, np.float32))
+    assert np.allclose(got, want, atol=1e-5)
+    untouched = x.copy()
+    chain._blend_ramped(untouched, src, 0.0, 0.005, duck, np.zeros(n, np.float32), np.zeros(n, np.float32))
+    assert np.array_equal(untouched, x)  # both amounts negligible: nothing mixed in

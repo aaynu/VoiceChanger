@@ -2170,6 +2170,8 @@ class RealTimeDSPChain:
         self.ring_phase: float = 0.0
         self.gate_env: float = 0.0
         self.slow_rms: float = 0.01
+        self._prev_sib_blend: float = 0.0      # last block's sibilant / plosive restore amounts (ramped from)
+        self._prev_plosive_blend: float = 0.0
         self.band_zi = np.zeros((1, 2, 2), dtype=np.float32)
         self.formant_zi = np.zeros((1, 2, 2), dtype=np.float32)
 
@@ -2281,6 +2283,24 @@ class RealTimeDSPChain:
         """Designs and keeps the filters these parameters need without applying them."""
         self._compile_snapshot(params, pin=True)
 
+    def _blend_ramped(
+        self, x: np.ndarray, src: np.ndarray, prev: float, new: float, duck: float,
+        scratch_a: np.ndarray, scratch_b: np.ndarray,
+    ) -> None:
+        """In place: x = x * (1 - duck * b) + src * b, with b ramping linearly from ``prev`` to ``new`` over the block
+        (ends exactly at ``new``). No allocation; skipped while both amounts are negligible."""
+        if prev <= 0.01 and new <= 0.01:
+            return
+        n = len(x)
+        b = scratch_b
+        np.multiply(self._ramp_steps[:n], (new - prev) / n, out=b)
+        np.add(b, prev, out=b)
+        np.multiply(src, b, out=scratch_a)
+        np.multiply(b, -duck, out=b)
+        np.add(b, 1.0, out=b)
+        np.multiply(x, b, out=x)
+        np.add(x, scratch_a, out=x)
+
     def process_block(self, audio_in: np.ndarray, use_onnx: bool = False) -> np.ndarray:
         """
         Executes in real-time WASAPI callback.
@@ -2352,14 +2372,11 @@ class RealTimeDSPChain:
                 self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)
 
             # Restore crisp natural sibilants and plosive attacks during unvoiced phonemes
-            if sibilant_blend > 0.01:
-                np.multiply(x, 1.0 - 0.55 * sibilant_blend, out=x)
-                np.multiply(sib_2d[0], sibilant_blend, out=scratch_a)
-                np.add(x, scratch_a, out=x)
-            if plosive_blend > 0.01:
-                np.multiply(x, 1.0 - plosive_blend, out=x)
-                np.multiply(raw_x, plosive_blend, out=scratch_a)
-                np.add(x, scratch_a, out=x)
+            # (ramped from the previous block's amounts: a blend that jumps at the block edge is a gain step, a click)
+            self._blend_ramped(x, sib_2d[0], self._prev_sib_blend, sibilant_blend, 0.55, scratch_a, scratch_b)
+            self._prev_sib_blend = sibilant_blend
+            self._blend_ramped(x, raw_x, self._prev_plosive_blend, plosive_blend, 1.0, scratch_a, scratch_b)
+            self._prev_plosive_blend = plosive_blend
 
             # 4c. Phase-Continuous Ring Modulator (In-place algebraic blend)
             if p.ring_mod_mix > 0.01 and p.ring_mod_hz > 1.0:
