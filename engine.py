@@ -1020,16 +1020,17 @@ class VectorizedDarkReverb:
         self.comb_idxs = [0, 0, 0]
         self._max_piece = min(self.comb_delays)
 
-        # One-pole low-pass damping IIR coefficients: y[n] = (1 - d)*x[n] + d*y[n-1]
+        # One-pole low-pass damping IIR: y[n] = (1 - d)*x[n] + d*y[n-1], as a single SOS section so _sosfilt can
+        # run it in place (lfilter returned two new arrays per comb per block)
         damp = 0.45
-        self._b_damp = np.array([1.0 - damp], dtype=np.float32)
-        self._a_damp = np.array([1.0, -damp], dtype=np.float32)
-        self._lp_zis = [np.zeros(1, dtype=np.float32) for _ in range(3)]
+        self._damp_sos = np.array([[1.0 - damp, 0.0, 0.0, 1.0, -damp, 0.0]], dtype=np.float32)
+        self._damp_zis = [np.zeros((1, 1, 2), dtype=np.float32) for _ in range(3)]
         self._feedback = np.float32(0.62)
 
         # Pre-allocated scratch buffers
         self._wet = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._delayed = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._filtered_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
         self._write_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
 
     def process_into(self, x: np.ndarray, mix: float) -> None:
@@ -1063,10 +1064,11 @@ class VectorizedDarkReverb:
                 delayed[:first] = buf[idx:]
                 delayed[first:] = buf[: end - d_len]
 
-            # True sample-by-sample IIR low-pass damping in direct compiled C
-            filtered, self._lp_zis[c_i] = _linear_filter(
-                self._b_damp, self._a_damp, delayed, -1, self._lp_zis[c_i]
-            )
+            # True sample-by-sample IIR low-pass damping in direct compiled C, in place in a scratch row
+            filtered_2d = self._filtered_2d[:, :n]
+            np.copyto(filtered_2d[0], delayed)
+            _sosfilt(self._damp_sos, filtered_2d, self._damp_zis[c_i])
+            filtered = filtered_2d[0]
 
             # Write x + feedback * filtered back to circular comb line (straight into the line when it does not wrap)
             target = buf[idx:end] if not wraps else write_scratch

@@ -523,3 +523,42 @@ def test_fft_helpers_match_numpy():
     assert eng._rfft_into(x, spec) is spec and np.allclose(spec, np.fft.rfft(x), atol=1e-4)
     back = np.zeros(512, np.float32)
     assert eng._irfft_into(spec, back) is back and np.allclose(back, x, atol=1e-4)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
+    """The comb damping runs in place through _sosfilt; it must be the same one-pole lfilter it replaced, and a
+    block must not allocate block-sized arrays (lfilter returned two per comb)."""
+    rng = np.random.default_rng(seed)
+    n = int(rng.choice([128, 256, 512, 1024]))
+    rv = eng.VectorizedDarkReverb(SR)
+    # reference: the original lfilter-damped Schroeder combs
+    bufs = [np.zeros(d, np.float32) for d in rv.comb_delays]
+    idxs, zis = [0, 0, 0], [np.zeros(1, np.float32) for _ in range(3)]
+    b, a = np.array([0.55], np.float32), np.array([1.0, -0.45], np.float32)
+    for _ in range(12):
+        x = (0.2 * rng.standard_normal(n)).astype(np.float32)
+        want, wet = x.copy(), np.zeros(n, np.float32)
+        for start in range(0, n, rv._max_piece):
+            piece = want[start : start + rv._max_piece]
+            m = len(piece)
+            wet_p = np.zeros(m, np.float32)
+            for c, buf in enumerate(bufs):
+                d = len(buf)
+                pos = (idxs[c] + np.arange(m)) % d
+                delayed = buf[pos]
+                filt, zis[c] = signal.lfilter(b, a, delayed, zi=zis[c])
+                buf[pos] = piece + np.float32(0.62) * filt.astype(np.float32)
+                idxs[c] = (idxs[c] + m) % d
+                wet_p += delayed
+            piece += 0.3 * (0.33 * wet_p - piece)
+        got = x.copy()
+        rv.process_into(got, 0.3)
+        assert np.allclose(got, want, atol=1e-5)
+    blk = (0.2 * rng.standard_normal(n)).astype(np.float32)
+    tracemalloc.start()
+    for _ in range(20):
+        rv.process_into(blk.copy(), 0.3)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < n * 4 + 4096, f"{peak} bytes allocated by a reverb block"
