@@ -2391,12 +2391,23 @@ class RealTimeDSPChain:
             np.add(scratch_a, prev_gate, out=scratch_a)
             np.multiply(x, scratch_a, out=x)
 
+        # Consonant guard analysis (its restore is applied in step 4): the sibilant band filter and the slow level run
+        # on every block, the AI voice's too, so switching the AI voice off neither replays a filter state frozen
+        # mid-word (a click at the switch) nor judges onsets against a level from minutes ago
+        sib_2d = self._sib_buf[:, :n]
+        np.copyto(sib_2d[0], x)
+        _sosfilt(self.sib_sos, sib_2d, self.sib_zi)
+        keep = 0.88 ** blocks_elapsed  # same time constant at every block size (see the gate above)
+        self.slow_rms = keep * self.slow_rms + (1.0 - keep) * block_rms
+
         # 3. Optional ONNX AI Voice Model Inference (Zero-Roll Mirror Buffer / Asynchronous SPSC Neural Pipeline)
         if use_onnx:
             # the preset effects are skipped while the AI voice runs; keep their input history current for the switch back
             self.human_shifter.process_into(x, 0.0)
             self.formant_engine.process_into(x, 0.0, 0.0)
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
+            self._prev_sib_blend = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
+            self._prev_plosive_blend = 0.0
             if self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
@@ -2409,17 +2420,12 @@ class RealTimeDSPChain:
 
         # 4. Preset Character Effects (Automatically bypassed when ONNX AI Model is active)
         if not use_onnx:
-            # Dual-Detector Consonant & Plosive Transient Guard:
-            sib_2d = self._sib_buf[:, :n]
+            # Dual-Detector Consonant & Plosive Transient Guard (sib_2d and slow_rms were updated above):
             raw_x = self._raw_buf[:n]
-            np.copyto(sib_2d[0], x)
             np.copyto(raw_x, x)
-            _sosfilt(self.sib_sos, sib_2d, self.sib_zi)
             np.multiply(sib_2d[0], sib_2d[0], out=scratch_a)
             sib_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
             sib_ratio = min(1.0, sib_rms / (block_rms + 1e-7))
-            keep = 0.88 ** blocks_elapsed  # same time constant at every block size (see the gate above)
-            self.slow_rms = keep * self.slow_rms + (1.0 - keep) * block_rms
             onset_crest = float(np.clip((block_rms / (self.slow_rms + 1e-5)) - 1.6, 0.0, 1.0))
             sibilant_blend = float(np.clip((sib_ratio - 0.32) * 1.45, 0.0, 0.70))
             plosive_blend = float(np.clip(onset_crest * 0.45, 0.0, 0.40))

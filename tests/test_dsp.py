@@ -893,3 +893,19 @@ def test_chain_lets_the_reverb_fade_out_and_clear_when_a_preset_turns_it_off():
     assert any(buf.any() for buf in chain.reverb.comb_bufs)
     chain.process_block(silence(), use_onnx=True)
     assert chain.reverb._idle and not any(buf.any() for buf in chain.reverb.comb_bufs)
+
+
+def test_switching_the_ai_voice_off_does_not_click():
+    """While the AI voice ran, the consonant guard's sibilant filter kept the state it had mid-word, and switching the
+    AI voice off replayed it as a click (0.08 peak here, with silence going in). Its slow level was frozen too."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(**base))
+    rng = np.random.default_rng(0)
+    for _ in range(20):  # talking with a preset
+        chain.process_block((0.2 * rng.standard_normal(256)).astype(np.float32))
+    for _ in range(60):  # the AI voice (no model loaded: silence), the player quiet
+        chain.process_block(np.zeros(256, np.float32), use_onnx=True)
+    assert chain.slow_rms < 1e-3  # the onset detector's level followed the quiet
+    for _ in range(3):  # AI voice off, still quiet: nothing comes out
+        assert np.abs(chain.process_block(np.zeros(256, np.float32))).max() < 1e-6
