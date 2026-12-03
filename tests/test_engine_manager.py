@@ -582,3 +582,27 @@ def test_mute_fades_instead_of_cutting(fake_sd):
     manager, stream, _ = started_engine(fake_sd, mic_muted=True)
     assert not stream.run_block(indata).any()
     manager.stop_engine()
+
+
+def test_bypass_toggle_crossfades(fake_sd):
+    """The bypass hotkey switched between the processed and the raw voice mid-waveform; it now crossfades over one
+    block (the raw voice can be much louder: it skips the limiter). A second engine that never bypasses gives the
+    processed signal for the same blocks (the chain is deterministic)."""
+    steady, steady_stream, _ = started_engine(fake_sd)
+    manager, stream, _ = started_engine(fake_sd)
+    mono = tone(256, 300.0, amp=0.5)
+    indata = np.stack([mono, mono], axis=1)
+    for _ in range(20):
+        assert np.array_equal(stream.run_block(indata), steady_stream.run_block(indata))
+    ramp = np.arange(1, 257, dtype=np.float32) / 256
+    manager.config.bypass_effects = True
+    effect = steady_stream.run_block(indata)[:, 0]
+    mixed = stream.run_block(indata)[:, 0]
+    assert np.allclose(mixed, effect * (1 - ramp) + mono * ramp, atol=1e-6)
+    assert np.allclose(stream.run_block(indata)[:, 0], mono)  # then plain raw voice
+    manager.config.bypass_effects = False
+    back = stream.run_block(indata)[:, 0]
+    assert abs(back[0] - mono[0]) <= abs(mono).max() / 256 * 2 + 1e-6  # starts on the raw voice, fades to the effect
+    assert np.all(np.isfinite(back))
+    manager.stop_engine()
+    steady.stop_engine()

@@ -2471,6 +2471,7 @@ class AudioEngineManager:
         self._current_mon_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._mute_gain: float = 1.0  # 1 = live, 0 = muted; a change is faded over one block
+        self._bypass_applied: bool = False  # the bypass state the last block was sent in (a change is crossfaded)
         self._fade_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
         self._fade_gain = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_out = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
@@ -2613,11 +2614,24 @@ class AudioEngineManager:
                 self._dsp_worst_ms = dsp_ms
             return
 
-        if self.config.bypass_effects:
+        bypass = self.config.bypass_effects
+        if bypass and self._bypass_applied:
             processed = mono_in
         else:
             try:
                 processed = self.dsp.process_block(mono_in, use_onnx=self.config.enable_onnx)
+                if bypass != self._bypass_applied:
+                    # the bypass hotkey: crossfade between the effect and the raw voice over this block instead of
+                    # switching mid-waveform (a click, and a level jump since the raw voice skips the limiter)
+                    src, dst = (processed, mono_in) if bypass else (mono_in, processed)
+                    ramp = self._fade_gain[:frames]
+                    np.multiply(self._fade_steps[:frames], 1.0 / frames, out=ramp)
+                    mixed = self._scratch_out[:frames]
+                    np.subtract(dst, src, out=mixed)
+                    np.multiply(mixed, ramp, out=mixed)
+                    np.add(mixed, src, out=mixed)
+                    processed = mixed
+                    self._bypass_applied = bypass
             except Exception as exc:
                 # sounddevice aborts the stream on any exception that leaves the callback: the voice would be gone
                 # until a restart. Send silence for this block (never the raw mic), count it, and keep streaming.
@@ -2711,6 +2725,7 @@ class AudioEngineManager:
             self._mic_layout = -1
             self._mic_layout_votes = 0
             self._mute_gain = 0.0 if self.config.mic_muted else 1.0
+            self._bypass_applied = bool(self.config.bypass_effects)
             self._last_cb_t0 = 0.0
             self.peak_dsp_ms = 0.0
             self._dsp_blocks = 0
