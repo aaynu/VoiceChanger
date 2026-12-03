@@ -1220,7 +1220,6 @@ class ONNXVoiceStreamer:
         self._in_ring.reset()
         self._out_ring.reset()
         self._reset_stream_state()
-        self._reset_stream_state()
         stop = threading.Event()
         self._stop_event = stop
         self._worker_thread = threading.Thread(
@@ -1595,6 +1594,10 @@ class ONNXVoiceStreamer:
 
                 # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, shimmer, spectral tilt)
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
+                if stop.is_set():
+                    # a reload stopped this worker while it was still busy (the join gave up after 0.2 s) and a new
+                    # worker may already own the rings: a write from here would make the SPSC ring two-producer
+                    break
 
                 if not np.isfinite(synth).all():
                     # A model that emits NaN/Inf (fp16 overflow, a broken export) must not reach the callback: one

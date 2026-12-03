@@ -328,3 +328,33 @@ def test_worker_mutes_non_finite_model_output(onnx_models):
         assert streamer._worker_thread.is_alive()
     finally:
         streamer.unload()
+
+
+def test_a_stopped_worker_never_writes_into_the_new_workers_ring(onnx_models):
+    """A reload gives up joining the old worker after 0.2 s. If that worker was past inference (in the post-processing)
+    it must not write its chunk into the output ring the new worker now owns."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    real_bio = streamer._apply_bio_acoustics
+    entered, gate = threading.Event(), threading.Event()
+
+    def slow_bio(*args):
+        entered.set()
+        gate.wait(2.0)
+        return real_bio(*args)
+
+    streamer._apply_bio_acoustics = slow_bio
+    try:
+        n = eng.ONNXVoiceStreamer.CHUNK_SAMPLES + 256
+        streamer.process_into((0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(n) / 48000)).astype(np.float32))
+        assert entered.wait(2.0)
+        old_worker = streamer._worker_thread
+        streamer._start_worker()  # what a reload does: the old worker is still held inside post-processing
+        written = streamer._out_ring._write_pos
+        gate.set()
+        old_worker.join(2.0)
+        assert not old_worker.is_alive()
+        assert streamer._out_ring._write_pos == written
+    finally:
+        gate.set()
+        streamer.unload()
