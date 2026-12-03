@@ -497,3 +497,27 @@ def test_wasapi_settings_only_for_wasapi(fake_sd):
     assert isinstance(eng.wasapi_shared_settings(MIC), eng.sd.WasapiSettings)
     assert eng.wasapi_shared_settings(6) is None  # MME device
     assert eng.wasapi_shared_settings(99) is None  # unknown device
+
+
+def test_a_dsp_exception_mutes_the_block_instead_of_ending_the_stream(fake_sd, monkeypatch):
+    """sounddevice aborts a stream whose callback raises; the engine must keep streaming (silence, never raw mic)."""
+    manager, stream, _ = started_engine(fake_sd)
+    real = manager.dsp.process_block
+    calls = {"n": 0}
+
+    def flaky(block, use_onnx=False):
+        calls["n"] += 1
+        if calls["n"] % 3 == 0:
+            raise ValueError("boom")
+        return real(block, use_onnx=use_onnx)
+
+    monkeypatch.setattr(manager.dsp, "process_block", flaky)
+    for _ in range(9):
+        mono = tone(256, 200.0, amp=0.3)
+        out = stream.run_block(np.stack([mono, mono], axis=1))
+        assert np.all(np.isfinite(out))
+        if calls["n"] % 3 == 0:
+            assert not out.any()
+    stats = manager.read_session_stats()
+    assert stats["callback_errors"] == 3 and "ValueError: boom" in stats["last_callback_error"]
+    manager.stop_engine()

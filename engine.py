@@ -2298,6 +2298,8 @@ class AudioEngineManager:
         self.xruns: int = 0             # PortAudio under/overflow flags seen by the primary callback (WASAPI never sets them)
         # a callback that starts later than the stream's buffers can cover leaves a hole in the audio: that is a stall
         self.stalls: int = 0
+        self.callback_errors: int = 0         # blocks the DSP chain raised on (sent as silence instead of ending the stream)
+        self.last_callback_error: str = ""    # the first of them since the engine started
         self._last_cb_t0: float = 0.0
         self.stall_threshold_s: float = 0.040   # re-derived from the stream's own output buffer when it starts
         # totals since the engine was last started (for problem reports); three plain numbers, written by the callback
@@ -2336,6 +2338,8 @@ class AudioEngineManager:
             "mean_dsp_ms": self._dsp_total_ms / blocks if blocks else 0.0,
             "worst_dsp_ms": self._dsp_worst_ms,
             "xruns": self.xruns + self.stalls,   # dropouts: the driver's flags plus real stalls
+            "callback_errors": self.callback_errors,
+            "last_callback_error": self.last_callback_error,
         }
 
     @staticmethod
@@ -2428,7 +2432,17 @@ class AudioEngineManager:
         if self.config.bypass_effects:
             processed = mono_in
         else:
-            processed = self.dsp.process_block(mono_in, use_onnx=self.config.enable_onnx)
+            try:
+                processed = self.dsp.process_block(mono_in, use_onnx=self.config.enable_onnx)
+            except Exception as exc:
+                # sounddevice aborts the stream on any exception that leaves the callback: the voice would be gone
+                # until a restart. Send silence for this block (never the raw mic), count it, and keep streaming.
+                outdata.fill(0.0)
+                self.latest_out_db = -80.0
+                self.callback_errors += 1
+                if self.callback_errors == 1:
+                    self.last_callback_error = f"{type(exc).__name__}: {exc}"
+                return
 
         out_rms = float(np.sqrt(np.dot(processed, processed) / float(max(frames, 1)) + 1e-12))
         self.latest_out_db = max(-80.0, 20.0 * np.log10(out_rms))
@@ -2496,6 +2510,8 @@ class AudioEngineManager:
             latency = STABILITY_LATENCY_S if self.config.stability_buffer else "low"
             self.xruns = 0
             self.stalls = 0
+            self.callback_errors = 0
+            self.last_callback_error = ""
             self._last_cb_t0 = 0.0
             self.peak_dsp_ms = 0.0
             self._dsp_blocks = 0

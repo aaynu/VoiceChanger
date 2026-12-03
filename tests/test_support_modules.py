@@ -218,12 +218,14 @@ def test_diagnostics_text(isolated_home):
     snapshot = {"input": "Mic [WASAPI]", "output": "CABLE Input [WASAPI]", "monitor": "", "sample_rate": 48000,
                 "block_size": 256, "preset": "Deep Shadow (Omen)", "flags": {"bypass_effects": True}, "lite_mode": False,
                 "stability_buffer": True, "engine": {"blocks": 10, "running": True, "mean_dsp_ms": 0.1,
-                                                     "worst_dsp_ms": 0.4, "xruns": 2},
+                                                     "worst_dsp_ms": 0.4, "xruns": 2, "callback_errors": 4,
+                                                     "last_callback_error": "ValueError: boom"},
                 "ai_model": {"loaded": True, "kind": "RVC", "errors": 3, "last_error": "RuntimeError: boom"},
                 "qt_versions": "Qt x"}
     text = diagnostics.build_diagnostics(snapshot)
     assert "Block size: 256 samples (5.3 ms)" in text and "Bypass: on" in text and "dropouts: 2" in text
     assert "AI model: loaded (RVC)  |  3 conversion errors, last: RuntimeError: boom" in text
+    assert "Audio callback errors: 4 blocks muted, first: ValueError: boom" in text
     assert "hello from the test" in text
     assert "not started" in diagnostics.build_diagnostics({})
 
