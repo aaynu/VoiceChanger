@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import tracemalloc
+from contextlib import contextmanager
 from dataclasses import asdict
 
 import numpy as np
@@ -13,6 +15,23 @@ import engine as eng
 from conftest import SEEDS
 
 SR = 48000
+
+
+@contextmanager
+def traced_peak():
+    """Peak bytes allocated inside the block. The garbage collector is paused for the measurement: a collection that
+    happened to start inside it (finalizing objects other tests left behind) used to be counted against the code under
+    test and failed these tests at random. (No gc.collect() first: it empties the interpreter's free lists, and refilling
+    them would be counted instead.)"""
+    gc.disable()
+    result = {}
+    tracemalloc.start()
+    try:
+        yield result
+    finally:
+        result["peak"] = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        gc.enable()
 
 
 def tone(freq, n, sr=SR, amp=0.3, phase=0.0):
@@ -134,9 +153,22 @@ def test_spsc_underrun_fades_and_reprimes(seed):
     assert np.allclose(out[partial - fade : partial], np.linspace(1, 0, fade))
     assert not out[partial:].any()
     assert ring.available_read() == 0
+    ring.write(np.ones(256, np.float32))
+    ring.read_into(out)  # the audio after the gap fades in instead of starting mid-waveform (a click)
+    assert np.allclose(out[:16], np.linspace(0, 1, 16)) and np.all(out[16:] == 1.0)
+    ring.write(np.ones(256, np.float32))
+    ring.read_into(out)
+    assert np.all(out == 1.0)  # once
     for _ in range(101):  # sustained starvation unprimes
         ring.read_into(out)
     assert not ring._primed
+    ring.write(np.ones(512, np.float32))
+    ring.read_into(out)  # primed again: the first block after the starvation fades in too
+    assert np.allclose(out[:16], np.linspace(0, 1, 16)) and np.all(out[16:] == 1.0)
+    ring.discard_unread()  # a deliberate restart (new stream) is not a gap
+    ring.write(np.ones(512, np.float32))
+    ring.read_into(out)
+    assert np.all(out == 1.0)
 
 
 def test_spsc_rejects_non_power_of_two():
@@ -149,10 +181,9 @@ def test_spsc_underrun_path_allocates_nothing(seed):
     ring = eng.WaitFreeSpscRingBuffer(max_lag_samples=1536, target_cushion=64)
     out = np.zeros(256, np.float32)
     ring.write(np.ones(64 + seed % 150, np.float32))  # fewer than one 256 read: the partial-read path
-    tracemalloc.start()
-    ring.read_into(out)  # partial read with fade
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    with traced_peak() as m:
+        ring.read_into(out)  # partial read with fade
+    peak = m["peak"]
     assert peak < 512, f"{peak} bytes allocated in an underrun"
 
 
@@ -287,12 +318,11 @@ def test_pitch_shifter_allocates_no_sample_buffers(seed):
     for _ in range(5):
         ps.process_into(x.copy(), -4.5)  # first call per size builds the cached views
     buf = x.copy()
-    tracemalloc.start()
-    for _ in range(50):
-        buf[:] = x
-        ps.process_into(buf, -4.5)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    with traced_peak() as m:
+        for _ in range(50):
+            buf[:] = x
+            ps.process_into(buf, -4.5)
+    peak = m["peak"]
     # Allowed: NumPy's internal buffer for the one float -> index cast (8 bytes x 2n), which the original paid twice.
     # Not allowed: the four block-sized arrays fancy indexing used to create.
     assert peak <= 2 * n * 8 + 4096, f"{peak} bytes: more than the index cast buffer was allocated"
@@ -559,11 +589,10 @@ def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
         rv.process_into(got, 0.3)
         assert np.allclose(got, want, atol=1e-5)
     blk = (0.2 * rng.standard_normal(n)).astype(np.float32)
-    tracemalloc.start()
-    for _ in range(20):
-        rv.process_into(blk.copy(), 0.3)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    with traced_peak() as m:
+        for _ in range(20):
+            rv.process_into(blk.copy(), 0.3)
+    peak = m["peak"]
     assert peak < n * 4 + 4096, f"{peak} bytes allocated by a reverb block"
 
 
@@ -940,3 +969,281 @@ def test_switching_the_ai_voice_fades_instead_of_cutting():
     assert np.allclose(switched.process_block(x(41)), ref * fade_in, atol=2e-4)  # ... and the voice fades back in
     for i in range(42, 45):
         assert np.allclose(switched.process_block(x(i)), steady.process_block(x(i)), atol=1e-6)
+
+
+@pytest.mark.parametrize("bands", [((420.0, 2900.0), (70.0, 12000.0)), ((20.0, 16000.0), (600.0, 1500.0))])
+def test_band_filter_change_crossfades_from_a_settled_state(bands):
+    """A preset or slider that moved the high-pass / low-pass swapped the coefficients under the old filter state: a
+    transient of up to 60% of the voice's peak at the switch (Radio's 420 Hz high-pass coming down to 70 Hz still rang
+    blocks later). The switch block is now the crossfade of the two filters, and the new one is in step afterwards."""
+    (h1, l1), (h2, l2) = bands
+    base = dict(gate_threshold_db=-70.0)
+    p1 = eng.VoiceParameters(hpf_cutoff_hz=h1, lpf_cutoff_hz=l1, **base)
+    p2 = eng.VoiceParameters(hpf_cutoff_hz=h2, lpf_cutoff_hz=l2, **base)
+    old, new, switched = eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR)
+    for c, p in ((old, p1), (new, p2), (switched, p1)):
+        c.update_parameters(p)
+    k = np.arange(256)
+    x = lambda i: sum(  # noqa: E731
+        a * np.sin(2 * np.pi * f * (k + 256 * i) / SR) for a, f in ((0.05, 120), (0.03, 997), (0.02, 3100))
+    ).astype(np.float32)
+    for i in range(40):
+        for c in (old, new, switched):
+            c.process_block(x(i))
+    switched.update_parameters(p2)
+    r = (k + 1) / 256
+    a, b = old.process_block(x(40)).astype(np.float64), new.process_block(x(40)).astype(np.float64)
+    assert np.allclose(switched.process_block(x(40)), a * (1 - r) + b * r, atol=5e-4)
+    for i in range(41, 46):
+        old.process_block(x(i))
+        assert np.allclose(switched.process_block(x(i)), new.process_block(x(i)), atol=2e-4)
+
+
+def _ai_chain(formant):
+    """A chain on the AI voice path whose model hands the voice back unchanged, so only the formant EQ acts on it."""
+    c = eng.RealTimeDSPChain(SR)
+    c.update_parameters(eng.VoiceParameters(gate_threshold_db=-70, hpf_cutoff_hz=20, lpf_cutoff_hz=16000,
+                                            formant_semitones=formant))
+    c.onnx_streamer.active, c.onnx_streamer.session = True, object()
+    c.onnx_streamer.process_into = lambda blk: None
+    return c
+
+
+@pytest.mark.parametrize("formants", [(-2.2, 2.4), (2.4, 0.0), (0.0, 3.0), (-1.2, -2.2)])
+def test_ai_voice_formant_eq_crossfades_its_changes(formants):
+    """With the AI voice on, the formant EQ swapped designs under the old state, and was added or removed outright when
+    the slider crossed 0: a step of up to ~7% of the voice's peak at the block edge. A change is now the crossfade of
+    the old and the new EQ over one block, the new one already settled on the recent voice."""
+    before, after = formants
+    k = np.arange(256)
+
+    def voice(i):
+        return sum((0.08 / h) * np.sin(2 * np.pi * 110 * h * (k + 256 * i) / SR + 0.3 * h) for h in range(1, 25)).astype(np.float32)
+
+    old, new, switched = _ai_chain(before), _ai_chain(after), _ai_chain(before)
+    for i in range(40):
+        for c in (old, new, switched):
+            c.process_block(voice(i), use_onnx=True)
+    switched.update_parameters(eng.VoiceParameters(gate_threshold_db=-70, hpf_cutoff_hz=20, lpf_cutoff_hz=16000,
+                                                   formant_semitones=after))
+    r = (k + 1) / 256
+    a, b = (c.process_block(voice(40), use_onnx=True).astype(np.float64) for c in (old, new))
+    assert np.allclose(switched.process_block(voice(40), use_onnx=True), a * (1 - r) + b * r, atol=2e-4)
+    for i in range(41, 45):
+        old.process_block(voice(i), use_onnx=True)
+        assert np.allclose(switched.process_block(voice(i), use_onnx=True), new.process_block(voice(i), use_onnx=True), atol=2e-4)
+
+
+def test_ai_voice_formant_eq_starts_from_rest_after_the_preset_path():
+    chain = _ai_chain(3.0)
+    x = tone(200, 256)
+    for _ in range(10):
+        chain.process_block(x, use_onnx=True)
+    assert chain._ai_eq_applied is not None and np.abs(chain.formant_zi).max() > 0
+    for _ in range(3):  # the preset effects (one block of the AI path fading out first)
+        chain.process_block(x, use_onnx=False)
+    assert chain._ai_eq_applied is None and not chain.formant_zi.any() and not chain._ai_eq_hist.any()
+    chain.process_block(x, use_onnx=True)  # the preset path fades out
+    assert chain._ai_eq_applied is None
+    back = chain.process_block(x, use_onnx=True)  # the AI voice fades in from silence, with a clean EQ
+    assert np.all(np.isfinite(back)) and chain._ai_eq_applied is not None
+
+
+def test_ai_voice_formant_eq_change_allocates_no_sample_buffers():
+    chains = {f: _ai_chain(f) for f in (0.0, 2.4)}
+    chain = _ai_chain(0.0)
+    x = tone(200, 256)
+    snaps = [chain._compile_snapshot(c._snapshot.params) for c in chains.values()]
+    for i in range(4):
+        chain._snapshot = snaps[i % 2]
+        chain.process_block(x, use_onnx=True)
+    with traced_peak() as m:
+        for i in range(20):
+            chain._snapshot = snaps[i % 2]  # EQ on, off, on... on every block
+            chain.process_block(x, use_onnx=True)
+    assert m["peak"] < 4096, f"{m['peak']} bytes allocated by AI EQ switches"
+
+
+def test_band_filter_change_allocates_no_sample_buffers():
+    chain = eng.RealTimeDSPChain(SR)
+    x = tone(200, 256)
+    designs = [eng.VoiceParameters(hpf_cutoff_hz=h, lpf_cutoff_hz=l) for h, l in ((80, 12000), (300, 3000))]
+    for p in designs:  # designs made (and cached) before measuring
+        chain.update_parameters(p)
+        chain.process_block(x)
+    snaps = [chain._compile_snapshot(p) for p in designs]
+    with traced_peak() as m:
+        for i in range(20):
+            chain._snapshot = snaps[i % 2]  # a switch on every block
+            chain.process_block(x)
+    peak = m["peak"]
+    assert peak < 4096, f"{peak} bytes allocated by band filter switches"
+
+
+@pytest.mark.parametrize("pitches", [(-4.2, -0.9), (-4.2, -2.0), (-0.9, -4.2)])
+def test_chest_resonance_ramps_instead_of_stepping(pitches):
+    """The formant engine added its chest resonance below -1 semitone in one step at a block edge, so switching
+    between a deep preset and a lighter one jumped by twice the voice's largest sample-to-sample move. Its amount now
+    ramps from the last block's, and once faded out its filter is cleared (so the next deep preset starts clean)."""
+    before, after = pitches
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    k = np.arange(256)
+    voice = lambda i: sum(  # noqa: E731
+        (0.08 / h) * np.sin(2 * np.pi * 110 * h * (k + 256 * i) / SR) for h in range(1, 12)
+    ).astype(np.float32)
+    out = []
+    for i in range(80):
+        blk = voice(i)
+        fe.process_into(blk, before if i < 60 else after, -1.0)
+        out.append(blk)
+    d = np.abs(np.diff(np.concatenate(out)))
+    edge = 60 * 256
+    assert d[edge - 1] < 0.5 * d[edge - 2000 : edge - 2].max()  # no step at the switch
+    if after > -1.0:
+        assert fe._chest_gain_applied == 0.0 and not fe.chest_zi.any()
+
+
+@pytest.mark.parametrize("pitches", [(-4.2, 0.0), (0.0, -4.2), (3.0, 0.0), (0.0, 5.5)])
+def test_pitch_shift_engages_and_disengages_with_a_crossfade(pitches):
+    """Radio has pitch 0, so a preset switch to or from it turned the period-locked shifter on or off at a block edge.
+    The shifted voice runs ~20 ms behind the direct one, so the cut jumped to another point of the waveform: 13x the
+    voice's largest sample-to-sample move. The two are now crossfaded across the switch block (tested through the
+    chain, with only the pitch changing)."""
+    before, after = pitches
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0, formant_semitones=0.3)
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(pitch_semitones=before, **base))
+    k = np.arange(256)
+    voice = lambda i: sum(  # noqa: E731
+        (0.08 / h) * np.sin(2 * np.pi * 110 * h * (k + 256 * i) / SR) for h in range(1, 12)
+    ).astype(np.float32)
+    out = []
+    for i in range(90):
+        if i == 60:
+            chain.update_parameters(eng.VoiceParameters(pitch_semitones=after, **base))
+        out.append(chain.process_block(voice(i)).copy())
+    d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
+    edge = 60 * 256
+    typical = max(d[edge - 3000 : edge - 2].max(), d[edge + 512 : edge + 3500].max())
+    assert d[edge - 1] < 0.5 * typical  # no cut at the block edge
+    assert chain.human_shifter._engaged == (after != 0.0)
+    if before:  # switching to the AI voice: it must get the voice as it is, not a shift still fading out
+        def ai_input(c, i):
+            seen = []
+            c.onnx_streamer.active, c.onnx_streamer.session = True, object()
+            c.onnx_streamer.process_into = lambda blk: seen.append(blk.copy())
+            c.process_block(voice(i), use_onnx=True)
+            return seen[0]
+
+        ref = eng.RealTimeDSPChain(SR)  # on the AI path all along (same band filter and gate in front of it)
+        ref.update_parameters(eng.VoiceParameters(pitch_semitones=after, **base))
+        for i in range(90):
+            ref.process_block(voice(i), use_onnx=True)
+        chain.update_parameters(eng.VoiceParameters(pitch_semitones=before, **base))
+        for c in (ref, chain):
+            for i in range(90, 100):
+                c.process_block(voice(i), use_onnx=c is ref)
+        chain.process_block(voice(100), use_onnx=True)  # the preset path fades out
+        ref.process_block(voice(100), use_onnx=True)
+        assert np.allclose(ai_input(chain, 101), ai_input(ref, 101), atol=1e-6)
+        assert not chain.human_shifter._engaged
+    # the shifter on its own: the whole switch block stays within the voice's normal movement
+    ps = eng.CubicPeriodLockedPitchShifter(SR)
+    out = []
+    for i in range(90):
+        blk = voice(i)
+        ps.process_into(blk, before if i < 60 else after, 0.05)
+        out.append(blk)
+    d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
+    typical = max(d[edge - 3000 : edge - 2].max(), d[edge + 512 : edge + 3500].max())
+    assert d[edge - 1 : edge + 256].max() < 1.1 * typical
+
+
+def test_formant_filter_is_the_plain_convolution_once_it_settles():
+    """The vocal-tract filter now runs as an FFT convolution over the analysis window: with a filter that has stopped
+    changing (a 375 Hz tone repeats every 128 samples, so every analysis is identical), the output is exactly the
+    filter's linear convolution of the input."""
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    k = np.arange(256 * 60)
+    x = (0.1 * np.sin(2 * np.pi * 375.0 * k / SR)).astype(np.float32)
+    out = []
+    for i in range(60):
+        blk = x[i * 256 : (i + 1) * 256].copy()
+        fe.process_into(blk, 0.0, 1.5)
+        out.append(blk)
+    ref = signal.lfilter(fe._h_min.astype(np.float64), [1.0], x.astype(np.float64))
+    assert np.allclose(out[-1], ref[-256:], atol=2e-5)
+
+
+def test_formant_filter_changes_without_a_transient():
+    """Each new filter (it follows the voice every piece, and jumps at a preset switch) ran on the state the previous
+    one left, a transient in the first ~2 ms of the block: at a switch from pitch -4.2 to 0 it doubled the voice's
+    largest sample-to-sample move inside the switch block. Successive filters are now crossfaded."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0, formant_semitones=0.3)
+    k = np.arange(256)
+    voice = lambda i: sum(  # noqa: E731
+        (0.08 / h) * np.sin(2 * np.pi * 110 * h * (k + 256 * i) / SR) for h in range(1, 12)
+    ).astype(np.float32)
+    for before, after in ((-4.2, 0.0), (3.0, 0.0), (0.0, -4.2)):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(eng.VoiceParameters(pitch_semitones=before, **base))
+        out = []
+        for i in range(90):
+            if i == 60:
+                chain.update_parameters(eng.VoiceParameters(pitch_semitones=after, **base))
+            out.append(chain.process_block(voice(i)).copy())
+        d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
+        edge = 60 * 256
+        typical = max(d[edge - 3000 : edge - 2].max(), d[edge + 768 : edge + 3500].max())
+        assert d[edge - 1 : edge + 768].max() < 1.2 * typical, (before, after)
+
+
+def test_formant_engine_fades_out_when_both_sliders_reach_zero():
+    """With pitch and formant both at 0 the engine stops; it used to cut from the filtered voice (with its chest
+    resonance) to the plain one mid-waveform. It now spends one piece fading out, then passes the voice untouched."""
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    k = np.arange(256)
+    voice = lambda i: sum(  # noqa: E731
+        (0.08 / h) * np.sin(2 * np.pi * 110 * h * (k + 256 * i) / SR) for h in range(1, 12)
+    ).astype(np.float32)
+    out = []
+    for i in range(70):
+        blk = voice(i)
+        fe.process_into(blk, -4.2 if i < 60 else 0.0, -2.2 if i < 60 else 0.0)
+        out.append(blk)
+    d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
+    edge = 60 * 256
+    assert d[edge - 1 : edge + 256].max() < 1.2 * max(d[edge - 3000 : edge - 2].max(), d[edge + 256 :].max())
+    assert np.array_equal(out[-1], voice(69)) and not fe._tract_on  # then the plain voice, untouched
+    blk = voice(70)
+    fe.record(blk)  # the AI voice path: the input is only recorded
+    assert np.array_equal(blk, voice(70))
+
+
+def test_formant_engine_keeps_the_level_of_a_nearly_flat_setting():
+    """The engine's minimum-phase filter was tapered with a symmetric Tukey window, which zeroed its first tap (the
+    one carrying most of the signal): with an almost flat setting it cut the voice by 40 dB."""
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    x = tone(200, 256 * 40, amp=0.1)
+    out = []
+    for i in range(40):
+        blk = x[i * 256 : (i + 1) * 256].copy()
+        fe.process_into(blk, 0.0, 0.06)
+        out.append(blk)
+    y = np.concatenate(out)[-256 * 10 :]
+    gain_db = 20 * np.log10(np.sqrt(np.mean(y**2)) / np.sqrt(np.mean(x[-256 * 10 :] ** 2)))
+    assert abs(gain_db) < 1.0
+    assert fe._h_min[0] > 0.5  # the main tap survives the taper
+
+
+@pytest.mark.parametrize("name", list(eng.TACTICAL_PRESETS))
+def test_presets_keep_the_voice_level(name):
+    """With that window the presets came out 6 to 22 dB below the voice (Radio's 11 dB drive never saturated, and the
+    bypass toggle jumped up by as much). Every preset now stays within a few dB of the voice going in."""
+    k = np.arange(256 * 80)
+    x = sum((0.06 / h) * np.sin(2 * np.pi * 120 * h * k / SR + h) for h in range(1, 30)).astype(np.float32)
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.preset_parameters(name))
+    y = np.concatenate([chain.process_block(x[i * 256 : (i + 1) * 256]).copy() for i in range(80)])[-256 * 30 :]
+    gain_db = 20 * np.log10(np.sqrt(np.mean(y**2)) / np.sqrt(np.mean(x[-256 * 30 :] ** 2)))
+    assert -4.0 < gain_db < 4.0, f"{name}: {gain_db:.1f} dB"

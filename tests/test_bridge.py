@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import random
 import time
@@ -75,6 +76,12 @@ class Bridge:
     def close(self):
         self.obj.request_shutdown()
         assert not self.obj._thread.isRunning()
+        # Deliver what the bridge sent on its way out, then cut the links. A signal still queued for these lambdas
+        # was otherwise delivered during a later test, after the garbage collector had already cleared the lambda's
+        # defaults: TypeError inside a Qt slot, which PyQt turns into qFatal, and the whole test run aborted.
+        QCoreApplication.processEvents()
+        for name in SIGNALS:
+            getattr(self.obj, name).disconnect()
 
 
 @pytest.fixture
@@ -82,6 +89,19 @@ def bridge(isolated_home, fake_sd, qapp):
     b = Bridge()
     yield b
     b.close()
+
+
+def test_a_closed_bridge_leaves_no_signal_hooks_behind(isolated_home, fake_sd, qapp):
+    """A hook left connected could receive a signal the bridge queued on its way out during a later test, after the
+    garbage collector had cleared the hook: an exception in a Qt slot aborts the whole test process."""
+    b = Bridge()
+    b.call("toggle_engine")
+    b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    b.close()
+    assert [n for n in SIGNALS if b.obj.receivers(getattr(b.obj, n))] == []
+    del b
+    gc.collect()
+    QCoreApplication.processEvents()  # nothing left to deliver into a collected hook
 
 
 def test_startup_publishes_everything(bridge):
@@ -173,6 +193,82 @@ def test_hear_myself_on_the_cable_is_refused(bridge):
     bridge.wait("notify", where=lambda n: n["title"] == "Hear Myself needs another device")
     assert bridge.obj.engine.monitor_stream is None
     bridge.call("toggle_engine")
+
+
+def test_switching_hear_myself_off_lets_the_fade_out_play(bridge):
+    """The headphone stream used to close the moment Hear Myself went off, before its callback could fade the voice
+    out: the player heard it cut off mid-word. It now closes once the fade has played."""
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    bridge.call("set_flag", "hear_myself", True)
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    monitor = bridge.obj.engine.monitor_stream
+    bridge.call("set_flag", "hear_myself", False)
+    assert pump(lambda: not bridge.obj.config.hear_myself)
+    assert monitor.started and not monitor.closed  # still open: its next callback fades the voice out
+    assert pump(lambda: monitor.closed) and bridge.obj.engine.monitor_stream is None  # then it closes
+    for value in (True, False, True):  # back on before the old stream's close: the new stream is kept
+        bridge.call("set_flag", "hear_myself", value)
+    assert pump(lambda: bridge.obj.config.hear_myself and bridge.obj.engine.monitor_stream is not None)
+    pump(timeout=0.3)
+    assert bridge.obj.engine.monitor_stream is not None and bridge.obj.engine.monitor_stream.started
+    bridge.call("toggle_engine")
+
+
+def test_a_device_that_stops_calling_back_stops_the_engine_with_a_message(isolated_home, fake_sd, qapp, monkeypatch):
+    """Unplugging the mic or the cable mid-session just stops the stream's callback, with no error: the window kept
+    saying Live and nothing reached the game. Two checks in a row that find the callback silent stop the engine and
+    tell the player (one alone could be the first check after the PC wakes up, before the stream has resumed)."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_WATCHDOG_INTERVAL_MS", 10_000_000)  # checks by hand below
+    monkeypatch.setattr(engine_bridge, "AUDIO_LOST_AFTER_S", 0.3)
+    b = Bridge()
+    try:
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        duplex = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        block = np.stack([np.full(256, 0.1, np.float32)] * 2, axis=1)
+
+        def check():
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+
+        check()
+        assert b.obj.engine.is_running  # no callback yet (a device can take a moment to start): not judged
+        duplex.run_block(block)
+        time.sleep(0.35)
+        check()
+        assert b.obj.engine.is_running  # one silent check
+        duplex.run_block(block)  # the stream came back
+        check()
+        time.sleep(0.35)
+        check()
+        assert b.obj.engine.is_running  # the count started again
+        check()
+        note = b.wait("notify", where=lambda n: n["title"] == "Your audio device stopped")
+        assert note["level"] == "error" and "unplugged" in note["text"]
+        assert not b.obj.engine.is_running and duplex.closed
+        assert b.last("engine_state_changed")["state"] == "stopped"
+    finally:
+        b.close()
+
+
+def test_the_audio_watchdog_runs_by_itself(isolated_home, fake_sd, qapp, monkeypatch):
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_WATCHDOG_INTERVAL_MS", 50)
+    monkeypatch.setattr(engine_bridge, "AUDIO_LOST_AFTER_S", 0.2)
+    b = Bridge()
+    try:
+        b.call("set_telemetry_active", False)  # the window in the tray: the meters stop, this keeps watching
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        [s for s in fake_sd.streams if s.kind == "duplex"][-1].run_block(np.zeros((256, 2), np.float32))
+        b.wait("notify", timeout=3.0, where=lambda n: n["title"] == "Your audio device stopped")
+        assert not b.obj.engine.is_running
+    finally:
+        b.close()
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -279,6 +375,23 @@ def test_ai_voice_that_cannot_load_at_start_is_explained(bridge, onnx_models):
     bridge.call("toggle_engine")
 
 
+def test_switching_the_ai_voice_on_keeps_the_preset_voice_while_the_model_loads(bridge, onnx_models):
+    """The flag used to go on before the model loaded, and the AI voice without a model is silence: the player was
+    muted for the whole load (seconds). It now goes on once the model is ready."""
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    real_load, seen = streamer.load_model, []
+
+    def load(path):
+        seen.append(bridge.obj.config.enable_onnx)  # what the audio callback sees during the load
+        return real_load(path)
+
+    streamer.load_model = load
+    bridge.obj.config.onnx_model_path = str(onnx_models["rvc_okada"])
+    bridge.call("set_flag", "enable_onnx", True)
+    bridge.wait("flags_changed", where=lambda f: f["enable_onnx"] is True)
+    assert seen == [False] and bridge.obj.config.enable_onnx and streamer.active
+
+
 def test_switching_the_ai_voice_on_offers_the_hubert_download(bridge, onnx_models):
     bridge.obj.config.onnx_model_path = str(onnx_models["rvc_no_hubert"])
     bridge.call("set_flag", "enable_onnx", True)
@@ -364,7 +477,8 @@ def test_flags_and_telemetry(bridge):
     assert bridge.obj.config.monitor_volume == 1.0
     assert bridge.obj._telemetry_timer.interval() == 100  # Lite mode: 10 Hz meters
     status = bridge.wait("status_updated", where=lambda s: s["tag"] == "MUTED")
-    assert set(status) >= {"running", "in_db", "out_db", "dsp_ms", "load", "roundtrip_ms", "xruns"}
+    assert set(status) >= {"running", "in_db", "out_db", "dsp_ms", "load", "roundtrip_ms", "xruns", "ai_delay_ms"}
+    assert status["ai_delay_ms"] == 0.0  # no AI voice: the estimate is buffers, DSP and driver only
     # blocks the callback muted because the DSP raised are dropouts too, and are logged once per burst
     engine = bridge.obj.engine
     engine.last_callback_error, engine.callback_errors = "ValueError: boom", 3

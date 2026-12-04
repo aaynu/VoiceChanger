@@ -225,12 +225,15 @@ class FirstRunDialog(FastMessageBox):
             self.testText.setText("Records 2 seconds from your mic, runs it through the voice effects and plays a tone through the cable.")
 
     def _run_test(self) -> None:
-        self.testText.setText("Testing: say something into your microphone...")
-        self._set_icon(self.testIcon, "info")
+        # "Testing" is shown once the test has really started (_test_state): the request can be turned down (no
+        # devices picked, the engine started meanwhile), and the step used to say "Testing" forever then
         self._devices.pathTestRequested.emit()
 
     def _test_state(self, data: dict) -> None:
         self._test_running = bool(data.get("running"))
+        if self._test_running:
+            self.testText.setText("Testing: say something into your microphone...")
+            self._set_icon(self.testIcon, "info")
         self._update_test_enabled()
 
     def _test_finished(self, data: dict) -> None:
