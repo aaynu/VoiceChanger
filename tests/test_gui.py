@@ -391,6 +391,9 @@ def test_hubert_download_hands_the_model_to_the_bridge_thread(window, onnx_model
         def cancel(self):
             pass
 
+        def isRunning(self):
+            return False  # done as soon as it starts
+
         def start(self):
             self.progress.emit(100, 1.0, 1.0)
             self.finished.emit(True, "ok")
@@ -409,6 +412,45 @@ def test_hubert_download_hands_the_model_to_the_bridge_thread(window, onnx_model
     dialogs[-1].yesButton.click()
     assert pump(lambda: window.bridge.config.enable_onnx, timeout=10)
     assert load_threads == [False]  # loaded on the bridge thread, not the GUI thread
+
+
+def test_quitting_mid_download_stops_the_download_first(window, monkeypatch):
+    """Quitting during the HuBERT download destroyed the dialog with the download thread still running inside it, and
+    Qt aborts the whole process then (a crash on exit). Quitting now cancels the download; one that cannot stop in
+    time is detached from the dialog, so destroying the window cannot take it along."""
+    import main_window
+    from PyQt6.QtCore import QThread
+
+    class SlowWorker(QThread):
+        progress = pyqtSignal(int, float, float)
+        finished = pyqtSignal(bool, str)
+        hold_s = 0.0  # how long a cancel goes unnoticed (a network read that has not returned yet)
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.hold, self.cancelled = SlowWorker.hold_s, threading.Event()
+
+        def cancel(self):
+            self.cancelled.set()
+
+        def run(self):
+            self.cancelled.wait()
+            time.sleep(self.hold)
+
+    monkeypatch.setattr(main_window, "HuBERTDownloadWorker", SlowWorker)
+    monkeypatch.setattr(main_window, "HUBERT_CANCEL_WAIT_MS", 300)
+    workers = []
+    for hold in (0.0, 1.5):
+        SlowWorker.hold_s = hold
+        window.prompt_hubert_download("voice.onnx")
+        window.findChildren(main_window.HuBERTDownloadDialog)[-1].yesButton.click()
+        workers.append(window._hubert_workers[-1])
+    quick, stuck = workers
+    assert quick.isRunning() and stuck.isRunning() and stuck.parent() is not None
+    window.shutdown_engine()
+    assert quick.cancelled.is_set() and quick.isFinished()
+    assert stuck.cancelled.is_set() and stuck.isRunning() and stuck.parent() is None  # let go, not destroyed
+    assert stuck.wait(5000)  # it ends on its own (and before this test hands the window to the fixture)
 
 
 def test_second_launch_shows_the_window(window):
