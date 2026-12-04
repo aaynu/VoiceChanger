@@ -2831,6 +2831,13 @@ class AudioEngineManager:
             "callback_errors": self.callback_errors,
         }
 
+    def callback_silence_s(self) -> float:
+        """Seconds since the main stream's callback last ran (0 while stopped, and before its first call)."""
+        last = self._last_cb_t0
+        if not self.is_running or not last:
+            return 0.0
+        return time.perf_counter() - last
+
     def read_session_stats(self) -> Dict[str, float]:
         """DSP timing totals since the engine was last started, for the diagnostics of a problem report."""
         blocks = self._dsp_blocks

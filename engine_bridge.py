@@ -39,6 +39,8 @@ TELEMETRY_INTERVAL_MS = 33      # ~30 Hz meters and latency readout
 LITE_TELEMETRY_INTERVAL_MS = 100  # Lite mode: 10 Hz is plenty for the numbers and bars, and a third of the painting
 PARAM_FLUSH_INTERVAL_MS = 25    # slider drags are coalesced to at most ~40 snapshot rebuilds per second
 MONITOR_FADE_OUT_MS = 150      # Hear Myself off: the monitor stream stays open this long, so its fade-out is heard
+AUDIO_WATCHDOG_INTERVAL_MS = 1000  # how often a running engine is checked for a stream that stopped calling back
+AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one every ~5 ms): the device is gone
 HOTKEY_CAPTURE_TIMEOUT_MS = 15000  # safety net: hotkeys are switched off while a new one is being picked, never for longer
 
 BLOCK_SIZES = (128, 256, 512)
@@ -141,6 +143,8 @@ class EngineBridge(QObject):
         self._hk_suspended = False                            # a hotkey is being picked: nothing is registered
         self._hk_baseline: Dict[str, str] = hk.default_bindings()  # what is on disk (or was loaded at start)
         self._hk_watchdog: Optional[QTimer] = None
+        self._audio_watchdog: Optional[QTimer] = None
+        self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
         self._inputs: List = []
         self._outputs: List = []
         self._selected: Dict[str, Optional[int]] = {r: None for r in DEVICE_ROLES}
@@ -203,6 +207,10 @@ class EngineBridge(QObject):
         self._hk_watchdog.setSingleShot(True)
         self._hk_watchdog.setInterval(HOTKEY_CAPTURE_TIMEOUT_MS)
         self._hk_watchdog.timeout.connect(self._hotkey_capture_timed_out)
+        self._audio_watchdog = QTimer(self)  # not tied to the meters: it keeps watching while the window is in the tray
+        self._audio_watchdog.setInterval(AUDIO_WATCHDOG_INTERVAL_MS)
+        self._audio_watchdog.timeout.connect(self._check_audio_alive)
+        self._audio_watchdog.start()
         # RegisterHotKey runs on the listener thread; the answer arrives as _hotkey_result
         self._hotkeys = eng.Win32HotkeyListener(self._hotkey_pressed.emit, hk.to_table(cfg.hotkeys), self._hotkey_result.emit)
         self._hotkeys.start()
@@ -223,7 +231,7 @@ class EngineBridge(QObject):
 
     @pyqtSlot()
     def _shutdown(self) -> None:
-        for timer in (self._flush_timer, self._telemetry_timer, self._hk_watchdog):
+        for timer in (self._flush_timer, self._telemetry_timer, self._hk_watchdog, self._audio_watchdog):
             if timer is not None:
                 timer.stop()
         if self._hotkeys is not None:
@@ -529,6 +537,31 @@ class EngineBridge(QObject):
             applog.get_logger().info("Audio engine started: %s", self.engine.status_text)
             self._check_monitor()
             self._check_ai_model()
+
+    @pyqtSlot()
+    def _check_audio_alive(self) -> None:
+        """A device unplugged (or taken over by another app) mid-session just stops calling the stream back, without
+        any error: the window kept saying Live, the tray stayed quiet, and nothing reached the game. Checked once a
+        second; the engine is stopped and the player told, so Start can bring it back once the device is there."""
+        engine = self.engine
+        silent = engine.callback_silence_s() if engine is not None else 0.0  # 0 while stopped
+        if silent < AUDIO_LOST_AFTER_S:
+            self._audio_strikes = 0
+            return
+        # Twice in a row: the first check after the PC wakes from sleep can come before the stream has resumed
+        self._audio_strikes += 1
+        if self._audio_strikes < 2:
+            return
+        self._audio_strikes = 0
+        applog.get_logger().warning("The audio stream stopped calling back (%.1f s); engine stopped", silent)
+        engine.stop_engine()
+        self.engine_state_changed.emit(self._engine_payload())
+        self._notify(
+            "error",
+            "Your audio device stopped",
+            "The microphone or the virtual cable stopped responding (unplugged, or in use by another app). "
+            "Check it, then start the audio engine again.",
+        )
 
     @pyqtSlot(bool)
     def set_telemetry_active(self, active: bool) -> None:

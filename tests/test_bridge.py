@@ -215,6 +215,62 @@ def test_switching_hear_myself_off_lets_the_fade_out_play(bridge):
     bridge.call("toggle_engine")
 
 
+def test_a_device_that_stops_calling_back_stops_the_engine_with_a_message(isolated_home, fake_sd, qapp, monkeypatch):
+    """Unplugging the mic or the cable mid-session just stops the stream's callback, with no error: the window kept
+    saying Live and nothing reached the game. Two checks in a row that find the callback silent stop the engine and
+    tell the player (one alone could be the first check after the PC wakes up, before the stream has resumed)."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_WATCHDOG_INTERVAL_MS", 10_000_000)  # checks by hand below
+    monkeypatch.setattr(engine_bridge, "AUDIO_LOST_AFTER_S", 0.3)
+    b = Bridge()
+    try:
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        duplex = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        block = np.stack([np.full(256, 0.1, np.float32)] * 2, axis=1)
+
+        def check():
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+
+        check()
+        assert b.obj.engine.is_running  # no callback yet (a device can take a moment to start): not judged
+        duplex.run_block(block)
+        time.sleep(0.35)
+        check()
+        assert b.obj.engine.is_running  # one silent check
+        duplex.run_block(block)  # the stream came back
+        check()
+        time.sleep(0.35)
+        check()
+        assert b.obj.engine.is_running  # the count started again
+        check()
+        note = b.wait("notify", where=lambda n: n["title"] == "Your audio device stopped")
+        assert note["level"] == "error" and "unplugged" in note["text"]
+        assert not b.obj.engine.is_running and duplex.closed
+        assert b.last("engine_state_changed")["state"] == "stopped"
+    finally:
+        b.close()
+
+
+def test_the_audio_watchdog_runs_by_itself(isolated_home, fake_sd, qapp, monkeypatch):
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_WATCHDOG_INTERVAL_MS", 50)
+    monkeypatch.setattr(engine_bridge, "AUDIO_LOST_AFTER_S", 0.2)
+    b = Bridge()
+    try:
+        b.call("set_telemetry_active", False)  # the window in the tray: the meters stop, this keeps watching
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        [s for s in fake_sd.streams if s.kind == "duplex"][-1].run_block(np.zeros((256, 2), np.float32))
+        b.wait("notify", timeout=3.0, where=lambda n: n["title"] == "Your audio device stopped")
+        assert not b.obj.engine.is_running
+    finally:
+        b.close()
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_custom_preset_lifecycle(bridge, isolated_home, seed):
     rnd = random.Random(seed)
