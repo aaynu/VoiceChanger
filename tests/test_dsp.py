@@ -940,3 +940,48 @@ def test_switching_the_ai_voice_fades_instead_of_cutting():
     assert np.allclose(switched.process_block(x(41)), ref * fade_in, atol=2e-4)  # ... and the voice fades back in
     for i in range(42, 45):
         assert np.allclose(switched.process_block(x(i)), steady.process_block(x(i)), atol=1e-6)
+
+
+@pytest.mark.parametrize("bands", [((420.0, 2900.0), (70.0, 12000.0)), ((20.0, 16000.0), (600.0, 1500.0))])
+def test_band_filter_change_crossfades_from_a_settled_state(bands):
+    """A preset or slider that moved the high-pass / low-pass swapped the coefficients under the old filter state: a
+    transient of up to 60% of the voice's peak at the switch (Radio's 420 Hz high-pass coming down to 70 Hz still rang
+    blocks later). The switch block is now the crossfade of the two filters, and the new one is in step afterwards."""
+    (h1, l1), (h2, l2) = bands
+    base = dict(gate_threshold_db=-70.0)
+    p1 = eng.VoiceParameters(hpf_cutoff_hz=h1, lpf_cutoff_hz=l1, **base)
+    p2 = eng.VoiceParameters(hpf_cutoff_hz=h2, lpf_cutoff_hz=l2, **base)
+    old, new, switched = eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR), eng.RealTimeDSPChain(SR)
+    for c, p in ((old, p1), (new, p2), (switched, p1)):
+        c.update_parameters(p)
+    k = np.arange(256)
+    x = lambda i: sum(  # noqa: E731
+        a * np.sin(2 * np.pi * f * (k + 256 * i) / SR) for a, f in ((0.05, 120), (0.03, 997), (0.02, 3100))
+    ).astype(np.float32)
+    for i in range(40):
+        for c in (old, new, switched):
+            c.process_block(x(i))
+    switched.update_parameters(p2)
+    r = (k + 1) / 256
+    a, b = old.process_block(x(40)).astype(np.float64), new.process_block(x(40)).astype(np.float64)
+    assert np.allclose(switched.process_block(x(40)), a * (1 - r) + b * r, atol=5e-4)
+    for i in range(41, 46):
+        old.process_block(x(i))
+        assert np.allclose(switched.process_block(x(i)), new.process_block(x(i)), atol=2e-4)
+
+
+def test_band_filter_change_allocates_no_sample_buffers():
+    chain = eng.RealTimeDSPChain(SR)
+    x = tone(200, 256)
+    designs = [eng.VoiceParameters(hpf_cutoff_hz=h, lpf_cutoff_hz=l) for h, l in ((80, 12000), (300, 3000))]
+    for p in designs:  # designs made (and cached) before measuring
+        chain.update_parameters(p)
+        chain.process_block(x)
+    snaps = [chain._compile_snapshot(p) for p in designs]
+    tracemalloc.start()
+    for i in range(20):
+        chain._snapshot = snaps[i % 2]  # a switch on every block
+        chain.process_block(x)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 4096, f"{peak} bytes allocated by band filter switches"

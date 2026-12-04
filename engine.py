@@ -2201,6 +2201,10 @@ class RealTimeDSPChain:
     - All vector operations use pre-allocated scratch buffers for O(1) memory complexity.
     """
 
+    # ~85 ms of input at 48 kHz: a new band filter run over this from rest has settled (its slowest pole, the 20 Hz
+    # high-pass, decays by e^-7 over it), so it starts in the state it would have had if it had been running all along
+    BAND_HISTORY = 4096
+
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
         self.pitch_shifter = BitwiseCircularPitchShifter(sample_rate)
@@ -2225,6 +2229,13 @@ class RealTimeDSPChain:
         self._path_fade_in = False                 # the last block faded its path out: fade the next one in
         self.band_zi = np.zeros((1, 2, 2), dtype=np.float32)
         self.formant_zi = np.zeros((1, 2, 2), dtype=np.float32)
+        # The band filter's recent input, so a new cutoff (preset, slider) can start from the state it would have had
+        # if it had been running all along, then crossfade from the old filter over one block (see _switch_band)
+        self._band_hist = np.zeros(self.BAND_HISTORY, dtype=np.float32)
+        self._band_hist_pos: int = 0
+        self._band_warm_2d = np.zeros((1, self.BAND_HISTORY), dtype=np.float32)
+        self._band_old_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
+        self._band_sos_applied: Optional[np.ndarray] = None  # the design band_zi belongs to (None: nothing run yet)
 
         nyq = 0.5 * sample_rate
         sib_cut = min(0.90, max(0.05, 4200.0 / nyq))
@@ -2352,6 +2363,42 @@ class RealTimeDSPChain:
         np.multiply(x, b, out=x)
         np.add(x, scratch_a, out=x)
 
+    def _record_band_input(self, x: np.ndarray) -> None:
+        """Appends the block's input to the band filter's history (at most two slice copies)."""
+        n = len(x)
+        h = self.BAND_HISTORY
+        pos = self._band_hist_pos
+        end = pos + n
+        if end <= h:
+            self._band_hist[pos:end] = x
+        else:
+            first = h - pos
+            self._band_hist[pos:] = x[:first]
+            self._band_hist[: end - h] = x[first:]
+        self._band_hist_pos = end & (h - 1)
+
+    def _switch_band(self, new_sos: np.ndarray, x_2d: np.ndarray, ramp: np.ndarray) -> None:
+        """The cutoffs changed (preset, slider): filters this block with the old and the new design and crossfades
+        them. Swapping the coefficients under the old state was a transient of up to 60% of the voice's peak at the
+        switch, still audible blocks later when the high-pass came down (Radio's 420 Hz to 70 Hz). The new design
+        starts from the state it settles to on the recent input, so it joins in step with the voice. No allocation."""
+        n = x_2d.shape[1]
+        old_2d = self._band_old_2d[:, :n]
+        np.copyto(old_2d, x_2d)
+        _sosfilt(self._band_sos_applied, old_2d, self.band_zi)  # what was playing, carrying on
+        warm = self._band_warm_2d  # the history in time order (the oldest sample sits at the write position)
+        h, pos = self.BAND_HISTORY, self._band_hist_pos
+        warm[0, : h - pos] = self._band_hist[pos:]
+        warm[0, h - pos :] = self._band_hist[:pos]
+        self.band_zi.fill(0.0)
+        _sosfilt(new_sos, warm, self.band_zi)
+        _sosfilt(new_sos, x_2d, self.band_zi)
+        x, old = x_2d[0], old_2d[0]
+        np.subtract(x, old, out=x)  # x = old + r * (new - old), r = 1/n .. 1
+        np.multiply(self._ramp_steps[:n], 1.0 / n, out=ramp)
+        np.multiply(x, ramp, out=x)
+        np.add(x, old, out=x)
+
     def process_block(self, audio_in: np.ndarray, use_onnx: bool = False) -> np.ndarray:
         """
         Executes in real-time WASAPI callback.
@@ -2367,7 +2414,12 @@ class RealTimeDSPChain:
         np.copyto(x_2d[0], audio_in)
 
         # 1. High-Pass Rumble + Low-Pass Filter fused in a single direct compiled C pass
-        _sosfilt(snap.band_sos, x_2d, self.band_zi)
+        if snap.band_sos is self._band_sos_applied or self._band_sos_applied is None:
+            _sosfilt(snap.band_sos, x_2d, self.band_zi)
+        else:
+            self._switch_band(snap.band_sos, x_2d, scratch_a)
+        self._band_sos_applied = snap.band_sos
+        self._record_band_input(audio_in)
         x = x_2d[0]
 
         # 2. Smooth Hysteresis Noise Gate (Exponential release avoids cutting off word tails & whispers)
