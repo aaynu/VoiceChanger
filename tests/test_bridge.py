@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import random
 import time
@@ -75,6 +76,12 @@ class Bridge:
     def close(self):
         self.obj.request_shutdown()
         assert not self.obj._thread.isRunning()
+        # Deliver what the bridge sent on its way out, then cut the links. A signal still queued for these lambdas
+        # was otherwise delivered during a later test, after the garbage collector had already cleared the lambda's
+        # defaults: TypeError inside a Qt slot, which PyQt turns into qFatal, and the whole test run aborted.
+        QCoreApplication.processEvents()
+        for name in SIGNALS:
+            getattr(self.obj, name).disconnect()
 
 
 @pytest.fixture
@@ -82,6 +89,19 @@ def bridge(isolated_home, fake_sd, qapp):
     b = Bridge()
     yield b
     b.close()
+
+
+def test_a_closed_bridge_leaves_no_signal_hooks_behind(isolated_home, fake_sd, qapp):
+    """A hook left connected could receive a signal the bridge queued on its way out during a later test, after the
+    garbage collector had cleared the hook: an exception in a Qt slot aborts the whole test process."""
+    b = Bridge()
+    b.call("toggle_engine")
+    b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    b.close()
+    assert [n for n in SIGNALS if b.obj.receivers(getattr(b.obj, n))] == []
+    del b
+    gc.collect()
+    QCoreApplication.processEvents()  # nothing left to deliver into a collected hook
 
 
 def test_startup_publishes_everything(bridge):
