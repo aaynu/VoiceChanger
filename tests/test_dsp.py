@@ -999,6 +999,71 @@ def test_band_filter_change_crossfades_from_a_settled_state(bands):
         assert np.allclose(switched.process_block(x(i)), new.process_block(x(i)), atol=2e-4)
 
 
+def _ai_chain(formant):
+    """A chain on the AI voice path whose model hands the voice back unchanged, so only the formant EQ acts on it."""
+    c = eng.RealTimeDSPChain(SR)
+    c.update_parameters(eng.VoiceParameters(gate_threshold_db=-70, hpf_cutoff_hz=20, lpf_cutoff_hz=16000,
+                                            formant_semitones=formant))
+    c.onnx_streamer.active, c.onnx_streamer.session = True, object()
+    c.onnx_streamer.process_into = lambda blk: None
+    return c
+
+
+@pytest.mark.parametrize("formants", [(-2.2, 2.4), (2.4, 0.0), (0.0, 3.0), (-1.2, -2.2)])
+def test_ai_voice_formant_eq_crossfades_its_changes(formants):
+    """With the AI voice on, the formant EQ swapped designs under the old state, and was added or removed outright when
+    the slider crossed 0: a step of up to ~7% of the voice's peak at the block edge. A change is now the crossfade of
+    the old and the new EQ over one block, the new one already settled on the recent voice."""
+    before, after = formants
+    k = np.arange(256)
+
+    def voice(i):
+        return sum((0.08 / h) * np.sin(2 * np.pi * 110 * h * (k + 256 * i) / SR + 0.3 * h) for h in range(1, 25)).astype(np.float32)
+
+    old, new, switched = _ai_chain(before), _ai_chain(after), _ai_chain(before)
+    for i in range(40):
+        for c in (old, new, switched):
+            c.process_block(voice(i), use_onnx=True)
+    switched.update_parameters(eng.VoiceParameters(gate_threshold_db=-70, hpf_cutoff_hz=20, lpf_cutoff_hz=16000,
+                                                   formant_semitones=after))
+    r = (k + 1) / 256
+    a, b = (c.process_block(voice(40), use_onnx=True).astype(np.float64) for c in (old, new))
+    assert np.allclose(switched.process_block(voice(40), use_onnx=True), a * (1 - r) + b * r, atol=2e-4)
+    for i in range(41, 45):
+        old.process_block(voice(i), use_onnx=True)
+        assert np.allclose(switched.process_block(voice(i), use_onnx=True), new.process_block(voice(i), use_onnx=True), atol=2e-4)
+
+
+def test_ai_voice_formant_eq_starts_from_rest_after_the_preset_path():
+    chain = _ai_chain(3.0)
+    x = tone(200, 256)
+    for _ in range(10):
+        chain.process_block(x, use_onnx=True)
+    assert chain._ai_eq_applied is not None and np.abs(chain.formant_zi).max() > 0
+    for _ in range(3):  # the preset effects (one block of the AI path fading out first)
+        chain.process_block(x, use_onnx=False)
+    assert chain._ai_eq_applied is None and not chain.formant_zi.any() and not chain._ai_eq_hist.any()
+    chain.process_block(x, use_onnx=True)  # the preset path fades out
+    assert chain._ai_eq_applied is None
+    back = chain.process_block(x, use_onnx=True)  # the AI voice fades in from silence, with a clean EQ
+    assert np.all(np.isfinite(back)) and chain._ai_eq_applied is not None
+
+
+def test_ai_voice_formant_eq_change_allocates_no_sample_buffers():
+    chains = {f: _ai_chain(f) for f in (0.0, 2.4)}
+    chain = _ai_chain(0.0)
+    x = tone(200, 256)
+    snaps = [chain._compile_snapshot(c._snapshot.params) for c in chains.values()]
+    for i in range(4):
+        chain._snapshot = snaps[i % 2]
+        chain.process_block(x, use_onnx=True)
+    with traced_peak() as m:
+        for i in range(20):
+            chain._snapshot = snaps[i % 2]  # EQ on, off, on... on every block
+            chain.process_block(x, use_onnx=True)
+    assert m["peak"] < 4096, f"{m['peak']} bytes allocated by AI EQ switches"
+
+
 def test_band_filter_change_allocates_no_sample_buffers():
     chain = eng.RealTimeDSPChain(SR)
     x = tone(200, 256)

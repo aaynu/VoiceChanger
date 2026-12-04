@@ -2386,6 +2386,14 @@ class RealTimeDSPChain:
         self._band_warm_2d = np.zeros((1, self.BAND_HISTORY), dtype=np.float32)
         self._band_old_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
         self._band_sos_applied: Optional[np.ndarray] = None  # the design band_zi belongs to (None: nothing run yet)
+        # The same for the AI voice's formant EQ (its input is the converted voice): a slider move or the EQ switching
+        # on or off crossfades the old and the new filtering instead of stepping between them (see _switch_ai_eq)
+        self._ai_eq_hist = np.zeros(self.BAND_HISTORY, dtype=np.float32)
+        self._ai_eq_hist_pos: int = 0
+        self._ai_eq_warm_2d = np.zeros((1, self.BAND_HISTORY), dtype=np.float32)
+        self._ai_eq_old_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
+        self._ai_eq_applied: Optional[np.ndarray] = None  # the EQ design formant_zi belongs to (None: EQ off)
+        self._ai_eq_live = False  # the AI voice (and so its EQ history) ran since it was last left
 
         nyq = 0.5 * sample_rate
         sib_cut = min(0.90, max(0.05, 4200.0 / nyq))
@@ -2513,19 +2521,47 @@ class RealTimeDSPChain:
         np.multiply(x, b, out=x)
         np.add(x, scratch_a, out=x)
 
-    def _record_band_input(self, x: np.ndarray) -> None:
-        """Appends the block's input to the band filter's history (at most two slice copies)."""
+    @staticmethod
+    def _history_append(hist: np.ndarray, pos: int, x: np.ndarray) -> int:
+        """Appends x to a power-of-two history ring at pos (at most two slice copies); returns the new position."""
         n = len(x)
-        h = self.BAND_HISTORY
-        pos = self._band_hist_pos
+        h = len(hist)
         end = pos + n
         if end <= h:
-            self._band_hist[pos:end] = x
+            hist[pos:end] = x
         else:
             first = h - pos
-            self._band_hist[pos:] = x[:first]
-            self._band_hist[: end - h] = x[first:]
-        self._band_hist_pos = end & (h - 1)
+            hist[pos:] = x[:first]
+            hist[: end - h] = x[first:]
+        return end & (h - 1)
+
+    def _record_band_input(self, x: np.ndarray) -> None:
+        """Appends the block's input to the band filter's history (at most two slice copies)."""
+        self._band_hist_pos = self._history_append(self._band_hist, self._band_hist_pos, x)
+
+    def _switch_ai_eq(self, new_sos: Optional[np.ndarray], x_2d: np.ndarray, ramp: np.ndarray) -> None:
+        """The AI voice's formant EQ changed (the formant slider, a preset, or the EQ switching on or off around 0):
+        filters this block both ways and crossfades. Swapping the design under the old state, or adding and removing
+        the EQ at a block edge, stepped the voice by up to ~7% of its peak at the switch. The new design starts from the
+        state it settles to on the recent input (the history holds this block too, at its end). No allocation."""
+        n = x_2d.shape[1]
+        old_2d = self._ai_eq_old_2d[:, :n]
+        np.copyto(old_2d, x_2d)
+        if self._ai_eq_applied is not None:
+            _sosfilt(self._ai_eq_applied, old_2d, self.formant_zi)  # what was playing, carrying on
+        self.formant_zi.fill(0.0)
+        if new_sos is not None:
+            warm = self._ai_eq_warm_2d  # the history in time order (the oldest sample sits at the write position)
+            h, pos = self.BAND_HISTORY, self._ai_eq_hist_pos
+            warm[0, : h - pos] = self._ai_eq_hist[pos:]
+            warm[0, h - pos :] = self._ai_eq_hist[:pos]
+            _sosfilt(new_sos, warm[:, : h - n], self.formant_zi)  # up to this block
+            _sosfilt(new_sos, x_2d, self.formant_zi)
+        x, old = x_2d[0], old_2d[0]
+        np.subtract(x, old, out=x)  # x = old + r * (new - old), r = 1/n .. 1
+        np.multiply(self._ramp_steps[:n], 1.0 / n, out=ramp)
+        np.multiply(x, ramp, out=x)
+        np.add(x, old, out=x)
 
     def _switch_band(self, new_sos: np.ndarray, x_2d: np.ndarray, ramp: np.ndarray) -> None:
         """The cutoffs changed (preset, slider): filters this block with the old and the new design and crossfades
@@ -2548,6 +2584,15 @@ class RealTimeDSPChain:
         np.multiply(self._ramp_steps[:n], 1.0 / n, out=ramp)
         np.multiply(x, ramp, out=x)
         np.add(x, old, out=x)
+
+    def _leave_ai_eq(self) -> None:
+        """The AI voice stopped (preset path, or its model went away): it comes back from silence (the path fades in),
+        so its EQ starts again from rest, not from the state and history of minutes ago. Once per exit."""
+        self._ai_eq_applied = None
+        self._ai_eq_live = False
+        self.formant_zi.fill(0.0)
+        self._ai_eq_hist.fill(0.0)
+        self._ai_eq_hist_pos = 0
 
     def process_block(self, audio_in: np.ndarray, use_onnx: bool = False) -> np.ndarray:
         """
@@ -2628,12 +2673,22 @@ class RealTimeDSPChain:
             if self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
-                if snap.has_formant:
-                    _sosfilt(snap.formant_sos, x_2d, self.formant_zi)
+                self._ai_eq_hist_pos = self._history_append(self._ai_eq_hist, self._ai_eq_hist_pos, x)
+                self._ai_eq_live = True
+                eq = snap.formant_sos if snap.has_formant else None
+                if eq is not self._ai_eq_applied:
+                    self._switch_ai_eq(eq, x_2d, scratch_a)
+                    self._ai_eq_applied = eq
+                elif eq is not None:
+                    _sosfilt(eq, x_2d, self.formant_zi)
             else:
                 # User selected AI Voice Conversion, but model is loading, failed to load, or not selected.
                 # Output silence so raw voice NEVER leaks into game comms!
                 x.fill(0.0)
+                if self._ai_eq_live:
+                    self._leave_ai_eq()
+        elif self._ai_eq_live:
+            self._leave_ai_eq()
 
         # 4. Preset Character Effects (Automatically bypassed when ONNX AI Model is active)
         if not use_onnx:
