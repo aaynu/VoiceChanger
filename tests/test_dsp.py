@@ -1125,3 +1125,32 @@ def test_formant_engine_fades_out_when_both_sliders_reach_zero():
     blk = voice(70)
     fe.record(blk)  # the AI voice path: the input is only recorded
     assert np.array_equal(blk, voice(70))
+
+
+def test_formant_engine_keeps_the_level_of_a_nearly_flat_setting():
+    """The engine's minimum-phase filter was tapered with a symmetric Tukey window, which zeroed its first tap (the
+    one carrying most of the signal): with an almost flat setting it cut the voice by 40 dB."""
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    x = tone(200, 256 * 40, amp=0.1)
+    out = []
+    for i in range(40):
+        blk = x[i * 256 : (i + 1) * 256].copy()
+        fe.process_into(blk, 0.0, 0.06)
+        out.append(blk)
+    y = np.concatenate(out)[-256 * 10 :]
+    gain_db = 20 * np.log10(np.sqrt(np.mean(y**2)) / np.sqrt(np.mean(x[-256 * 10 :] ** 2)))
+    assert abs(gain_db) < 1.0
+    assert fe._h_min[0] > 0.5  # the main tap survives the taper
+
+
+@pytest.mark.parametrize("name", list(eng.TACTICAL_PRESETS))
+def test_presets_keep_the_voice_level(name):
+    """With that window the presets came out 6 to 22 dB below the voice (Radio's 11 dB drive never saturated, and the
+    bypass toggle jumped up by as much). Every preset now stays within a few dB of the voice going in."""
+    k = np.arange(256 * 80)
+    x = sum((0.06 / h) * np.sin(2 * np.pi * 120 * h * k / SR + h) for h in range(1, 30)).astype(np.float32)
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.preset_parameters(name))
+    y = np.concatenate([chain.process_block(x[i * 256 : (i + 1) * 256]).copy() for i in range(80)])[-256 * 30 :]
+    gain_db = 20 * np.log10(np.sqrt(np.mean(y**2)) / np.sqrt(np.mean(x[-256 * 30 :] ** 2)))
+    assert -4.0 < gain_db < 4.0, f"{name}: {gain_db:.1f} dB"

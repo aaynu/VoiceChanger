@@ -941,7 +941,11 @@ class PsychoacousticFormantAndGlottalEngine:
         )
         self.oq_curve = (h1_warmth + ear_canal_notch + air_sheen).astype(np.float32)
 
+        # Only the tail of the minimum-phase response is tapered. A symmetric Tukey window also zeroed its first tap,
+        # the one carrying most of the voice: the engine then cut the level by 6 to 22 dB depending on the preset
+        # (Radio's 11 dB drive never saturated, and the bypass toggle jumped up by as much)
         self.win_tap = signal.windows.tukey(self.FIR_TAPS, alpha=0.2).astype(np.float32)
+        self.win_tap[: self.FIR_TAPS // 2] = 1.0
         self.smooth_delta = np.zeros(self.BINS, dtype=np.float32)
         # The vocal-tract filter runs as an FFT convolution over the analysis window (which ends with the piece and
         # holds >= 256 samples of history, so the piece never wraps), crossfading from the last piece's filter to this
