@@ -221,6 +221,36 @@ def test_hear_myself_fades_in_and_out(fake_sd):
     manager.stop_engine()
 
 
+def test_hear_myself_volume_changes_are_ramped(fake_sd):
+    """The headphones got the new volume from one block to the next: dragging the slider was a zipper of small steps,
+    and a big jump a click. A change now ramps across one block."""
+    manager, stream, _ = started_engine(fake_sd, hear_myself=True, monitor_volume=0.8, bypass_effects=True)
+    dc = np.full(256, 0.5, np.float32)
+    indata = np.stack([dc, dc], axis=1)
+    ring = manager.monitor_ring
+
+    def last_written():
+        end = ring._write_pos
+        return np.array([ring._buf[i & ring.mask] for i in range(end - 256, end)], np.float32)
+
+    for _ in range(3):
+        stream.run_block(indata)
+    assert np.allclose(last_written(), 0.4)
+    manager.config.monitor_volume = 0.2
+    stream.run_block(indata)
+    steps = np.arange(1, 257, dtype=np.float32) / 256
+    assert np.allclose(last_written(), 0.5 * (0.8 - 0.6 * steps), atol=1e-6)  # from 0.8 to 0.2 across the block
+    stream.run_block(indata)
+    assert np.allclose(last_written(), 0.1)
+    manager.config.hear_myself = False
+    manager.config.monitor_volume = 1.0  # changed while off: switched on, it starts there (the monitor fades in anyway)
+    stream.run_block(indata)
+    manager.config.hear_myself = True
+    stream.run_block(indata)
+    assert np.allclose(last_written(), 0.5)
+    manager.stop_engine()
+
+
 def test_monitor_never_on_the_cable(fake_sd):
     manager, _, _ = started_engine(fake_sd)
     assert manager.start_monitor(CABLE_IN) is False and manager.monitor_stream is None

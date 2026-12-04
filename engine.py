@@ -2805,6 +2805,8 @@ class AudioEngineManager:
         self._fade_gain = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._monitor_gain: float = 0.0  # what the headphones got at the end of the last monitor block
         self._monitor_ramp = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # the monitor callback's own (another thread)
+        self._monitor_volume_applied: float = float(config.monitor_volume)  # the Hear Myself volume the last block had
+        self._scratch_monitor = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # a block written at a ramped volume
         self._scratch_out = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._silence = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # what the effects hear while muted (never written)
         self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
@@ -3060,8 +3062,21 @@ class AudioEngineManager:
         else:
             outdata[:] = processed
 
+        volume = float(self.config.monitor_volume)
         if self.config.hear_myself:
-            self.monitor_ring.write(processed, gain=float(self.config.monitor_volume))
+            prev = self._monitor_volume_applied
+            if volume == prev or not frames:
+                self.monitor_ring.write(processed, gain=volume)
+            else:
+                # a volume change (the slider being dragged) is ramped across the block: a step at every block edge
+                # while the slider moves is a zipper noise in the player's headphones
+                ramp = self._fade_gain[:frames]
+                np.multiply(self._fade_steps[:frames], (volume - prev) / frames, out=ramp)
+                np.add(ramp, prev, out=ramp)
+                heard = self._scratch_monitor[:frames]
+                np.multiply(processed, ramp, out=heard)
+                self.monitor_ring.write(heard)
+        self._monitor_volume_applied = volume  # while Hear Myself is off too: switched on, it starts at the new volume
 
         dsp_ms = (time.perf_counter() - t0) * 1000.0
         self.latest_dsp_ms = dsp_ms
