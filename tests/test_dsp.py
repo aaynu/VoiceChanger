@@ -1064,3 +1064,64 @@ def test_pitch_shift_engages_and_disengages_with_a_crossfade(pitches):
     d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
     typical = max(d[edge - 3000 : edge - 2].max(), d[edge + 512 : edge + 3500].max())
     assert d[edge - 1 : edge + 256].max() < 1.1 * typical
+
+
+def test_formant_filter_is_the_plain_convolution_once_it_settles():
+    """The vocal-tract filter now runs as an FFT convolution over the analysis window: with a filter that has stopped
+    changing (a 375 Hz tone repeats every 128 samples, so every analysis is identical), the output is exactly the
+    filter's linear convolution of the input."""
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    k = np.arange(256 * 60)
+    x = (0.1 * np.sin(2 * np.pi * 375.0 * k / SR)).astype(np.float32)
+    out = []
+    for i in range(60):
+        blk = x[i * 256 : (i + 1) * 256].copy()
+        fe.process_into(blk, 0.0, 1.5)
+        out.append(blk)
+    ref = signal.lfilter(fe._h_min.astype(np.float64), [1.0], x.astype(np.float64))
+    assert np.allclose(out[-1], ref[-256:], atol=2e-5)
+
+
+def test_formant_filter_changes_without_a_transient():
+    """Each new filter (it follows the voice every piece, and jumps at a preset switch) ran on the state the previous
+    one left, a transient in the first ~2 ms of the block: at a switch from pitch -4.2 to 0 it doubled the voice's
+    largest sample-to-sample move inside the switch block. Successive filters are now crossfaded."""
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0, formant_semitones=0.3)
+    k = np.arange(256)
+    voice = lambda i: sum(  # noqa: E731
+        (0.08 / h) * np.sin(2 * np.pi * 110 * h * (k + 256 * i) / SR) for h in range(1, 12)
+    ).astype(np.float32)
+    for before, after in ((-4.2, 0.0), (3.0, 0.0), (0.0, -4.2)):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(eng.VoiceParameters(pitch_semitones=before, **base))
+        out = []
+        for i in range(90):
+            if i == 60:
+                chain.update_parameters(eng.VoiceParameters(pitch_semitones=after, **base))
+            out.append(chain.process_block(voice(i)).copy())
+        d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
+        edge = 60 * 256
+        typical = max(d[edge - 3000 : edge - 2].max(), d[edge + 768 : edge + 3500].max())
+        assert d[edge - 1 : edge + 768].max() < 1.2 * typical, (before, after)
+
+
+def test_formant_engine_fades_out_when_both_sliders_reach_zero():
+    """With pitch and formant both at 0 the engine stops; it used to cut from the filtered voice (with its chest
+    resonance) to the plain one mid-waveform. It now spends one piece fading out, then passes the voice untouched."""
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    k = np.arange(256)
+    voice = lambda i: sum(  # noqa: E731
+        (0.08 / h) * np.sin(2 * np.pi * 110 * h * (k + 256 * i) / SR) for h in range(1, 12)
+    ).astype(np.float32)
+    out = []
+    for i in range(70):
+        blk = voice(i)
+        fe.process_into(blk, -4.2 if i < 60 else 0.0, -2.2 if i < 60 else 0.0)
+        out.append(blk)
+    d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
+    edge = 60 * 256
+    assert d[edge - 1 : edge + 256].max() < 1.2 * max(d[edge - 3000 : edge - 2].max(), d[edge + 256 :].max())
+    assert np.array_equal(out[-1], voice(69)) and not fe._tract_on  # then the plain voice, untouched
+    blk = voice(70)
+    fe.record(blk)  # the AI voice path: the input is only recorded
+    assert np.array_equal(blk, voice(70))

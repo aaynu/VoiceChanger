@@ -45,7 +45,6 @@ for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
 import numpy as np
 from scipy import signal
 from scipy.signal._signaltools import _sosfilt
-from scipy.signal._sigtools import _linear_filter
 
 try:
     import sounddevice as sd
@@ -943,9 +942,19 @@ class PsychoacousticFormantAndGlottalEngine:
         self.oq_curve = (h1_warmth + ear_canal_notch + air_sheen).astype(np.float32)
 
         self.win_tap = signal.windows.tukey(self.FIR_TAPS, alpha=0.2).astype(np.float32)
-        self.a_unity = np.array([1.0], dtype=np.float32)
-        self.zi = np.zeros(self.FIR_TAPS - 1, dtype=np.float32)
         self.smooth_delta = np.zeros(self.BINS, dtype=np.float32)
+        # The vocal-tract filter runs as an FFT convolution over the analysis window (which ends with the piece and
+        # holds >= 256 samples of history, so the piece never wraps), crossfading from the last piece's filter to this
+        # one's. No filter state is carried, so a new filter never meets state left by the old one.
+        self._tract_on = False  # the last piece was filtered (False: the plain voice went out)
+        self._h_pad = np.zeros(self.N_FFT, dtype=np.float32)
+        self._seg_spec = np.zeros(self.BINS, dtype=np.complex64)
+        self._h_spec_now = np.ones(self.BINS, dtype=np.complex64)  # the filter the last piece ended on (ones: none)
+        self._h_spec_new = np.zeros(self.BINS, dtype=np.complex64)
+        self._conv_prod = np.zeros(self.BINS, dtype=np.complex64)
+        self._conv_old = np.zeros(self.N_FFT, dtype=np.float32)
+        self._conv_diff = np.zeros(self.N_FFT, dtype=np.float32)
+        self._fir_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
 
         nyq = 0.5 * sample_rate
         low_c = min(0.45, max(0.002, 70.0 / nyq))
@@ -994,12 +1003,26 @@ class PsychoacousticFormantAndGlottalEngine:
         for start in range(0, n, self.MAX_PIECE):
             self._process_piece(x[start : start + self.MAX_PIECE], pitch_semitones, formant_semitones)
 
+    def record(self, x: np.ndarray) -> None:
+        """Keeps the analysis window current without touching ``x`` (while the AI voice uses the input). The preset
+        path coming back fades the filter in from the plain voice, from a flat envelope."""
+        self.mirror.push_and_get_view(x)
+        self._tract_on = False
+        self._h_spec_now.fill(1.0)
+        self.smooth_delta.fill(0.0)
+        self._chest_gain_applied = 0.0
+        self.chest_zi.fill(0.0)
+
     def _process_piece(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float) -> None:
         frame = self.mirror.push_and_get_view(x)
         if abs(pitch_semitones) < 0.05 and abs(formant_semitones) < 0.05:
-            if self._chest_gain_applied:
-                self._chest_gain_applied = 0.0  # a later deep preset brings the resonance in from nothing
-                self.chest_zi.fill(0.0)
+            if self._tract_on:
+                # switched off (both sliders at 0): one more piece fades the filter and the chest resonance out,
+                # instead of cutting to the plain voice mid-waveform; the next setting grows from a flat envelope
+                self._filter_piece(x, frame, None)
+                self._apply_chest(x, 0.0)
+                self._tract_on = False
+                self.smooth_delta.fill(0.0)
             return
 
         n = len(x)
@@ -1061,10 +1084,38 @@ class PsychoacousticFormantAndGlottalEngine:
         h_raw = _irfft_into(H_min, self._h_full)[: self.FIR_TAPS]
         np.multiply(h_raw, self.win_tap, out=self._h_min)
 
-        filtered, new_zi = _linear_filter(self._h_min, self.a_unity, x, -1, self.zi)
-        np.copyto(self.zi, new_zi)
-        np.copyto(x, filtered)
+        self._filter_piece(x, frame, self._h_min)
+        self._tract_on = True
+        self._apply_chest(x, pitch_semitones)
 
+    def _filter_piece(self, x: np.ndarray, frame: np.ndarray, taps: Optional[np.ndarray]) -> None:
+        """x <- this piece through the vocal-tract filter, crossfading from the filter the last piece ended on to
+        ``taps`` (None: no filter, the plain voice). The filter changes every piece as it follows the voice, and
+        running each new one on the state the previous one left was a transient at every piece edge (worst at a
+        preset switch). Four 512-point FFTs into preallocated buffers, no allocation."""
+        n = len(x)
+        tail = self.N_FFT - n  # the piece's outputs in the circular convolution (no wrap: tail >= FIR_TAPS - 1)
+        seg = _rfft_into(frame, self._seg_spec)
+        new = self._h_spec_new
+        if taps is None:
+            new.fill(1.0)
+        else:
+            self._h_pad[: self.FIR_TAPS] = taps
+            _rfft_into(self._h_pad, new)
+        old = self._h_spec_now
+        np.multiply(seg, old, out=self._conv_prod)
+        y_old = _irfft_into(self._conv_prod, self._conv_old)[tail:]
+        np.subtract(new, old, out=old)  # (old now holds new - old)
+        np.multiply(seg, old, out=self._conv_prod)
+        y_diff = _irfft_into(self._conv_prod, self._conv_diff)[tail:]
+        ramp = self._fir_ramp[:n]
+        np.multiply(self._chest_steps[:n], 1.0 / n, out=ramp)  # 1/n .. 1: ends exactly on the new filter
+        np.multiply(y_diff, ramp, out=y_diff)
+        np.add(y_old, y_diff, out=x)
+        np.copyto(old, new)
+
+    def _apply_chest(self, x: np.ndarray, pitch_semitones: float) -> None:
+        n = len(x)
         # Sub-glottal chest resonance for deep voices. Its amount ramps from the last piece's: switching between a deep
         # preset and one above -1 semitone added or dropped it at a block edge, a step twice the voice's largest
         # sample-to-sample move (a click). Faded out, its filter is cleared, so the next deep preset starts clean.
@@ -2526,7 +2577,7 @@ class RealTimeDSPChain:
         if use_onnx:
             # the preset effects are skipped while the AI voice runs; keep their input history current for the switch back
             self.human_shifter.record(x)  # (record, not process: a shift fading out must not reach the AI's input)
-            self.formant_engine.process_into(x, 0.0, 0.0)
+            self.formant_engine.record(x)
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
             self._prev_sib_blend = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
             self._prev_plosive_blend = 0.0
