@@ -83,6 +83,18 @@ def _irfft_into(spec: np.ndarray, out: np.ndarray) -> np.ndarray:
 
 STABILITY_LATENCY_S = 0.06  # suggested stream latency, in seconds, while the Stability buffer is on
 
+# How long another Python thread (the window painting, the bridge, the AI voice worker) may keep the GIL after the audio
+# callback asks for it. CPython's default is 5 ms: a thread woken while another ran Python code waited 5.2 ms (median,
+# measured), which is the whole of a 256-sample block (5.33 ms) and twice a 128 one. At 0.5 ms the wait is ~0.7 ms; the
+# cost is a few more thread switches, and only while threads compete for the GIL.
+AUDIO_SWITCH_INTERVAL_S = 0.0005
+
+
+def hand_over_gil_quickly() -> None:
+    """Shortens the interpreter's thread switch interval to AUDIO_SWITCH_INTERVAL_S (never lengthens it)."""
+    if sys.getswitchinterval() > AUDIO_SWITCH_INTERVAL_S:
+        sys.setswitchinterval(AUDIO_SWITCH_INTERVAL_S)
+
 # onnxruntime is only needed once an AI model is loaded, and importing it costs tens of megabytes, so it is looked for
 # here but imported on first use (see _load_onnxruntime).
 ONNX_AVAILABLE = importlib.util.find_spec("onnxruntime") is not None
@@ -3024,6 +3036,7 @@ class AudioEngineManager:
             # A numeric suggested latency really enlarges WASAPI's shared-mode buffer; "high" does not (it gives the
             # same buffer as "low"): more headroom against a busy PC for a few tens of ms more delay.
             latency = STABILITY_LATENCY_S if self.config.stability_buffer else "low"
+            hand_over_gil_quickly()  # before the first callback: it must never wait out another thread's 5 ms slice
             self.xruns = 0
             self.stalls = 0
             self.callback_errors = 0

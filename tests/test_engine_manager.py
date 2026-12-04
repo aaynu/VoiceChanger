@@ -104,6 +104,25 @@ def test_start_opens_the_right_stream(fake_sd):
     assert stream.closed and not manager.is_running and statuses[-1] == "STOPPED"
 
 
+def test_start_shortens_the_gil_switch_interval(fake_sd):
+    """CPython lets a thread run Python code for 5 ms before handing the GIL to one that wants it, so the audio
+    callback could wait a whole 256-sample block behind the window or the AI voice worker. Starting the engine brings
+    that down to 0.5 ms, and never raises a shorter interval set by someone else."""
+    import sys
+
+    before = sys.getswitchinterval()
+    try:
+        sys.setswitchinterval(0.005)  # CPython's default
+        manager, _stream, _ = started_engine(fake_sd)
+        assert sys.getswitchinterval() <= eng.AUDIO_SWITCH_INTERVAL_S + 1e-9
+        manager.stop_engine()
+        sys.setswitchinterval(0.0002)
+        started_engine(fake_sd)[0].stop_engine()
+        assert abs(sys.getswitchinterval() - 0.0002) < 1e-9
+    finally:
+        sys.setswitchinterval(before)
+
+
 def test_stability_buffer_asks_for_more_latency(fake_sd):
     manager, stream, _ = started_engine(fake_sd, stability_buffer=True)
     assert stream.kwargs["latency"] == eng.STABILITY_LATENCY_S
