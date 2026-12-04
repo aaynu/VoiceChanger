@@ -226,9 +226,16 @@ def test_ai_model_only_loads_when_the_ai_voice_is_on(fake_sd, onnx_models):
     manager = eng.AudioEngineManager(eng.AppConfig(onnx_model_path=str(onnx_models["rvc_okada"]), enable_onnx=False))
     assert manager.start_engine(MIC, CABLE_IN, None)
     assert not manager.dsp.onnx_streamer.active and manager.onnx_message == ""
+    assert manager.read_telemetry()["ai_delay_ms"] == 0.0
     manager.config.enable_onnx = True
     assert manager.start_engine(MIC, CABLE_IN, None)
     assert manager.dsp.onnx_streamer.active and manager.onnx_message.startswith("RVC Loaded")
+    # the round trip on the Live page includes the AI voice's buffering (two hops queued + one chunk) and conversion
+    manager.dsp.onnx_streamer.convert_ms = 42.0
+    assert manager.read_telemetry()["ai_delay_ms"] == pytest.approx(340.0 + 42.0)
+    manager.config.enable_onnx = False  # switched back to the presets: no AI delay in the estimate
+    assert manager.read_telemetry()["ai_delay_ms"] == 0.0
+    manager.config.enable_onnx = True
     manager.config.onnx_model_path = str(onnx_models["rvc_no_hubert"])
     assert manager.start_engine(MIC, CABLE_IN, None)
     assert not manager.dsp.onnx_streamer.active and manager.onnx_message.startswith("NEED_HUBERT")

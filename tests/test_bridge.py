@@ -364,7 +364,8 @@ def test_flags_and_telemetry(bridge):
     assert bridge.obj.config.monitor_volume == 1.0
     assert bridge.obj._telemetry_timer.interval() == 100  # Lite mode: 10 Hz meters
     status = bridge.wait("status_updated", where=lambda s: s["tag"] == "MUTED")
-    assert set(status) >= {"running", "in_db", "out_db", "dsp_ms", "load", "roundtrip_ms", "xruns"}
+    assert set(status) >= {"running", "in_db", "out_db", "dsp_ms", "load", "roundtrip_ms", "xruns", "ai_delay_ms"}
+    assert status["ai_delay_ms"] == 0.0  # no AI voice: the estimate is buffers, DSP and driver only
     # blocks the callback muted because the DSP raised are dropouts too, and are logged once per burst
     engine = bridge.obj.engine
     engine.last_callback_error, engine.callback_errors = "ValueError: boom", 3

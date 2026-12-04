@@ -557,6 +557,7 @@ class EngineBridge(QObject):
         peak = t["peak_dsp_ms"] or t["dsp_ms"]
         driver_ms = sum(self.engine.stream_latency_ms) if self.engine.is_running else 0.0
         driver_ms = driver_ms if driver_ms > 0.0 else 6.0  # until the driver reports its buffering, assume a typical 6 ms
+        ai_ms = float(t.get("ai_delay_ms", 0.0))  # the AI voice's buffering and conversion (0 with a preset)
         self.status_updated.emit(
             {
                 "running": self.engine.is_running,
@@ -567,8 +568,9 @@ class EngineBridge(QObject):
                 "block_ms": block_ms,
                 "block_size": block_size,
                 "load": peak / block_ms if block_ms else 0.0,
-                "roundtrip_ms": block_ms * 2.0 + t["dsp_ms"] + driver_ms,
+                "roundtrip_ms": block_ms * 2.0 + t["dsp_ms"] + driver_ms + ai_ms,
                 "driver_ms": driver_ms,
+                "ai_delay_ms": ai_ms,
                 # "dropouts" on screen: the driver's flags, real stalls, and blocks muted because the DSP raised
                 "xruns": int(t["xruns"]) + int(t["stalls"]) + errors,
                 "tag": "MUTED" if cfg.mic_muted else ("BYPASS" if cfg.bypass_effects else ((f"AI: {Path(cfg.onnx_model_path).stem}" if cfg.onnx_model_path else "AI Voice Model") if cfg.enable_onnx else cfg.active_preset)),

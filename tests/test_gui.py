@@ -126,6 +126,20 @@ def test_preset_tiles_drive_the_engine(window, seed):
     assert (window.liveView._tiles[name].parent() is window.liveView.femaleGrid) == in_female
 
 
+def test_round_trip_readout_names_the_ai_voice_delay(window):
+    """The round-trip estimate left out the AI voice's buffering, so it read ~17 ms while teammates heard the AI voice
+    about 0.4 s late. The bridge now adds it, and the Live page says where it comes from."""
+    live = window.liveView
+    base = {"tag": "Deep Shadow (Omen)", "running": True, "in_db": -30.0, "out_db": -30.0, "dsp_ms": 0.3,
+            "peak_dsp_ms": 0.4, "load": 0.1, "xruns": 0, "driver_ms": 6.0, "block_ms": 5.33, "block_size": 256}
+    live._stats_at = 0.0
+    live.update_status({**base, "roundtrip_ms": 17.0, "ai_delay_ms": 0.0})
+    assert live.roundtripStat._value == "~17.0 ms" and "AI" not in live.roundtripStat._detail
+    live._stats_at = 0.0
+    live.update_status({**base, "roundtrip_ms": 417.0, "ai_delay_ms": 400.0})
+    assert live.roundtripStat._value == "~417 ms" and live.roundtripStat._detail.endswith("+ 400 ms AI voice")
+
+
 def test_ai_switch_dims_presets_without_a_permanent_effect(window):
     live = window.liveView
     assert live.tileGrid.graphicsEffect() is None  # nothing dims the tiles while the AI voice is off

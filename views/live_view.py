@@ -353,7 +353,11 @@ class LiveView(PageBase):
             # numbers that change every block are unreadable at 30 Hz and repainting them is not free
             self._stats_at = now
             self.dspStat.set(f"{data['dsp_ms']:.2f} ms", f"slowest {data['peak_dsp_ms']:.2f} ms")
-            self.roundtripStat.set(f"~{data['roundtrip_ms']:.1f} ms", f"two buffers + DSP + {data['driver_ms']:.0f} ms driver")
+            detail = f"two buffers + DSP + {data['driver_ms']:.0f} ms driver"
+            ai_ms = data.get("ai_delay_ms", 0.0)
+            if ai_ms > 0.0:  # the AI voice buffers ~0.35 s on top: say so instead of showing a preset's ~17 ms
+                detail += f" + {ai_ms:.0f} ms AI voice"
+            self.roundtripStat.set(f"~{data['roundtrip_ms']:.0f} ms" if ai_ms > 0.0 else f"~{data['roundtrip_ms']:.1f} ms", detail)
             load = data["load"]
             self.loadStat.set(f"{load * 100:.0f}%", f"{data['xruns']} dropouts")
             self.loadBar.set_state(load, "danger" if load >= 0.85 else ("warn" if load >= 0.6 else "ok"))

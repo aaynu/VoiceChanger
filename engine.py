@@ -1383,6 +1383,7 @@ class ONNXVoiceStreamer:
         # the input written before it and drops any chunk it was converting from it
         self._resume_write_pos: int = 0
         self._feed_generation: int = 0
+        self.convert_ms: float = 0.0  # how long the worker took for its last chunk (model + post-processing)
 
         # Precompute raised-cosine overlap-add crossfade envelopes
         self._fade_out = (np.cos(np.linspace(0.0, np.pi / 2.0, self.OVERLAP_SAMPLES, dtype=np.float32)) ** 2)
@@ -1841,6 +1842,7 @@ class ONNXVoiceStreamer:
                     continue
 
                 # Humanize F0 (laryngeal jitter, tremor, prosodic inflection) & apply Schmitt-trigger coarse hysteresis
+                t_convert = time.perf_counter()
                 nsff0_h, pitch_h = self._humanize_f0_and_coarse(nsff0, pitch, chunk_rms)
 
                 synth = self._convert(
@@ -1855,6 +1857,7 @@ class ONNXVoiceStreamer:
 
                 # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, shimmer, spectral tilt)
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
+                self.convert_ms = (time.perf_counter() - t_convert) * 1000.0
                 if self._feed_generation != seen_generation:
                     continue  # this chunk is from before a pause that ended while it was converted: drop it
                 if stop.is_set():
@@ -2145,9 +2148,19 @@ class ONNXVoiceStreamer:
             self.unload()
             return False, str(exc)
 
+    def delay_ms(self) -> float:
+        """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms) and the
+        output starts once two hops (320 ms) are queued, so the first sample of each hop comes out (HOP + CHUNK) /
+        rate later (340 ms at 48 kHz, measured 341 ms with an instant model), plus the conversion itself. 0 when no
+        RVC model runs (a direct model converts inside the callback)."""
+        if not (self.active and self.is_rvc):
+            return 0.0
+        return (self.HOP_SAMPLES + self.CHUNK_SAMPLES) * 1000.0 / self.sr + self.convert_ms
+
     def unload(self) -> None:
         """Forgets the model (and frees its memory). Stops the background worker thread."""
         self.active = False
+        self.convert_ms = 0.0
         self._stop_worker()
         self.loaded_path = ""
         self.session = None
@@ -2787,7 +2800,10 @@ class AudioEngineManager:
     def read_telemetry(self) -> Dict[str, float]:
         """Plain-value snapshot of what the audio callback last published. Safe to call from any thread."""
         peak, self.peak_dsp_ms = self.peak_dsp_ms, 0.0
+        streamer = self.dsp.onnx_streamer if self.dsp else None
         return {
+            # the AI voice's own buffering, when it is the voice going out (it adds ~0.35 s or more to the round trip)
+            "ai_delay_ms": streamer.delay_ms() if streamer is not None and self.config.enable_onnx else 0.0,
             "in_db": self.latest_in_db,
             "out_db": self.latest_out_db,
             "dsp_ms": self.latest_dsp_ms,
