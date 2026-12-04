@@ -328,6 +328,8 @@ class WaitFreeSpscRingBuffer:
     UNDERRUN_FADE = 16
     # the micro-underrun fade-outs, one per length, made once so an underrun allocates nothing in the audio callback
     _FADE_RAMPS = tuple(np.linspace(1.0, 0.0, k, dtype=np.float32) for k in range(UNDERRUN_FADE + 1))
+    # and the fade-ins for the audio that follows the gap
+    _FADE_IN_RAMPS = tuple(np.ascontiguousarray(r[::-1]) for r in _FADE_RAMPS)
 
     def __init__(self, capacity: int = 16384, max_lag_samples: int = 1536, target_cushion: int = 512):
         if capacity <= 0 or capacity & (capacity - 1):
@@ -341,6 +343,7 @@ class WaitFreeSpscRingBuffer:
         self._target_cushion = target_cushion
         self._primed = False
         self._underrun_blocks: int = 0
+        self._after_gap = False  # the last read ran dry: the next audio read starts mid-waveform and is faded in
 
     def reset(self) -> None:
         """Clears cursors and unprimes so next stream begins with fresh cushion."""
@@ -348,6 +351,7 @@ class WaitFreeSpscRingBuffer:
         self._read_pos = 0
         self._primed = False
         self._underrun_blocks = 0
+        self._after_gap = False
         self._buf.fill(0.0)
 
     def available_read(self) -> int:
@@ -398,6 +402,9 @@ class WaitFreeSpscRingBuffer:
                     first = self.capacity - r_idx
                     out[:first] = self._buf[r_idx:]
                     out[first:avail] = self._buf[: end & self.mask]
+                if self._after_gap:
+                    fade_len = min(self.UNDERRUN_FADE, avail)
+                    out[:fade_len] *= self._FADE_IN_RAMPS[fade_len]
                 fade_len = min(self.UNDERRUN_FADE, avail)
                 out[avail - fade_len : avail] *= self._FADE_RAMPS[fade_len]
                 out[avail:].fill(0.0)
@@ -405,6 +412,7 @@ class WaitFreeSpscRingBuffer:
             else:
                 out.fill(0.0)
 
+            self._after_gap = True
             self._underrun_blocks += 1
             # Unprime after brief starvation (~10 blocks = ~53ms) so subsequent speech
             # starts with a healthy 2-chunk cushion without underrunning on GPU latency
@@ -430,6 +438,12 @@ class WaitFreeSpscRingBuffer:
             first = self.capacity - r_idx
             out[:first] = self._buf[r_idx:]
             out[first:] = self._buf[: end & self.mask]
+        if self._after_gap:
+            # The gap was faded out; without this the audio after it started at full level mid-waveform, a click
+            # every time the AI voice's GPU or the headphone stream fell behind for a moment
+            fade_len = min(self.UNDERRUN_FADE, n)
+            out[:fade_len] *= self._FADE_IN_RAMPS[fade_len]
+            self._after_gap = False
 
         # Single monotonic integer update (Consumer-only write)
         self._read_pos = r_pos + n
@@ -468,6 +482,7 @@ class WaitFreeSpscRingBuffer:
         self._read_pos = self._write_pos
         self._primed = False
         self._underrun_blocks = 0
+        self._after_gap = False
 
     def skip_to_latest(self, keep_samples: int) -> None:
         """Discards older unread samples so only the most recent keep_samples remain unread."""

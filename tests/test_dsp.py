@@ -153,9 +153,22 @@ def test_spsc_underrun_fades_and_reprimes(seed):
     assert np.allclose(out[partial - fade : partial], np.linspace(1, 0, fade))
     assert not out[partial:].any()
     assert ring.available_read() == 0
+    ring.write(np.ones(256, np.float32))
+    ring.read_into(out)  # the audio after the gap fades in instead of starting mid-waveform (a click)
+    assert np.allclose(out[:16], np.linspace(0, 1, 16)) and np.all(out[16:] == 1.0)
+    ring.write(np.ones(256, np.float32))
+    ring.read_into(out)
+    assert np.all(out == 1.0)  # once
     for _ in range(101):  # sustained starvation unprimes
         ring.read_into(out)
     assert not ring._primed
+    ring.write(np.ones(512, np.float32))
+    ring.read_into(out)  # primed again: the first block after the starvation fades in too
+    assert np.allclose(out[:16], np.linspace(0, 1, 16)) and np.all(out[16:] == 1.0)
+    ring.discard_unread()  # a deliberate restart (new stream) is not a gap
+    ring.write(np.ones(512, np.float32))
+    ring.read_into(out)
+    assert np.all(out == 1.0)
 
 
 def test_spsc_rejects_non_power_of_two():

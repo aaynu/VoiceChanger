@@ -192,6 +192,8 @@ def test_hear_myself_fades_in_and_out(fake_sd):
     dc = np.full(256, 0.5, np.float32)  # a constant: what the headphones get is the fade's envelope
     indata = np.stack([dc, dc], axis=1)
     up = np.arange(1, 257, dtype=np.float32) / 256
+    after_gap = up.copy()  # the ring also fades in the first 16 samples after it ran dry
+    after_gap[:16] *= eng.WaitFreeSpscRingBuffer._FADE_IN_RAMPS[16]
     for _ in range(3):
         stream.run_block(indata)  # past the bypass crossfade: the raw constant goes out
     assert manager.start_monitor(HEADPHONES)  # a fresh monitor (empty ring)
@@ -210,12 +212,12 @@ def test_hear_myself_fades_in_and_out(fake_sd):
     manager.config.hear_myself = True  # on again: the ring is long empty, so it primes and fades in again
     for _ in range(3):
         stream.run_block(indata)
-    assert np.allclose(monitor.run_block()[:, 0], 0.5 * up, atol=1e-6)
+    assert np.allclose(monitor.run_block()[:, 0], 0.5 * after_gap, atol=1e-6)
     for _ in range(12):
         monitor.run_block()  # the main stream stalls: the monitor runs dry and is faded out under its silence
     for _ in range(3):
         stream.run_block(indata)
-    assert np.allclose(monitor.run_block()[:, 0], 0.5 * up, atol=1e-6)  # the voice comes back faded in
+    assert np.allclose(monitor.run_block()[:, 0], 0.5 * after_gap, atol=1e-6)  # the voice comes back faded in
     manager.stop_engine()
 
 
