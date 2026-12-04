@@ -627,29 +627,30 @@ class EngineBridge(QObject):
     def set_flag(self, name: str, value: bool) -> None:
         if name not in FLAG_NAMES:
             return
+        if name == "enable_onnx" and value and self.engine and self.engine.dsp and not self.engine.dsp.onnx_streamer.active:
+            # Load first, switch after: the flag stays off while the model loads, so the preset voice keeps going.
+            # Switching first muted the player for the whole load (seconds: HuBERT alone is ~360 MB), because the AI
+            # voice without a model is silence.
+            if not self.config.onnx_model_path:
+                self.config.enable_onnx = False
+                self._notify("warning", "No Model Selected", "Select an .onnx voice model first.")
+                self.flags_changed.emit(self._flags_payload())
+                self.onnx_changed.emit(self._onnx_payload("No model selected."))
+                return
+            ok, msg = self.engine.dsp.onnx_streamer.load_model(self.config.onnx_model_path)
+            if not ok:
+                self.config.enable_onnx = False
+                if msg.startswith("NEED_HUBERT"):  # same as picking the model: offer the download
+                    self.hubert_download_requested.emit(self.config.onnx_model_path)
+                else:
+                    self._notify("error", "Model Load Failed", msg)
+                self.flags_changed.emit(self._flags_payload())
+                self.onnx_changed.emit(self._onnx_payload(msg))
+                return
         setattr(self.config, name, bool(value))
         if name == "lite_mode":
             self._apply_lite()
         elif name == "enable_onnx":
-            if value:
-                if self.engine and self.engine.dsp and not self.engine.dsp.onnx_streamer.active:
-                    if self.config.onnx_model_path:
-                        ok, msg = self.engine.dsp.onnx_streamer.load_model(self.config.onnx_model_path)
-                        if not ok:
-                            setattr(self.config, "enable_onnx", False)
-                            if msg.startswith("NEED_HUBERT"):  # same as picking the model: offer the download
-                                self.hubert_download_requested.emit(self.config.onnx_model_path)
-                            else:
-                                self._notify("error", "Model Load Failed", msg)
-                            self.flags_changed.emit(self._flags_payload())
-                            self.onnx_changed.emit(self._onnx_payload(msg))
-                            return
-                    else:
-                        setattr(self.config, "enable_onnx", False)
-                        self._notify("warning", "No Model Selected", "Select an .onnx voice model first.")
-                        self.flags_changed.emit(self._flags_payload())
-                        self.onnx_changed.emit(self._onnx_payload("No model selected."))
-                        return
             self.onnx_changed.emit(self._onnx_payload())
             self._tick()
         self.flags_changed.emit(self._flags_payload())

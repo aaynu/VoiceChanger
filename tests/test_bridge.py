@@ -279,6 +279,23 @@ def test_ai_voice_that_cannot_load_at_start_is_explained(bridge, onnx_models):
     bridge.call("toggle_engine")
 
 
+def test_switching_the_ai_voice_on_keeps_the_preset_voice_while_the_model_loads(bridge, onnx_models):
+    """The flag used to go on before the model loaded, and the AI voice without a model is silence: the player was
+    muted for the whole load (seconds). It now goes on once the model is ready."""
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    real_load, seen = streamer.load_model, []
+
+    def load(path):
+        seen.append(bridge.obj.config.enable_onnx)  # what the audio callback sees during the load
+        return real_load(path)
+
+    streamer.load_model = load
+    bridge.obj.config.onnx_model_path = str(onnx_models["rvc_okada"])
+    bridge.call("set_flag", "enable_onnx", True)
+    bridge.wait("flags_changed", where=lambda f: f["enable_onnx"] is True)
+    assert seen == [False] and bridge.obj.config.enable_onnx and streamer.active
+
+
 def test_switching_the_ai_voice_on_offers_the_hubert_download(bridge, onnx_models):
     bridge.obj.config.onnx_model_path = str(onnx_models["rvc_no_hubert"])
     bridge.call("set_flag", "enable_onnx", True)
