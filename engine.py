@@ -683,6 +683,12 @@ class CubicPeriodLockedPitchShifter:
         self._spec_c = np.zeros(self.SPAN // 2 + 1, dtype=np.complex64)
         self._corr_full = np.zeros(self.SPAN, dtype=np.float32)
         self._norm = np.zeros(self.MAX_JUMP - self.MIN_JUMP + 1, dtype=np.float32)
+        # engaging / disengaging (a pitch-0 preset such as Radio): crossfade between the direct and the shifted voice
+        self._engaged = False          # the last piece was shifted
+        self._last_semitones = 0.0     # what it was shifted by (the fade-out keeps it)
+        self._steps1 = np.arange(1, self.MAX_PIECE + 1, dtype=np.float32)
+        self._direct = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        self._engage_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
 
     def _next_bound_jitter(self) -> float:
         self._jitter_state = (self._jitter_state * 1664525 + 1013904223) & 0xFFFFFFFF
@@ -808,14 +814,43 @@ class CubicPeriodLockedPitchShifter:
         for start in range(0, n, self.MAX_PIECE):
             self._process_piece(x[start : start + self.MAX_PIECE], semitones, block_rms)
 
+    def record(self, x: np.ndarray) -> None:
+        """Keeps the delay line current without touching ``x`` (while the AI voice, not the shifter, uses the input).
+        Disengaged, so the preset path coming back fades the shift in."""
+        self._write(x)
+        self._engaged = False
+
     def _process_piece(self, x: np.ndarray, semitones: float, block_rms: float) -> None:
         n = len(x)
         w = self.write_idx
         self._write(x)
 
-        if abs(semitones) < 0.05:
+        active = abs(semitones) >= 0.05
+        if active == self._engaged:
+            if active:
+                self._shift_piece(x, w, semitones, block_rms)
+                self._last_semitones = semitones
             return
+        # Engaging or disengaging (to or from a pitch-0 preset such as Radio): the shifted voice is delayed by ~20 ms,
+        # so cutting between it and the direct voice at a block edge jumped to another point of the waveform, 13x the
+        # voice's largest sample-to-sample move. Crossfade the two across this piece instead.
+        direct = self._direct[:n]
+        np.copyto(direct, x)
+        self._shift_piece(x, w, semitones if active else self._last_semitones, block_rms)
+        ramp = self._engage_ramp[:n]  # the shifted voice's weight: 1/n .. 1 coming in, 1 - 1/n .. 0 going out
+        np.multiply(self._steps1[:n], 1.0 / n, out=ramp)
+        if not active:
+            np.subtract(1.0, ramp, out=ramp)
+        np.subtract(x, direct, out=x)
+        np.multiply(x, ramp, out=x)
+        np.add(x, direct, out=x)
+        self._engaged = active
+        if active:
+            self._last_semitones = semitones
 
+    def _shift_piece(self, x: np.ndarray, w: int, semitones: float, block_rms: float) -> None:
+        """Writes the shifted voice for the piece just recorded at ``w`` into ``x``."""
+        n = len(x)
         dt = float(n) / float(self.sr)
         self.lfo_phase1 = (self.lfo_phase1 + 2.0 * np.pi * 4.7 * dt) % (2.0 * np.pi)
         self.lfo_phase2 = (self.lfo_phase2 + 2.0 * np.pi * 1.9 * dt) % (2.0 * np.pi)
@@ -2490,7 +2525,7 @@ class RealTimeDSPChain:
         # 3. Optional ONNX AI Voice Model Inference (Zero-Roll Mirror Buffer / Asynchronous SPSC Neural Pipeline)
         if use_onnx:
             # the preset effects are skipped while the AI voice runs; keep their input history current for the switch back
-            self.human_shifter.process_into(x, 0.0)
+            self.human_shifter.record(x)  # (record, not process: a shift fading out must not reach the AI's input)
             self.formant_engine.process_into(x, 0.0, 0.0)
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
             self._prev_sib_blend = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0

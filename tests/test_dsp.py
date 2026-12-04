@@ -1008,3 +1008,59 @@ def test_chest_resonance_ramps_instead_of_stepping(pitches):
     assert d[edge - 1] < 0.5 * d[edge - 2000 : edge - 2].max()  # no step at the switch
     if after > -1.0:
         assert fe._chest_gain_applied == 0.0 and not fe.chest_zi.any()
+
+
+@pytest.mark.parametrize("pitches", [(-4.2, 0.0), (0.0, -4.2), (3.0, 0.0), (0.0, 5.5)])
+def test_pitch_shift_engages_and_disengages_with_a_crossfade(pitches):
+    """Radio has pitch 0, so a preset switch to or from it turned the period-locked shifter on or off at a block edge.
+    The shifted voice runs ~20 ms behind the direct one, so the cut jumped to another point of the waveform: 13x the
+    voice's largest sample-to-sample move. The two are now crossfaded across the switch block (tested through the
+    chain, with only the pitch changing)."""
+    before, after = pitches
+    base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0, formant_semitones=0.3)
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(pitch_semitones=before, **base))
+    k = np.arange(256)
+    voice = lambda i: sum(  # noqa: E731
+        (0.08 / h) * np.sin(2 * np.pi * 110 * h * (k + 256 * i) / SR) for h in range(1, 12)
+    ).astype(np.float32)
+    out = []
+    for i in range(90):
+        if i == 60:
+            chain.update_parameters(eng.VoiceParameters(pitch_semitones=after, **base))
+        out.append(chain.process_block(voice(i)).copy())
+    d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
+    edge = 60 * 256
+    typical = max(d[edge - 3000 : edge - 2].max(), d[edge + 512 : edge + 3500].max())
+    assert d[edge - 1] < 0.5 * typical  # no cut at the block edge
+    assert chain.human_shifter._engaged == (after != 0.0)
+    if before:  # switching to the AI voice: it must get the voice as it is, not a shift still fading out
+        def ai_input(c, i):
+            seen = []
+            c.onnx_streamer.active, c.onnx_streamer.session = True, object()
+            c.onnx_streamer.process_into = lambda blk: seen.append(blk.copy())
+            c.process_block(voice(i), use_onnx=True)
+            return seen[0]
+
+        ref = eng.RealTimeDSPChain(SR)  # on the AI path all along (same band filter and gate in front of it)
+        ref.update_parameters(eng.VoiceParameters(pitch_semitones=after, **base))
+        for i in range(90):
+            ref.process_block(voice(i), use_onnx=True)
+        chain.update_parameters(eng.VoiceParameters(pitch_semitones=before, **base))
+        for c in (ref, chain):
+            for i in range(90, 100):
+                c.process_block(voice(i), use_onnx=c is ref)
+        chain.process_block(voice(100), use_onnx=True)  # the preset path fades out
+        ref.process_block(voice(100), use_onnx=True)
+        assert np.allclose(ai_input(chain, 101), ai_input(ref, 101), atol=1e-6)
+        assert not chain.human_shifter._engaged
+    # the shifter on its own: the whole switch block stays within the voice's normal movement
+    ps = eng.CubicPeriodLockedPitchShifter(SR)
+    out = []
+    for i in range(90):
+        blk = voice(i)
+        ps.process_into(blk, before if i < 60 else after, 0.05)
+        out.append(blk)
+    d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
+    typical = max(d[edge - 3000 : edge - 2].max(), d[edge + 512 : edge + 3500].max())
+    assert d[edge - 1 : edge + 256].max() < 1.1 * typical
