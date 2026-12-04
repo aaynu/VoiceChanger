@@ -227,6 +227,65 @@ def test_path_test_results_render(window, fake_sd):
     assert window.devicesView.testButton.isEnabled()
 
 
+def test_first_run_setup_steps(window, fake_sd, monkeypatch):
+    """The first-run setup had no test at all. Each step's text, icon and button follow what Windows reports, the mic
+    picked there is the Devices page's mic, and the test step follows the real test."""
+    import firstrun
+    import winintegration as wi
+
+    opened = []
+    monkeypatch.setattr(wi, "open_uri", lambda uri: opened.append(uri) or True)
+    monkeypatch.setattr(wi, "mic_privacy", lambda: "desktop_apps_off")
+    monkeypatch.setattr(wi, "cable_status", lambda: {"input": "ok", "output": "disabled"})
+    dialog = firstrun.FirstRunDialog(window)
+    dv = window.devicesView
+    try:
+        mics = [dialog.micCombo.itemText(i) for i in range(dialog.micCombo.count())]
+        assert mics and not [m for m in mics if "CABLE" in m.upper()]  # CABLE Output is never offered as the mic
+        dialog.micCombo.setCurrentIndex(len(mics) - 1)
+        assert dv.inputCombo.currentText() == mics[-1]  # chosen here = chosen on the Devices page
+        assert pump(lambda: window.bridge._selected["input"] is not None)
+
+        assert "desktop apps" in dialog.privacyText.text() and not dialog.privacyButton.isHidden()
+        dialog.privacyButton.click()
+        assert "turned off" in dialog.cableText.text()
+        dialog.cableButton.click()
+        monkeypatch.setattr(wi, "cable_status", lambda: {"input": "missing", "output": "missing"})
+        dialog.refresh()
+        assert "isn't installed" in dialog.cableText.text() and dialog.cableButton.text() == "Get VB-CABLE"
+        dialog.cableButton.click()
+        assert opened == [wi.PRIVACY_MIC_URI, wi.SOUND_SETTINGS_URI, wi.VB_CABLE_URL]
+        monkeypatch.setattr(wi, "mic_privacy", lambda: "ok")
+        monkeypatch.setattr(wi, "cable_status", lambda: {"input": "ok", "output": "ok"})
+        dialog.refresh()
+        assert dialog.privacyButton.isHidden() and dialog.cableText.text().startswith("CABLE Input found")
+
+        window.liveView.engineButton.click()  # the test needs the devices to itself
+        assert pump(lambda: not dialog.testButton.isEnabled())
+        assert dialog.testText.text().startswith("Stop the audio engine")
+        window.liveView.engineButton.click()
+        assert pump(lambda: dialog.testButton.isEnabled())
+
+        fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+        fake_sd.playrec_fn = lambda sent: sent * 0.9
+        before = dialog.testText.text()
+        dialog.testButton.click()
+        assert pump(lambda: dialog.testText.text().startswith("Passed"), timeout=20)
+        assert before != dialog.testText.text() and dialog.testButton.isEnabled()
+
+        # a test the bridge turns down (the engine was started from a hotkey meanwhile) never says "Testing"
+        window.liveView.engineButton.click()
+        assert pump(lambda: not dialog.testButton.isEnabled())
+        dialog._run_test()
+        pump(timeout=0.3)
+        assert not dialog.testText.text().startswith("Testing")
+        window.liveView.engineButton.click()
+        assert pump(lambda: window.liveView._state == "stopped")
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
 # ------------------------------------------------------------------------------------------------ settings page
 @pytest.mark.parametrize("seed", SEEDS)
 def test_hotkey_editor(window, seed):
