@@ -354,8 +354,37 @@ def test_hubert_downloader(isolated_home, qapp, monkeypatch, seed):
         monkeypatch.setattr(hd, "HUBERT_MIRRORS", [f"{base}/tiny", f"{base}/missing"])
         results.clear()
         worker.run()
-        assert results == [(False, "Could not download the base model from any mirror. Check your internet connection.")]
+        assert results == [(False, hd.NO_MIRROR_MESSAGE + " (HTTP 404)")]  # the network's own reason, for support
         assert not worker.dest_path.with_suffix(".tmp").exists()
+        # every mirror answered, with the wrong file: not a connection problem
+        monkeypatch.setattr(hd, "HUBERT_MIRRORS", [f"{base}/bad", f"{base}/tiny"])
+        results.clear()
+        worker.run()
+        assert results == [(False, hd.MISMATCH_MESSAGE)]
+        # the disk is full: said so, and the other mirrors are not downloaded for nothing
+        monkeypatch.setattr(hd, "HUBERT_MIRRORS", [f"{base}/good", f"{base}/good"])
+        replaced = []
+
+        def full_disk(src, dst):
+            replaced.append(dst)
+            raise OSError(28, "No space left on device")
+
+        real_replace = os.replace
+        monkeypatch.setattr(hd.os, "replace", full_disk)
+        results.clear()
+        worker.run()
+        monkeypatch.setattr(hd.os, "replace", real_replace)
+        assert len(replaced) == 1 and len(results) == 1 and results[0][0] is False
+        assert "No space left on device" in results[0][1] and "disk space" in results[0][1]
+        assert not worker.dest_path.with_suffix(".tmp").exists()
+        # a models folder that cannot be made: the dialog is told (it used to wait on "Downloading..." for good)
+        blocker = appdata.roaming_dir() / "not-a-folder"
+        blocker.write_text("x")
+        stuck = hd.HuBERTDownloadWorker(dest_path=blocker / "models" / hd.HUBERT_FILENAME)
+        stuck.finished.connect(lambda ok, msg: results.append((ok, msg)))
+        results.clear()
+        stuck.run()
+        assert len(results) == 1 and results[0][0] is False and results[0][1].startswith("Couldn't create the models folder")
         worker.cancel()
         results.clear()
         worker.run()
