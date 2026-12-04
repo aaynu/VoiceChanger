@@ -918,6 +918,9 @@ class PsychoacousticFormantAndGlottalEngine:
         self.chest_sos = signal.butter(2, [low_c, high_c], btype="bandpass", output="sos").astype(np.float32)
         self.chest_zi = np.zeros((1, 2, 2), dtype=np.float32)
         self._chest_buf = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
+        self._chest_gain_applied = 0.0  # the chest resonance amount the last piece ended on (ramped from)
+        self._chest_steps = np.arange(1, self.MAX_PIECE + 1, dtype=np.float32)
+        self._chest_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
 
         self._windowed = np.zeros(self.N_FFT, dtype=np.float32)
         self._log_mag = np.zeros(self.BINS, dtype=np.float32)
@@ -959,6 +962,9 @@ class PsychoacousticFormantAndGlottalEngine:
     def _process_piece(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float) -> None:
         frame = self.mirror.push_and_get_view(x)
         if abs(pitch_semitones) < 0.05 and abs(formant_semitones) < 0.05:
+            if self._chest_gain_applied:
+                self._chest_gain_applied = 0.0  # a later deep preset brings the resonance in from nothing
+                self.chest_zi.fill(0.0)
             return
 
         n = len(x)
@@ -1024,12 +1030,26 @@ class PsychoacousticFormantAndGlottalEngine:
         np.copyto(self.zi, new_zi)
         np.copyto(x, filtered)
 
-        if pitch_semitones < -1.0:
-            chest_gain = float(min(0.42, abs(pitch_semitones) * 0.075))
-            chest_2d = self._chest_buf[:, :n]
-            np.copyto(chest_2d[0], x)
-            _sosfilt(self.chest_sos, chest_2d, self.chest_zi)
-            np.add(x, chest_gain * chest_2d[0], out=x)
+        # Sub-glottal chest resonance for deep voices. Its amount ramps from the last piece's: switching between a deep
+        # preset and one above -1 semitone added or dropped it at a block edge, a step twice the voice's largest
+        # sample-to-sample move (a click). Faded out, its filter is cleared, so the next deep preset starts clean.
+        chest_gain = float(min(0.42, abs(pitch_semitones) * 0.075)) if pitch_semitones < -1.0 else 0.0
+        chest_prev = self._chest_gain_applied
+        if chest_gain > 0.0 or chest_prev > 0.0:
+            chest = self._chest_buf[:, :n]
+            np.copyto(chest[0], x)
+            _sosfilt(self.chest_sos, chest, self.chest_zi)
+            if chest_gain == chest_prev:
+                np.multiply(chest[0], chest_gain, out=chest[0])
+            else:
+                ramp = self._chest_ramp[:n]
+                np.multiply(self._chest_steps[:n], (chest_gain - chest_prev) / n, out=ramp)
+                np.add(ramp, chest_prev, out=ramp)
+                np.multiply(chest[0], ramp, out=chest[0])
+            np.add(x, chest[0], out=x)
+            self._chest_gain_applied = chest_gain
+            if chest_gain == 0.0:
+                self.chest_zi.fill(0.0)
 
 
 class VectorizedDarkReverb:

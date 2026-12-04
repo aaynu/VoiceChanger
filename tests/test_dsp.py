@@ -985,3 +985,26 @@ def test_band_filter_change_allocates_no_sample_buffers():
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert peak < 4096, f"{peak} bytes allocated by band filter switches"
+
+
+@pytest.mark.parametrize("pitches", [(-4.2, -0.9), (-4.2, -2.0), (-0.9, -4.2)])
+def test_chest_resonance_ramps_instead_of_stepping(pitches):
+    """The formant engine added its chest resonance below -1 semitone in one step at a block edge, so switching
+    between a deep preset and a lighter one jumped by twice the voice's largest sample-to-sample move. Its amount now
+    ramps from the last block's, and once faded out its filter is cleared (so the next deep preset starts clean)."""
+    before, after = pitches
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    k = np.arange(256)
+    voice = lambda i: sum(  # noqa: E731
+        (0.08 / h) * np.sin(2 * np.pi * 110 * h * (k + 256 * i) / SR) for h in range(1, 12)
+    ).astype(np.float32)
+    out = []
+    for i in range(80):
+        blk = voice(i)
+        fe.process_into(blk, before if i < 60 else after, -1.0)
+        out.append(blk)
+    d = np.abs(np.diff(np.concatenate(out)))
+    edge = 60 * 256
+    assert d[edge - 1] < 0.5 * d[edge - 2000 : edge - 2].max()  # no step at the switch
+    if after > -1.0:
+        assert fe._chest_gain_applied == 0.0 and not fe.chest_zi.any()
