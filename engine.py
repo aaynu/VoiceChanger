@@ -2788,6 +2788,8 @@ class AudioEngineManager:
         self._bypass_applied: bool = False  # the bypass state the last block was sent in (a change is crossfaded)
         self._fade_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
         self._fade_gain = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._monitor_gain: float = 0.0  # what the headphones got at the end of the last monitor block
+        self._monitor_ramp = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # the monitor callback's own (another thread)
         self._scratch_out = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._silence = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # what the effects hear while muted (never written)
         self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
@@ -3029,15 +3031,25 @@ class AudioEngineManager:
             self._dsp_worst_ms = dsp_ms
 
     def _monitor_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
-        if not self.config.hear_myself:
-            outdata.fill(0.0)
-            return
+        ring = self.monitor_ring
+        heard = outdata[:, 0] if outdata.ndim > 1 else outdata
+        ring.read_into(heard)
+        # Hear Myself fades in and out over one block instead of cutting in or out mid-word: switched on or off, the
+        # first block after the monitor opens, and the voice coming back after the ring ran dry (a block the ring could
+        # not fill counts as silence, so the voice is faded out under it and faded in again when it returns)
+        target = 1.0 if (self.config.hear_myself and ring._primed and ring._underrun_blocks == 0) else 0.0
+        prev = self._monitor_gain
+        if prev != target and frames > 0:
+            ramp = self._monitor_ramp[:frames]
+            np.multiply(self._fade_steps[:frames], (target - prev) / frames, out=ramp)
+            np.add(ramp, prev, out=ramp)
+            np.multiply(heard, ramp, out=heard)
+            self._monitor_gain = target
+        elif target == 0.0:
+            heard.fill(0.0)
         if outdata.ndim > 1:
-            self.monitor_ring.read_into(outdata[:, 0])
             for ch in range(1, outdata.shape[1]):
-                outdata[:, ch] = outdata[:, 0]
-        else:
-            self.monitor_ring.read_into(outdata)
+                outdata[:, ch] = heard
 
     def start_engine(self, in_idx: int, out_idx: int, mon_idx: Optional[int]) -> bool:
         self.last_error = ""
@@ -3133,6 +3145,7 @@ class AudioEngineManager:
             mon_ch = min(2, max(1, mon_info["max_output_channels"]))
             self._current_mon_idx = mon_idx
             self.monitor_ring.reset()
+            self._monitor_gain = 0.0  # the new stream fades in (no monitor callback runs here: the old stream is closed)
             self.monitor_stream = sd.OutputStream(
                 samplerate=self.config.sample_rate,
                 blocksize=self.config.block_size,
@@ -3158,6 +3171,7 @@ class AudioEngineManager:
                 pass
             self.monitor_stream = None
         self.monitor_ring.reset()
+        self._monitor_gain = 0.0
 
     def stop_engine(self) -> None:
         self.is_running = False

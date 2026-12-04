@@ -195,6 +195,26 @@ def test_hear_myself_on_the_cable_is_refused(bridge):
     bridge.call("toggle_engine")
 
 
+def test_switching_hear_myself_off_lets_the_fade_out_play(bridge):
+    """The headphone stream used to close the moment Hear Myself went off, before its callback could fade the voice
+    out: the player heard it cut off mid-word. It now closes once the fade has played."""
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    bridge.call("set_flag", "hear_myself", True)
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    monitor = bridge.obj.engine.monitor_stream
+    bridge.call("set_flag", "hear_myself", False)
+    assert pump(lambda: not bridge.obj.config.hear_myself)
+    assert monitor.started and not monitor.closed  # still open: its next callback fades the voice out
+    assert pump(lambda: monitor.closed) and bridge.obj.engine.monitor_stream is None  # then it closes
+    for value in (True, False, True):  # back on before the old stream's close: the new stream is kept
+        bridge.call("set_flag", "hear_myself", value)
+    assert pump(lambda: bridge.obj.config.hear_myself and bridge.obj.engine.monitor_stream is not None)
+    pump(timeout=0.3)
+    assert bridge.obj.engine.monitor_stream is not None and bridge.obj.engine.monitor_stream.started
+    bridge.call("toggle_engine")
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_custom_preset_lifecycle(bridge, isolated_home, seed):
     rnd = random.Random(seed)

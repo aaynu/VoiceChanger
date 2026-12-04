@@ -38,6 +38,7 @@ import reporting
 TELEMETRY_INTERVAL_MS = 33      # ~30 Hz meters and latency readout
 LITE_TELEMETRY_INTERVAL_MS = 100  # Lite mode: 10 Hz is plenty for the numbers and bars, and a third of the painting
 PARAM_FLUSH_INTERVAL_MS = 25    # slider drags are coalesced to at most ~40 snapshot rebuilds per second
+MONITOR_FADE_OUT_MS = 150      # Hear Myself off: the monitor stream stays open this long, so its fade-out is heard
 HOTKEY_CAPTURE_TIMEOUT_MS = 15000  # safety net: hotkeys are switched off while a new one is being picked, never for longer
 
 BLOCK_SIZES = (128, 256, 512)
@@ -670,9 +671,16 @@ class EngineBridge(QObject):
                         if not ok:
                             self._notify("warning", "Couldn't open monitor", "Check that your headphones are plugged in and ready.")
                 else:
-                    self.engine.stop_monitor()
+                    # the monitor callback fades the voice out on its next block (~5 ms); closing the stream now would
+                    # cut it off mid-word instead, since only blocks already rendered are played out
+                    QTimer.singleShot(MONITOR_FADE_OUT_MS, self._stop_monitor_if_off)
         elif name == "stability_buffer" and self.engine and self.engine.is_running:
             self._notify("info", "Applies at the next start", "Restart the audio engine to use the new buffer.")
+
+    @pyqtSlot()
+    def _stop_monitor_if_off(self) -> None:
+        if not self.config.hear_myself and self.engine is not None:  # switched back on meanwhile: keep the new stream
+            self.engine.stop_monitor()
 
     def _check_monitor(self) -> None:
         """Hear Myself plays through a second stream, which only opens on a device other than the cable output."""

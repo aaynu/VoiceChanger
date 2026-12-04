@@ -179,9 +179,44 @@ def test_mute_bypass_and_monitor(fake_sd, seed):
     assert np.abs(got).max() > 0  # the processed voice reaches the headphones ...
     assert np.abs(got).max() <= np.abs(np.concatenate([h[0] for h in heard])).max() * cfg.monitor_volume + 1e-6  # ... at the monitor volume
     cfg.hear_myself = False
+    monitor.run_block()  # the fade-out block (see test_hear_myself_fades_in_and_out)
     assert not monitor.run_block().any()
     manager.stop_engine()
     assert monitor.closed
+
+
+def test_hear_myself_fades_in_and_out(fake_sd):
+    """The headphones used to get the voice switched in and out mid-waveform: a click in the player's ears every time
+    Hear Myself was toggled, the monitor opened, or the voice came back after the monitor ran dry."""
+    manager, stream, _ = started_engine(fake_sd, hear_myself=True, monitor_volume=1.0, bypass_effects=True)
+    dc = np.full(256, 0.5, np.float32)  # a constant: what the headphones get is the fade's envelope
+    indata = np.stack([dc, dc], axis=1)
+    up = np.arange(1, 257, dtype=np.float32) / 256
+    for _ in range(3):
+        stream.run_block(indata)  # past the bypass crossfade: the raw constant goes out
+    assert manager.start_monitor(HEADPHONES)  # a fresh monitor (empty ring)
+    monitor = fake_sd.streams[-1]
+    assert not monitor.run_block().any()  # nothing to play yet
+    for _ in range(3):
+        stream.run_block(indata)
+    got = monitor.run_block()
+    assert np.allclose(got[:, 0], 0.5 * up, atol=1e-6) and np.array_equal(got[:, 0], got[:, 1])  # fades in
+    stream.run_block(indata)
+    assert np.allclose(monitor.run_block()[:, 0], 0.5, atol=1e-6)
+    manager.config.hear_myself = False
+    assert np.allclose(monitor.run_block()[:, 0], 0.5 * (1.0 - up), atol=1e-6)  # fades out
+    for _ in range(12):
+        assert not monitor.run_block().any()  # and stays silent
+    manager.config.hear_myself = True  # on again: the ring is long empty, so it primes and fades in again
+    for _ in range(3):
+        stream.run_block(indata)
+    assert np.allclose(monitor.run_block()[:, 0], 0.5 * up, atol=1e-6)
+    for _ in range(12):
+        monitor.run_block()  # the main stream stalls: the monitor runs dry and is faded out under its silence
+    for _ in range(3):
+        stream.run_block(indata)
+    assert np.allclose(monitor.run_block()[:, 0], 0.5 * up, atol=1e-6)  # the voice comes back faded in
+    manager.stop_engine()
 
 
 def test_monitor_never_on_the_cable(fake_sd):
