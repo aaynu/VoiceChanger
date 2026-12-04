@@ -590,6 +590,49 @@ def test_a_dsp_exception_mutes_the_block_instead_of_ending_the_stream(fake_sd, m
     manager.stop_engine()
 
 
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_invalid_mic_samples_are_taken_as_silence(fake_sd, bad):
+    """One NaN or inf sample from the driver used to poison every filter, delay line and the reverb for good: the voice
+    stayed silent (or noise) until a restart. The bad block now counts as silence, and the voice carries on as if the
+    mic had sent silence for that block."""
+    glitched, _, _ = started_engine(fake_sd)
+    clean, _, _ = started_engine(fake_sd)
+    a, b = [s for s in fake_sd.streams if s.kind == "duplex"][-2:]
+    for p in (glitched, clean):  # a preset with reverb and a pitch shift: long memories to poison
+        p.dsp.update_parameters(eng.preset_parameters(list(eng.TACTICAL_PRESETS)[0]))
+    for i in range(12):
+        mono = tone(256, 180.0 + 20 * i, amp=0.3)
+        good = np.stack([mono, mono], axis=1)
+        sent = good.copy()
+        if i == 4:
+            sent[100, 0] = sent[37, 1] = bad
+            good = np.zeros_like(good)
+        out_a, out_b = a.run_block(sent), b.run_block(good)
+        assert np.all(np.isfinite(out_a)) and np.isfinite(glitched.latest_in_db) and np.isfinite(glitched.latest_out_db)
+        assert np.allclose(out_a, out_b, atol=1e-6), f"block {i}"
+    assert np.abs(out_a).max() > 0.01  # the voice is back
+    stats = glitched.read_session_stats()
+    assert stats["callback_errors"] == 1 and "invalid samples" in stats["last_callback_error"]
+    glitched.config.bypass_effects = True  # the raw voice path never forwards them either
+    for _ in range(3):
+        mono = tone(256)
+        mono[5] = bad
+        assert np.all(np.isfinite(a.run_block(np.stack([mono, mono], axis=1))))
+    glitched.stop_engine()
+    clean.stop_engine()
+
+
+def test_invalid_effect_output_never_reaches_the_game(fake_sd, monkeypatch):
+    manager, stream, _ = started_engine(fake_sd, hear_myself=True)
+    broken = np.full(256, np.nan, np.float32)
+    monkeypatch.setattr(manager.dsp, "process_block", lambda block, use_onnx=False: broken)
+    out = stream.run_block(np.stack([tone(256)] * 2, axis=1))
+    assert not out.any() and manager.latest_out_db == -80.0
+    assert manager.callback_errors == 1 and "effects produced invalid samples" in manager.last_callback_error
+    assert np.all(np.isfinite(manager.monitor_ring._buf))
+    manager.stop_engine()
+
+
 def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
     """A mic on the left channel whose right channel carries a noise floor near the 'dead channel' threshold used to
     flip between left-only and the average block by block: a 6 dB level step every 5 ms."""

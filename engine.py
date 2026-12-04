@@ -2885,6 +2885,12 @@ class AudioEngineManager:
         np.multiply(mono, 0.5, out=mono)
         return mono
 
+    def _count_bad_block(self, reason: str) -> None:
+        """A block sent as silence instead of what the callback would have sent (logged by the bridge)."""
+        self.callback_errors += 1
+        if self.callback_errors == 1:
+            self.last_callback_error = reason
+
     def _primary_callback(self, indata: np.ndarray, outdata: np.ndarray, frames: int, time_info, status) -> None:
         t0 = time.perf_counter()
         if status:
@@ -2936,7 +2942,15 @@ class AudioEngineManager:
         else:
             mono_in = indata
         # meters through math on plain floats: no NumPy scalar objects (or their ufunc dispatch) per block
-        in_rms = math.sqrt(float(np.dot(mono_in, mono_in)) / max(frames, 1) + 1e-12)
+        in_energy = float(np.dot(mono_in, mono_in))
+        if not math.isfinite(in_energy):
+            # A driver glitch (some audio "enhancements", a device being handed over) can deliver NaN or inf. One such
+            # block poisoned every filter state, delay line and the reverb for good: the voice was gone (or noise) until
+            # the engine was restarted. The block is taken as silence instead and counted with the other bad blocks.
+            self._count_bad_block("the microphone sent invalid samples (NaN or inf)")
+            mono_in = self._silence[:frames]
+            in_energy = 0.0
+        in_rms = math.sqrt(in_energy / max(frames, 1) + 1e-12)
         self.latest_in_db = max(-80.0, 20.0 * math.log10(in_rms))
 
         muted = self.config.mic_muted
@@ -3010,7 +3024,13 @@ class AudioEngineManager:
             processed = faded
             self._mute_gain = target
 
-        out_rms = math.sqrt(float(np.dot(processed, processed)) / max(frames, 1) + 1e-12)
+        out_energy = float(np.dot(processed, processed))
+        if not math.isfinite(out_energy):
+            # never pass NaN or inf on to the game or the headphones (a full-scale burst there, or a muted app)
+            self._count_bad_block("the effects produced invalid samples (NaN or inf)")
+            processed = self._silence[:frames]
+            out_energy = 0.0
+        out_rms = math.sqrt(out_energy / max(frames, 1) + 1e-12)
         self.latest_out_db = max(-80.0, 20.0 * math.log10(out_rms))
 
         if outdata.ndim > 1:
