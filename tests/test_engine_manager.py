@@ -568,10 +568,33 @@ def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
         out = stream.run_block(np.stack([mono, right], axis=1))
         peaks.append(float(np.abs(out[:, 0]).max()))
     assert max(peaks[1:]) - min(peaks[1:]) < 0.01, peaks
-    # a real change (the mic moves to the right channel) is still followed, after a short hold
+    # a real change (the mic moves to the right channel) is still followed, after a short hold, and crossfaded: the
+    # block that switches fades from the old choice (the average, so half the voice) into the right channel alone
+    assert manager._mic_layout == 0
+    blocks, layouts = [], []
     for _ in range(12):
-        out = stream.run_block(np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1))
-    assert abs(float(np.abs(out[:, 0]).max()) - 0.3) < 0.01
+        blocks.append(stream.run_block(np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1))[:, 0])
+        layouts.append(manager._mic_layout)
+    assert abs(float(np.abs(blocks[-1]).max()) - 0.3) < 0.01
+    switch = layouts.index(2)
+    ramp = np.arange(1, 257) / 256
+    assert np.allclose(blocks[switch], tone(256, 220.0, amp=0.3) * (0.5 + 0.5 * ramp), atol=1e-6)
+    manager.stop_engine()
+
+
+def test_one_sided_mic_keeps_its_channel_through_digital_silence(fake_sd):
+    """Headsets with built-in noise suppression send exact zeros on both channels between words. The channel choice
+    read that as 'average both', so a right-only mic dropped to half level during every pause and the next word
+    started 6 dB down for ~43 ms before stepping up. Silence on both channels now keeps the choice."""
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)
+    right = lambda: np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1)  # noqa: E731
+    for _ in range(5):
+        stream.run_block(right())
+    for _ in range(30):  # a pause: digital silence on both channels
+        stream.run_block(np.zeros((256, 2), np.float32))
+    assert manager._mic_layout == 2
+    out = stream.run_block(right())[:, 0]
+    assert np.allclose(out, tone(256, 220.0, amp=0.3), atol=1e-6)  # the next word at full level from its first sample
     manager.stop_engine()
 
 

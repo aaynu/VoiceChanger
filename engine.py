@@ -2783,6 +2783,7 @@ class AudioEngineManager:
         self._current_out_idx: Optional[int] = None
         self._current_mon_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._scratch_layout = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # a stereo mic's channel change, crossfaded
         self._mute_gain: float = 1.0  # 1 = live, 0 = muted; a change is faded over one block
         self._bypass_applied: bool = False  # the bypass state the last block was sent in (a change is crossfaded)
         self._fade_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
@@ -2871,6 +2872,17 @@ class AudioEngineManager:
 
         return inputs, outputs
 
+    def _layout_mix(self, layout: int, ch0: np.ndarray, ch1: np.ndarray, frames: int) -> np.ndarray:
+        """The mono signal a stereo mic layout gives: one channel (a view), or the average (in a scratch buffer)."""
+        if layout == 1:
+            return ch0
+        if layout == 2:
+            return ch1
+        mono = self._scratch_mono[:frames]
+        np.add(ch0, ch1, out=mono)
+        np.multiply(mono, 0.5, out=mono)
+        return mono
+
     def _primary_callback(self, indata: np.ndarray, outdata: np.ndarray, frames: int, time_info, status) -> None:
         t0 = time.perf_counter()
         if status:
@@ -2887,30 +2899,38 @@ class AudioEngineManager:
                 ch1 = indata[:, 1]
                 e0 = float(np.dot(ch0, ch0))
                 e1 = float(np.dot(ch1, ch1))
+                prev_layout = self._mic_layout
                 if e0 > 1e-7 and e1 < 1e-8:
                     wanted = 1
                 elif e1 > 1e-7 and e0 < 1e-8:
                     wanted = 2
+                elif e0 <= 1e-7 and e1 <= 1e-7 and prev_layout >= 0:
+                    # nothing on either channel (headsets with built-in noise suppression send digital silence
+                    # between words): no evidence, so keep the choice. Voting for the average here moved a one-sided
+                    # mic to half level during every pause, and the next word started 6 dB down for ~43 ms.
+                    wanted = prev_layout
                 else:
                     wanted = 0
                 # Hysteresis: a dead channel whose noise floor sits near the threshold would otherwise flip the
                 # layout block by block, and every flip is a 6 dB step (one channel vs. the average with silence)
-                if wanted == self._mic_layout:
+                if wanted == prev_layout:
                     self._mic_layout_votes = 0
                 else:
                     self._mic_layout_votes += 1
-                    if self._mic_layout_votes >= self.MIC_LAYOUT_SWITCH_BLOCKS or self._mic_layout < 0:
+                    if self._mic_layout_votes >= self.MIC_LAYOUT_SWITCH_BLOCKS or prev_layout < 0:
                         self._mic_layout = wanted
                         self._mic_layout_votes = 0
-                layout = self._mic_layout
-                if layout == 1:
-                    mono_in = ch0
-                elif layout == 2:
-                    mono_in = ch1
-                else:
-                    mono_in = self._scratch_mono[:frames]
-                    np.add(ch0, ch1, out=mono_in)
-                    np.multiply(mono_in, 0.5, out=mono_in)
+                mono_in = self._layout_mix(self._mic_layout, ch0, ch1, frames)
+                if 0 <= prev_layout != self._mic_layout:
+                    # a real change of channel: crossfade the two over this block instead of stepping between them
+                    old = self._layout_mix(prev_layout, ch0, ch1, frames)
+                    mixed = self._scratch_layout[:frames]
+                    ramp = self._fade_gain[:frames]
+                    np.multiply(self._fade_steps[:frames], 1.0 / frames, out=ramp)
+                    np.subtract(mono_in, old, out=mixed)
+                    np.multiply(mixed, ramp, out=mixed)
+                    np.add(mixed, old, out=mixed)
+                    mono_in = mixed
         else:
             mono_in = indata
         # meters through math on plain floats: no NumPy scalar objects (or their ufunc dispatch) per block
