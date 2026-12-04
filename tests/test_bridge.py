@@ -44,9 +44,15 @@ class Bridge:
         self.obj = EngineBridge()
         self.got = defaultdict(list)
         for name in SIGNALS:
-            getattr(self.obj, name).connect(lambda *args, n=name: self.got[n].append(args[0] if len(args) == 1 else args))
+            # a closure, not `lambda *args, n=name`: PyQt6 6.12 on Windows sometimes calls such a slot without its
+            # keyword-only default (TypeError: missing 'n'), and an exception in a slot makes PyQt abort the process
+            getattr(self.obj, name).connect(self._recorder(name))
         self.obj.start()
         assert pump(lambda: self.got["ready"]), "the bridge never became ready"
+
+    def _recorder(self, name):
+        got = self.got[name]
+        return lambda *args: got.append(args[0] if len(args) == 1 else args)
 
     def call(self, slot, *args):
         def q(value):
