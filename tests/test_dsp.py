@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import tracemalloc
+from contextlib import contextmanager
 from dataclasses import asdict
 
 import numpy as np
@@ -13,6 +15,23 @@ import engine as eng
 from conftest import SEEDS
 
 SR = 48000
+
+
+@contextmanager
+def traced_peak():
+    """Peak bytes allocated inside the block. The garbage collector is paused for the measurement: a collection that
+    happened to start inside it (finalizing objects other tests left behind) used to be counted against the code under
+    test and failed these tests at random. (No gc.collect() first: it empties the interpreter's free lists, and refilling
+    them would be counted instead.)"""
+    gc.disable()
+    result = {}
+    tracemalloc.start()
+    try:
+        yield result
+    finally:
+        result["peak"] = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        gc.enable()
 
 
 def tone(freq, n, sr=SR, amp=0.3, phase=0.0):
@@ -149,10 +168,9 @@ def test_spsc_underrun_path_allocates_nothing(seed):
     ring = eng.WaitFreeSpscRingBuffer(max_lag_samples=1536, target_cushion=64)
     out = np.zeros(256, np.float32)
     ring.write(np.ones(64 + seed % 150, np.float32))  # fewer than one 256 read: the partial-read path
-    tracemalloc.start()
-    ring.read_into(out)  # partial read with fade
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    with traced_peak() as m:
+        ring.read_into(out)  # partial read with fade
+    peak = m["peak"]
     assert peak < 512, f"{peak} bytes allocated in an underrun"
 
 
@@ -287,12 +305,11 @@ def test_pitch_shifter_allocates_no_sample_buffers(seed):
     for _ in range(5):
         ps.process_into(x.copy(), -4.5)  # first call per size builds the cached views
     buf = x.copy()
-    tracemalloc.start()
-    for _ in range(50):
-        buf[:] = x
-        ps.process_into(buf, -4.5)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    with traced_peak() as m:
+        for _ in range(50):
+            buf[:] = x
+            ps.process_into(buf, -4.5)
+    peak = m["peak"]
     # Allowed: NumPy's internal buffer for the one float -> index cast (8 bytes x 2n), which the original paid twice.
     # Not allowed: the four block-sized arrays fancy indexing used to create.
     assert peak <= 2 * n * 8 + 4096, f"{peak} bytes: more than the index cast buffer was allocated"
@@ -559,11 +576,10 @@ def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
         rv.process_into(got, 0.3)
         assert np.allclose(got, want, atol=1e-5)
     blk = (0.2 * rng.standard_normal(n)).astype(np.float32)
-    tracemalloc.start()
-    for _ in range(20):
-        rv.process_into(blk.copy(), 0.3)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    with traced_peak() as m:
+        for _ in range(20):
+            rv.process_into(blk.copy(), 0.3)
+    peak = m["peak"]
     assert peak < n * 4 + 4096, f"{peak} bytes allocated by a reverb block"
 
 
@@ -978,12 +994,11 @@ def test_band_filter_change_allocates_no_sample_buffers():
         chain.update_parameters(p)
         chain.process_block(x)
     snaps = [chain._compile_snapshot(p) for p in designs]
-    tracemalloc.start()
-    for i in range(20):
-        chain._snapshot = snaps[i % 2]  # a switch on every block
-        chain.process_block(x)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    with traced_peak() as m:
+        for i in range(20):
+            chain._snapshot = snaps[i % 2]  # a switch on every block
+            chain.process_block(x)
+    peak = m["peak"]
     assert peak < 4096, f"{peak} bytes allocated by band filter switches"
 
 
