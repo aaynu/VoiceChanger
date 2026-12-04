@@ -3811,12 +3811,15 @@ def pick_device_targets(
 ) -> Tuple[int, int, int]:
     """
     Which entries (positions in ``inputs`` / ``outputs``, not device ids) to preselect for mic, cable and monitor.
-    A saved device name wins; otherwise (nothing saved, or the saved device is unplugged) the mic is the first input,
-    the cable is the first "CABLE Input" (outputs are listed WASAPI-first, so that is the WASAPI endpoint) and the
-    monitor is the first output that is neither the cable output nor another virtual cable.
+    A saved device name wins; otherwise (nothing saved, or the saved device is unplugged) the mic is the first input
+    that is not a virtual cable, the cable is the first "CABLE Input" (outputs are listed WASAPI-first, so that is the
+    WASAPI endpoint) and the monitor is the first output that is neither the cable output nor another virtual cable.
+    Windows often lists "CABLE Output" as the very first recording device; taking it as the mic would feed the engine
+    its own output (a feedback loop straight into the game's voice chat).
     """
     in_target = _find_device(config.input_device_name, inputs)
-    in_target = 0 if in_target is None else in_target
+    if in_target is None:
+        in_target = next((i for i, (_, label) in enumerate(inputs) if "CABLE" not in label.upper()), 0)
 
     cable_idx = next((i for i, (_, label) in enumerate(outputs) if "CABLE INPUT" in label.upper()), None)
     out_target = _find_device(config.output_device_name, outputs)
