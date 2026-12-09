@@ -2352,6 +2352,8 @@ class RealTimeDSPChain:
     # high-pass, decays by e^-7 over it), so it starts in the state it would have had if it had been running all along
     BAND_HISTORY = 4096
     HF_HISTORY = 8192  # > the pitch shifter's longest delay (~2000) + the largest block (2048)
+    LIMIT_CEILING = 0.891  # -1.0 dBFS: the output never goes past it
+    LIMIT_KNEE = 0.5       # -6 dBFS: below it the output stage is exactly linear
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -2407,6 +2409,7 @@ class RealTimeDSPChain:
         self._scratch_b = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._time_steps = np.arange(MAX_BLOCK_SIZE, dtype=np.float32) / float(sample_rate)
         self._ramp_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)  # 1..n: per-sample gain ramps
+        self._limit_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
 
         # Atomic RCU snapshot pointer
         self._snapshot: DSPImmutableSnapshot = self._compile_snapshot(VoiceParameters())
@@ -2796,22 +2799,46 @@ class RealTimeDSPChain:
             np.multiply(x, scratch_a, out=x)
 
         # 9. Output Gain & Soft-Knee Limiter (-1.0 dBFS Ceiling = 0.891)
-        ceiling = np.float32(0.891)
-        inv_ceiling = np.float32(1.0 / 0.891)
         prev_gain, gain = self._applied_out_gain, snap.out_gain
         if prev_gain == gain:
-            np.multiply(x, gain * inv_ceiling, out=x)
+            np.multiply(x, gain, out=x)
         else:
             # a preset hotkey or a gain slider changes the output level: ramp it over this block instead of stepping
             # (up to 24 dB between presets, a loud click in the middle of a word)
-            np.multiply(self._ramp_steps[:n], (gain - prev_gain) * inv_ceiling / n, out=scratch_a)
-            np.add(scratch_a, prev_gain * inv_ceiling, out=scratch_a)
+            np.multiply(self._ramp_steps[:n], (gain - prev_gain) / n, out=scratch_a)
+            np.add(scratch_a, prev_gain, out=scratch_a)
             np.multiply(x, scratch_a, out=x)
             self._applied_out_gain = gain
-        fast_pade_tanh_inplace(x, scratch_a, scratch_b)
-        np.multiply(x, ceiling, out=x)
-
+        self._soft_limit(x, scratch_a, scratch_b)
         return x
+
+    def _soft_limit(self, x: np.ndarray, s_a: np.ndarray, s_b: np.ndarray) -> None:
+        """In place: exactly linear up to LIMIT_KNEE, then the excess is bent smoothly (slope 1 at the knee, a Pade
+        tanh) into the headroom left below LIMIT_CEILING, which the output never passes. This used to be a tanh over
+        the whole range: every sample was distorted, even quiet speech (THD -42 dB at a 0.3 peak, -33 dB at 0.5, odd
+        harmonics: a constant edge on every voice) and peaks lost up to 2 dB. A block that stays under the knee (most
+        of them) now costs three array operations instead of ten. No allocation."""
+        knee, head = self.LIMIT_KNEE, self.LIMIT_CEILING - self.LIMIT_KNEE
+        np.abs(x, out=s_a)
+        if float(s_a.max()) <= knee:
+            return
+        # |y| = min(|x|, knee) + head * tanh(u), u = the excess over the knee in units of the headroom, held at 3 (where
+        # the Pade tanh below reaches exactly 1, flat: the ceiling) so that no sample, however large, can overflow
+        # tanh(u) ~ u (27 + u^2) / (27 + 9 u^2) = u * (1/9 + 24 / (27 + 9 u^2))
+        t = self._limit_scratch[: len(x)]
+        np.minimum(s_a, knee, out=s_b)                    # the linear part
+        np.minimum(s_a, knee + 3.0 * head, out=s_a)
+        np.subtract(s_a, s_b, out=s_a)
+        np.multiply(s_a, 1.0 / head, out=s_a)             # u, 0..3
+        np.multiply(s_a, s_a, out=t)
+        np.multiply(t, 9.0, out=t)
+        np.add(t, 27.0, out=t)
+        np.divide(24.0, t, out=t)
+        np.add(t, 1.0 / 9.0, out=t)
+        np.multiply(s_a, t, out=s_a)                      # tanh(u)
+        np.multiply(s_a, head, out=s_a)
+        np.add(s_a, s_b, out=s_a)                         # |y|
+        np.copysign(s_a, x, out=x)
 
 
 # ============================================================================

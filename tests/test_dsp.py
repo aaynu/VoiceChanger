@@ -369,6 +369,35 @@ def test_dsp_chain_random_settings_are_safe(seed):
         assert np.max(np.abs(y)) <= 0.891 + 1e-6
 
 
+
+def test_output_stage_is_clean_below_the_knee_and_smooth_above():
+    """The output limiter was a tanh over the whole range: every sample was bent, so even a normal voice went out with
+    odd harmonics (THD -42 dB at a 0.3 peak) and peaks lost up to 2 dB. It is now exactly linear up to -6 dBFS and
+    only bends what goes past it, smoothly (no corner) and never past the -1 dBFS ceiling."""
+    neutral = eng.VoiceParameters(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    k = np.arange(SR)
+    for amp, worst_thd_db in ((0.3, -80.0), (0.45, -80.0), (0.8, -20.0)):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(neutral)
+        x = (amp * np.sin(2 * np.pi * 1000.0 * k / SR)).astype(np.float32)
+        y = np.concatenate([chain.process_block(x[i : i + 256]).copy() for i in range(0, SR, 256)])[SR // 2 :]
+        spec = np.abs(np.fft.rfft(y * np.hanning(len(y))))
+        bin_hz = SR / len(y)
+        peak = lambda f: spec[int(round(f / bin_hz)) - 3 : int(round(f / bin_hz)) + 4].max()  # noqa: E731
+        thd = 20 * np.log10(np.sqrt(sum(peak(1000.0 * h) ** 2 for h in range(2, 12))) / peak(1000.0))
+        assert thd < worst_thd_db, (amp, thd)
+        assert np.max(np.abs(y)) <= 0.891 + 1e-6
+    chain = eng.RealTimeDSPChain(SR)
+    ramp = np.linspace(-3.0, 3.0, 2048).astype(np.float32)
+    out = ramp.copy()
+    chain._soft_limit(out, np.zeros(2048, np.float32), np.zeros(2048, np.float32))
+    assert np.all(np.diff(out) >= 0)  # monotonic, so never a fold-back
+    slope = np.diff(out) / np.diff(ramp)
+    assert np.max(np.abs(np.diff(slope))) < 0.02  # no corner at the knee
+    huge = np.array([np.inf, -1e30, 3e38, 0.25], np.float32)
+    chain._soft_limit(huge, np.zeros(4, np.float32), np.zeros(4, np.float32))
+    assert np.allclose(huge, [0.891, -0.891, 0.891, 0.25], atol=1e-6)
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_every_preset_stays_under_the_ceiling(seed):
     rng = np.random.default_rng(seed)
