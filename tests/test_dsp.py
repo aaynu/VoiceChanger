@@ -231,7 +231,8 @@ def test_pitch_shifter_moves_the_pitch(seed):
     want = f * 2 ** (semis / 12)
     got = band_centroid(y[SR // 4 :], want)
     assert abs(got - want) / want < 0.02, (f, semis, got, want)
-    assert np.all(np.isfinite(y)) and np.max(np.abs(y)) <= 0.3 * 1.15  # see the energy-preserving crossfade
+    # (a splice right at the tone's onset can be measured as half-alike and crossfaded for it: +1.2 dB at most)
+    assert np.all(np.isfinite(y)) and np.max(np.abs(y)) <= 0.3 * 1.15
 
 
 @pytest.mark.parametrize("seed", SEEDS)

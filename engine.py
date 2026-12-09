@@ -305,7 +305,8 @@ def fast_pade_tanh_inplace(x: np.ndarray, scratch_x2: np.ndarray, scratch_denom:
         tanh(x) ~= x * (27 + x^2) / (27 + 9 * x^2)  for |x| <= 3
     Executes in O(N) vectorized algebraic ops with ZERO heap allocations (~4x faster than np.tanh).
     """
-    np.clip(x, -3.0, 3.0, out=x)
+    np.minimum(x, 3.0, out=x)                       # clip to [-3, 3] (two ufuncs: np.clip's wrapper costs more)
+    np.maximum(x, -3.0, out=x)
     np.multiply(x, x, out=scratch_x2)               # x^2
     np.multiply(scratch_x2, 9.0, out=scratch_denom)  # 9 * x^2
     np.add(scratch_denom, 27.0, out=scratch_denom)   # 27 + 9 * x^2
@@ -660,9 +661,15 @@ class CubicPeriodLockedPitchShifter:
             l_val, m_val, r_val = float(norm_corr[best_i - 1]), float(norm_corr[best_i]), float(norm_corr[best_i + 1])
             denom = l_val - 2.0 * m_val + r_val
             if abs(denom) > 1e-9:
-                sub_shift = float(np.clip(0.5 * (l_val - r_val) / denom, -0.5, 0.5))
+                sub_shift = min(max(0.5 * (l_val - r_val) / denom, -0.5), 0.5)
+        # How alike the two heads are here, for the crossfade's shape. Near silence the number means nothing (the voice
+        # may start inside the crossfade), so it counts as alike: a plain crossfade never boosts the level.
         ref_energy = float(np.dot(self._ref_pad[: self.REF_LEN], self._ref_pad[: self.REF_LEN]))
-        self._splice_corr = float(norm_corr[best_i]) / math.sqrt(ref_energy) if ref_energy > 1e-8 else 0.0
+        cand_energy = float(self._cand_sq[best_i + self.REF_LEN] - self._cand_sq[best_i])
+        if min(ref_energy, cand_energy) < 1e-6 * self.REF_LEN:
+            self._splice_corr = 1.0
+        else:
+            self._splice_corr = float(corr[best_i]) / math.sqrt(ref_energy * cand_energy)
 
         best_offset = float(best_i) + sub_shift
         if search_dir == -1:
@@ -771,14 +778,14 @@ class CubicPeriodLockedPitchShifter:
         """Writes the shifted voice for the piece just recorded at ``w`` into ``x``."""
         n = len(x)
         dt = float(n) / float(self.sr)
-        self.lfo_phase1 = (self.lfo_phase1 + 2.0 * np.pi * 4.7 * dt) % (2.0 * np.pi)
-        self.lfo_phase2 = (self.lfo_phase2 + 2.0 * np.pi * 1.9 * dt) % (2.0 * np.pi)
-        laryngeal_drift = 0.045 * np.sin(self.lfo_phase1) + 0.025 * np.cos(self.lfo_phase2)
+        self.lfo_phase1 = (self.lfo_phase1 + 2.0 * math.pi * 4.7 * dt) % (2.0 * math.pi)
+        self.lfo_phase2 = (self.lfo_phase2 + 2.0 * math.pi * 1.9 * dt) % (2.0 * math.pi)
+        laryngeal_drift = 0.045 * math.sin(self.lfo_phase1) + 0.025 * math.cos(self.lfo_phase2)
 
         # tuned per 256-sample piece at 48 kHz; scaled to this piece's duration so a 128 buffer tracks equally fast
         keep = 0.92 ** (n * 187.5 / self.sr)
         self.env_tracker = keep * self.env_tracker + (1.0 - keep) * max(block_rms, 0.005)
-        stress_ratio = float(np.clip((block_rms - self.env_tracker) / (self.env_tracker + 0.01), -0.8, 1.2))
+        stress_ratio = min(max((block_rms - self.env_tracker) / (self.env_tracker + 0.01), -0.8), 1.2)
         # Smoothed over ~25 ms: the raw per-block value jumped with every block's level (most of all on breath and
         # fricative noise), so the pitch stepped up to 0.25 semitone every 5 ms, a rough, warbling edge on the voice.
         # Stress is a syllable-scale inflection, so a short lag costs nothing.
@@ -814,7 +821,7 @@ class CubicPeriodLockedPitchShifter:
             gain_b = self._gain_b[:n]
             np.add(self._steps[:n], float(self.xfade_pos), out=gain_b)
             np.multiply(gain_b, 1.0 / float(self.XFADE_LEN), out=gain_b)
-            np.clip(gain_b, 0.0, 1.0, out=gain_b)
+            np.minimum(gain_b, 1.0, out=gain_b)  # (never below 0: steps and xfade_pos are not negative)
             np.multiply(gain_b, np.pi, out=gain_b)
             np.cos(gain_b, out=gain_b)
             np.subtract(1.0, gain_b, out=gain_b)
@@ -834,7 +841,9 @@ class CubicPeriodLockedPitchShifter:
                 norm = self._xf_norm[:n]
                 np.subtract(1.0, gain_b, out=gain_a)
                 np.multiply(gain_a, gain_b, out=norm)               # ga * gb
-                np.multiply(norm, 2.0 * max(r, 0.0), out=norm)      # 2 r ga gb
+                # (r floored at 0.25: the level can then rise by 2 dB at most if the heads turn out more alike than
+                # their first 256 samples said, as at a voice onset)
+                np.multiply(norm, 2.0 * max(r, 0.25), out=norm)     # 2 r ga gb
                 np.multiply(gain_a, gain_a, out=x)
                 np.add(norm, x, out=norm)
                 np.multiply(gain_b, gain_b, out=x)
@@ -1025,9 +1034,10 @@ class PsychoacousticFormantAndGlottalEngine:
         np.subtract(env_target, env_sh, out=self._delta_log)
         np.add(self._delta_log, self._cached_oq, out=self._delta_log)
 
-        mean_pass = float(np.mean(self._delta_log[2:45]))
+        mean_pass = float(np.add.reduce(self._delta_log[2:45])) / 43.0
         np.subtract(self._delta_log, mean_pass, out=self._delta_log)
-        np.clip(self._delta_log, -3.0, 3.0, out=self._delta_log)
+        np.minimum(self._delta_log, 3.0, out=self._delta_log)
+        np.maximum(self._delta_log, -3.0, out=self._delta_log)
 
         # envelope smoothing tuned per 256-sample piece; scaled so a 128 buffer (one analysis per 128) smooths the same
         keep = 0.62 ** (n * 187.5 / self.sr)
@@ -2590,8 +2600,7 @@ class RealTimeDSPChain:
         x = x_2d[0]
 
         # 2. Smooth Hysteresis Noise Gate (Exponential release avoids cutting off word tails & whispers)
-        np.multiply(x, x, out=scratch_a)
-        block_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
+        block_rms = math.sqrt(float(np.dot(x, x)) / n + 1e-12)
         target_gate = 1.0 if block_rms >= snap.thresh_lin else 0.0
         # The coefficients were tuned per 256-sample block at 48 kHz. Scaled to this block's real duration, so the gate
         # opens and releases equally fast with the 128 or 512 buffer (it used to release 2x faster at 128, cutting
@@ -2665,12 +2674,11 @@ class RealTimeDSPChain:
         # 4. Preset Character Effects (Automatically bypassed when ONNX AI Model is active)
         if not use_onnx:
             # Dual-Detector Consonant & Plosive Transient Guard (sib_2d and slow_rms were updated above):
-            np.multiply(sib_2d[0], sib_2d[0], out=scratch_a)
-            sib_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
+            sib_rms = math.sqrt(float(np.dot(sib_2d[0], sib_2d[0])) / n + 1e-12)
             sib_ratio = min(1.0, sib_rms / (block_rms + 1e-7))
-            onset_crest = float(np.clip((block_rms / (self.slow_rms + 1e-5)) - 1.6, 0.0, 1.0))
-            sibilant_blend = float(np.clip((sib_ratio - 0.32) * 1.45, 0.0, 0.70))
-            plosive_blend = float(np.clip(onset_crest * 0.45, 0.0, 0.40))
+            onset_crest = min(max(block_rms / (self.slow_rms + 1e-5) - 1.6, 0.0), 1.0)
+            sibilant_blend = min(max((sib_ratio - 0.32) * 1.45, 0.0), 0.70)
+            plosive_blend = min(onset_crest * 0.45, 0.40)
             restore = max(sibilant_blend, plosive_blend)
             # The restore is read from the consonant band's history as late as the shifter's voice (its head delay at
             # the block start, 10-38 ms), so the crisp edge lands on the consonant instead of before it: undelayed, every
