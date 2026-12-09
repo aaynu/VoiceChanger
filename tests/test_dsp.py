@@ -200,6 +200,25 @@ def test_mirror_buffer_view_is_the_last_window(seed):
 
 
 # ------------------------------------------------------------------------------------------------ pitch shifter
+def test_pitch_shifter_interpolates_between_samples_cleanly():
+    """The shifter reads its delay line between samples with a Catmull-Rom cubic. Its quadratic term had the second
+    difference twice over, so the curve missed the next sample by half of it at every step: a sine read at a moving
+    fractional position came out with an error of -30 dB at 3 kHz and -11 dB at 9 kHz (harsh, metallic highs on every
+    pitched preset). Now -62 and -30 dB, what this interpolator can do."""
+    sh = eng.CubicPeriodLockedPitchShifter(SR)
+    n = 256
+    k = np.arange(sh.CAPACITY)
+    steps = np.arange(n)
+    for freq, worst_db in ((1000, -85.0), (3000, -58.0), (9000, -27.0)):
+        sh.buffer[:] = np.sin(2 * np.pi * freq * k / SR).astype(np.float32)
+        out = np.zeros(n, np.float32)
+        nxt = sh._interp_cubic_head(6000, n, 1000.37, -0.3, sh._da[:n], sh._ra[:n], out)
+        exact = np.sin(2 * np.pi * freq * (steps - (steps * -0.3 + 1000.37) + 6000) / SR)
+        err_db = 20 * np.log10(np.sqrt(np.mean((out - exact) ** 2)) / np.sqrt(0.5))
+        assert err_db < worst_db, (freq, err_db)
+        assert abs(nxt - (1000.37 - 0.3 * n)) < 1e-3
+
+
 def test_pitch_shifter_bypass_below_threshold():
     ps = eng.CubicPeriodLockedPitchShifter(SR)
     x = tone(220, 256)
