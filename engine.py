@@ -571,7 +571,6 @@ class CubicPeriodLockedPitchShifter:
         self.delay_a: float = 1024.0
         self.delay_b: float = 1024.0
         self.xfade_pos: int = self.XFADE_LEN
-        self.env_tracker: float = 0.02
         self.upper_bound: float = self.UPPER_BOUND + 20.0
         self.lower_bound: float = self.LOWER_BOUND - 20.0
         self._jitter_state: int = 0x5DEECE66D
@@ -592,7 +591,6 @@ class CubicPeriodLockedPitchShifter:
         self._gain_a = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._xf_norm = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._splice_corr: float = 1.0  # how well the current crossfade's two heads match (1: in phase, 0: unrelated)
-        self._prosody: float = 0.0      # the stress inflection, in semitones, smoothed across pieces
         self._ref_pad = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_buf = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_sq = np.zeros(self.SPAN + 1, dtype=np.float32)
@@ -736,13 +734,13 @@ class CubicPeriodLockedPitchShifter:
 
         return float(d_arr[-1] + rate)
 
-    def process_into(self, x: np.ndarray, semitones: float, block_rms: float = 0.02) -> None:
+    def process_into(self, x: np.ndarray, semitones: float) -> None:
         n = len(x)
         if n <= self.MAX_PIECE:
-            self._process_piece(x, semitones, block_rms)
+            self._process_piece(x, semitones)
             return
         for start in range(0, n, self.MAX_PIECE):
-            self._process_piece(x[start : start + self.MAX_PIECE], semitones, block_rms)
+            self._process_piece(x[start : start + self.MAX_PIECE], semitones)
 
     def record(self, x: np.ndarray) -> None:
         """Keeps the delay line current without touching ``x`` (while the AI voice, not the shifter, uses the input).
@@ -750,7 +748,7 @@ class CubicPeriodLockedPitchShifter:
         self._write(x)
         self._engaged = False
 
-    def _process_piece(self, x: np.ndarray, semitones: float, block_rms: float) -> None:
+    def _process_piece(self, x: np.ndarray, semitones: float) -> None:
         n = len(x)
         w = self.write_idx
         self._write(x)
@@ -758,7 +756,7 @@ class CubicPeriodLockedPitchShifter:
         active = abs(semitones) >= 0.05
         if active == self._engaged:
             if active:
-                self._shift_piece(x, w, semitones, block_rms)
+                self._shift_piece(x, w, semitones)
                 self._last_semitones = semitones
             return
         # Engaging or disengaging (to or from a pitch-0 preset such as Radio): the shifted voice is delayed by ~20 ms,
@@ -766,7 +764,7 @@ class CubicPeriodLockedPitchShifter:
         # voice's largest sample-to-sample move. Crossfade the two across this piece instead.
         direct = self._direct[:n]
         np.copyto(direct, x)
-        self._shift_piece(x, w, semitones if active else self._last_semitones, block_rms)
+        self._shift_piece(x, w, semitones if active else self._last_semitones)
         ramp = self._engage_ramp[:n]  # the shifted voice's weight: 1/n .. 1 coming in, 1 - 1/n .. 0 going out
         np.multiply(self._steps1[:n], 1.0 / n, out=ramp)
         if not active:
@@ -778,26 +776,16 @@ class CubicPeriodLockedPitchShifter:
         if active:
             self._last_semitones = semitones
 
-    def _shift_piece(self, x: np.ndarray, w: int, semitones: float, block_rms: float) -> None:
+    def _shift_piece(self, x: np.ndarray, w: int, semitones: float) -> None:
         """Writes the shifted voice for the piece just recorded at ``w`` into ``x``."""
         n = len(x)
-        # (There used to be a "laryngeal micro-drift" here as well: two sine LFOs, 4.7 and 1.9 Hz, adding up to +-7
-        # cents. The voice coming in is already a human one, with its own aperiodic micro-variation, which the shift
-        # keeps; a steady 4.7 Hz vibrato on top of it is a periodic wobble no speaking voice has, and it swept the
-        # upper harmonics back and forth, +-20 Hz at 5 kHz, a shimmer on every sustained vowel.)
-
-        # tuned per 256-sample piece at 48 kHz; scaled to this piece's duration so a 128 buffer tracks equally fast
-        keep = 0.92 ** (n * 187.5 / self.sr)
-        self.env_tracker = keep * self.env_tracker + (1.0 - keep) * max(block_rms, 0.005)
-        stress_ratio = min(max((block_rms - self.env_tracker) / (self.env_tracker + 0.01), -0.8), 1.2)
-        # Smoothed over ~25 ms: the raw per-block value jumped with every block's level (most of all on breath and
-        # fricative noise), so the pitch stepped up to 0.25 semitone every 5 ms, a rough, warbling edge on the voice.
-        # Stress is a syllable-scale inflection, so a short lag costs nothing.
-        glide = 1.0 - math.exp(-n / (0.025 * self.sr))
-        self._prosody += glide * (stress_ratio * (0.12 if semitones > 0 else 0.06) - self._prosody)
-
-        eff_semitones = semitones + self._prosody
-        pitch_ratio = 2.0 ** (eff_semitones / 12.0)
+        # The shift is the slider's, exactly. The voice coming in is a human one: its intonation, stress and aperiodic
+        # micro-variation are carried through by the shift, which only scales them. Two additions on top used to make
+        # it less so: a "laryngeal micro-drift" (4.7 and 1.9 Hz sine LFOs, +-7 cents: a periodic wobble no speaking voice
+        # has) and a "stress inflection" that bent the pitch up by up to 0.14 semitone whenever a block was louder than
+        # the recent level, i.e. at the start of nearly every word and on loud consonants, then let it sag back over
+        # ~100 ms: the same scoop on every word, which the speaker never made.
+        pitch_ratio = 2.0 ** (semitones / 12.0)
         rate = 1.0 - pitch_ratio
 
         if self.xfade_pos >= self.XFADE_LEN:
@@ -1603,8 +1591,9 @@ class ONNXVoiceStreamer:
 
             # Subtle prosodic expressiveness when shifting up (e.g. male -> female RVC)
             range_scale = 1.08 if self.current_pitch_semitones > 1.5 else (0.95 if self.current_pitch_semitones < -1.5 else 1.0)
-            stress_ratio = float(np.clip((chunk_rms - self._slow_chunk_rms) / (self._slow_chunk_rms + 0.01), -0.6, 1.0))
-            stress_st = stress_ratio * (0.14 if self.current_pitch_semitones >= 0.0 else 0.07)
+            # (A "stress" bend used to raise each 180 ms chunk's whole pitch by up to 0.14 semitone when it was louder
+            # than the recent level: a pitch step at every chunk boundary, 6 times a second, on top of the speaker's own
+            # stress intonation, which the track already carries.)
 
             # Ornstein-Uhlenbeck (AR(1)) micro-jitter (~0.42% relative), advanced on voiced frames only: the pitch
             # track is measured over 40 ms windows and median-filtered, which irons out the voice's own fast jitter.
@@ -1616,7 +1605,7 @@ class ONNXVoiceStreamer:
             self._ou_jitter_state = float(ou[-1])
             jitter_st = np.clip(ou, -0.14, 0.14)
             log_dev = np.log2(np.maximum(voiced_f0, 50.0)) - self._mean_log_f0
-            mod_st = (range_scale - 1.0) * 12.0 * log_dev + stress_st + jitter_st
+            mod_st = (range_scale - 1.0) * 12.0 * log_dev + jitter_st
             f0[voiced_mask] = np.clip(voiced_f0 * np.exp2(mod_st / 12.0), self.F0_MIN_HZ, self.F0_MAX_HZ)
 
         # 2. Schmitt-trigger hysteresis on coarse mel pitch bins (1..255) to prevent embedding chattering
@@ -2794,7 +2783,7 @@ class RealTimeDSPChain:
             # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter
             # Called even at 0 semitones (it then only records the input): a delay line left unfed while a pitch-0
             # preset is on would replay ~170 ms of old speech when a pitched preset comes back
-            self.human_shifter.process_into(x, p.pitch_semitones, block_rms)
+            self.human_shifter.process_into(x, p.pitch_semitones)
 
             # 4b. Minimum-Phase Cepstral Formant, Piriform Anchor & Glottal OQ Engine
             self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)  # same: keeps its window current

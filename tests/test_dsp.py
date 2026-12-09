@@ -235,12 +235,30 @@ def test_pitch_shifter_runs_closer_behind_the_voice_without_clamped_splices():
         delays = []
         y = voice.copy()
         for i in range(0, len(y) - 255, 256):
-            sh.process_into(y[i : i + 256], semis, 0.1)
+            sh.process_into(y[i : i + 256], semis)
             delays.append(sh.delay_a)
         assert np.mean(delays[40:]) / SR * 1000 < worst_ms, (semis, np.mean(delays[40:]) / SR * 1000)
         assert len(landed) > 20
         assert all(sh.SPLICE_MIN + 1.0 < d < sh.SPLICE_MAX - 1.0 for d in landed), (semis, min(landed), max(landed))
 
+
+def test_shifted_pitch_does_not_depend_on_loudness():
+    """The shifter used to bend the pitch up by up to 0.14 semitone whenever a block was louder than the recent level,
+    and down when quieter (a "stress inflection"): the start of nearly every word got the same scoop. The shift is the
+    slider's now, whatever the level does: loud and quiet syllables of a steady tone come out at the same pitch."""
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(pitch_semitones=5.5, gate_threshold_db=-70.0, hpf_cutoff_hz=20.0,
+                                                lpf_cutoff_hz=16000.0))
+    seg = int(0.15 * SR)
+    k = np.arange(seg * 16)
+    x = (np.where((k // seg) % 2 == 1, 0.25, 0.03) * np.sin(2 * np.pi * 200.0 * k / SR)).astype(np.float32)
+    y = np.concatenate([chain.process_block(x[i : i + 256].copy()).copy() for i in range(0, len(x) - 255, 256)])
+    phase = np.unwrap(np.angle(signal.hilbert(y.astype(np.float64))))
+    pitch = {0: [], 1: []}  # quiet, loud
+    for j in range(2, 15):  # the middle of each syllable, clear of the level steps (the shifted voice is ~20 ms late)
+        a, b = j * seg + int(0.05 * SR), j * seg + int(0.14 * SR)
+        pitch[j % 2].append(12 * np.log2((phase[b] - phase[a]) / (2 * np.pi * (b - a) / SR)))
+    assert abs(np.mean(pitch[1]) - np.mean(pitch[0])) < 0.04  # was +0.10 semitone
 
 def test_pitch_shifter_bypass_below_threshold():
     ps = eng.CubicPeriodLockedPitchShifter(SR)
@@ -269,7 +287,7 @@ def test_pitch_shifter_moves_the_pitch(seed):
     x = tone(f, SR)  # one second
     y = x.copy()
     for i in range(0, SR - 255, 256):
-        ps.process_into(y[i : i + 256], semis, 0.2)
+        ps.process_into(y[i : i + 256], semis)
     want = f * 2 ** (semis / 12)
     got = band_centroid(y[SR // 4 :], want)
     assert abs(got - want) / want < 0.02, (f, semis, got, want)
@@ -284,10 +302,10 @@ def test_pitch_shifter_allocates_no_sample_buffers(seed):
     ps = eng.CubicPeriodLockedPitchShifter(SR)
     x = (0.2 * rng.standard_normal(n)).astype(np.float32)
     for _ in range(20):  # splices included
-        ps.process_into(x.copy(), 7.0, 0.05)
+        ps.process_into(x.copy(), 7.0)
     with traced_peak() as m:
         for _ in range(40):
-            ps.process_into(x.copy(), 7.0, 0.05)
+            ps.process_into(x.copy(), 7.0)
     # Allowed: pocketfft's own ~19 KB workspace while a splice is searched (the same for every block size). Not
     # allowed: per-block arrays (one index array alone would be 8 KB at 1024)
     assert m["peak"] < 24 * 1024, m["peak"]
@@ -681,7 +699,7 @@ def test_period_locked_shifter_splices_stay_in_phase_on_a_voice():
         ps._find_period_locked_delay = spy
         y = voice.copy()
         for i in range(0, len(y), 256):
-            ps.process_into(y[i : i + 256], semitones, 0.05)
+            ps.process_into(y[i : i + 256], semitones)
         assert len(corrs) > 5, semitones
         settled = corrs[2:]  # the first splices can come while the delay line still holds the silence before the voice
         assert min(settled) > 0.95, (semitones, min(settled))
@@ -702,7 +720,7 @@ def test_period_locked_shifter_heads_never_hit_the_delay_limits():
             lo = hi = ps.delay_a
             y = x.copy()
             for i in range(0, len(y), n):
-                ps.process_into(y[i : i + n], semitones, 0.05)
+                ps.process_into(y[i : i + n], semitones)
                 lo, hi = min(lo, ps.delay_a), max(hi, ps.delay_a)
             assert not clamps, (semitones, n, clamps[:3])
             assert lo > 100 and hi < 2300, (semitones, n, lo, hi)
@@ -984,29 +1002,24 @@ def test_drive_change_crossfades_over_one_block():
     assert abs(np.median(d[ok2] / c[ok2]) - target) < 0.03 * target  # then the drive is simply on
 
 
-def test_pitch_and_formant_smoothing_do_not_depend_on_the_block_size():
-    """The shifter's level tracker and the formant engine's envelope smoothing advanced once per piece (at most 256
-    samples), so with the 128 buffer they ran twice as fast. A tone of exactly 375 Hz repeats every 128 samples, so
-    every analysis frame is identical whatever the hop, and the smoothing states must match at shared instants."""
+def test_formant_smoothing_does_not_depend_on_the_block_size():
+    """The formant engine's envelope smoothing advanced once per piece (at most 256 samples), so with the 128 buffer it
+    ran twice as fast. A tone of exactly 375 Hz repeats every 128 samples, so every analysis frame is identical
+    whatever the hop, and the smoothing states must match at shared instants."""
     k = np.arange(512 * 16)
     x = (0.1 * np.sin(2 * np.pi * 375.0 * k / SR)).astype(np.float32)
     states = {}
     for n in (128, 256):
-        ps = eng.CubicPeriodLockedPitchShifter(SR)
         fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
-        trk, smooth = [], []
+        smooth = []
         for i in range(0, len(x), n):
-            blk = x[i : i + n]
-            ps.process_into(blk.copy(), -4.0, 0.08 if i < 512 * 8 else 0.01)  # loud, then quiet: the tracker moves
-            fe.process_into(blk.copy(), -4.0, -2.0)
+            fe.process_into(x[i : i + n].copy(), -4.0, -2.0)
             if (i + n) % 512 == 0:
-                trk.append(ps.env_tracker)
                 smooth.append(fe.smooth_delta.copy())
-        states[n] = (np.array(trk), np.array(smooth))
-    assert np.allclose(states[128][0], states[256][0], rtol=1e-4)
+        states[n] = np.array(smooth)
     # the first analyses see a partly empty window (different at each hop); compare once that start-up has died away
     # (the 1024-sample window takes two of these blocks to fill, and the envelope goes through two smoothers)
-    assert np.allclose(states[128][1][9:], states[256][1][9:], atol=2e-3)
+    assert np.allclose(states[128][9:], states[256][9:], atol=2e-3)
 
 
 
@@ -1286,7 +1299,7 @@ def test_pitch_shift_engages_and_disengages_with_a_crossfade(pitches):
     out = []
     for i in range(90):
         blk = voice(i)
-        ps.process_into(blk, before if i < 60 else after, 0.05)
+        ps.process_into(blk, before if i < 60 else after)
         out.append(blk)
     d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
     typical = max(d[edge - 3000 : edge - 2].max(), d[edge + 512 : edge + 3500].max())
@@ -1392,7 +1405,7 @@ def test_formant_correction_moves_f1_back_after_a_big_shift():
     shifted, corrected = x.copy(), x.copy()
     for i in range(100):
         blk = shifted[i * 256 : (i + 1) * 256]
-        shifter.process_into(blk, 8.0, 0.1)
+        shifter.process_into(blk, 8.0)
         out = blk.copy()
         fe.process_into(out, 8.0, 0.0)
         corrected[i * 256 : (i + 1) * 256] = out
