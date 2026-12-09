@@ -1565,9 +1565,7 @@ class ONNXVoiceStreamer:
         out *= (in_rms / out_rms)
         return out
 
-    def _humanize_f0_and_coarse(
-        self, nsff0: np.ndarray, pitch: np.ndarray, chunk_rms: float
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    def _humanize_f0_and_coarse(self, nsff0: np.ndarray, chunk_rms: float) -> Tuple[np.ndarray, np.ndarray]:
         """
         Applies physiological laryngeal micro-jitter, prosodic pitch-range expansion,
         and Schmitt-trigger hysteresis on coarse mel pitch bins (1..255).
@@ -1746,28 +1744,22 @@ class ONNXVoiceStreamer:
             emphasized[1:] = raw_hf[1:] - 0.35 * raw_hf[:-1]
             raw_hf = emphasized
 
-        # Compute per-frame (18 x 480 samples = 10 ms) unvoiced consonant blend mask
+        # Per-frame (18 x 480 samples = 10 ms) unvoiced consonant blend mask, all frames at once
         frame_len = 480
         n_frames = min(len(pitch_flat), n // frame_len)
-        unvoiced_blend = np.zeros(n_frames, dtype=np.float32)
-        for m in range(n_frames):
-            s = m * frame_len
-            e = s + frame_len
-            seg = raw_chunk[s:e]
-            seg_hf = raw_hf[s:e]
-            seg_rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
-            hf_rms = float(np.sqrt(np.mean(seg_hf * seg_hf) + 1e-12))
-            hf_ratio = hf_rms / (seg_rms + 1e-7)
-            crest = float(np.max(np.abs(seg))) / (seg_rms + 1e-7)
-
-            # Strictly gate bypass on unvoiced frames (pitch == 1) or ultra-high sibilant dominance
-            is_unvoiced = pitch_flat[m] <= 1
-            if is_unvoiced and (hf_ratio > 0.25 or crest > 4.2) and seg_rms > 0.004:
-                strength = max((hf_ratio - 0.22) * 1.6, (crest - 4.0) * 0.18)
-                unvoiced_blend[m] = float(np.clip(strength, 0.0, 0.72))
-            elif not is_unvoiced and hf_ratio > 0.52 and seg_rms > 0.008:
-                # Voiced fricative (/z/, /v/) high-band crispness assist
-                unvoiced_blend[m] = float(np.clip((hf_ratio - 0.50) * 0.9, 0.0, 0.35))
+        frames = raw_chunk[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frames_hf = raw_hf[: n_frames * frame_len].reshape(n_frames, frame_len)
+        seg_rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+        hf_ratio = np.sqrt(np.mean(frames_hf * frames_hf, axis=1) + 1e-12) / (seg_rms + 1e-7)
+        crest = np.max(np.abs(frames), axis=1) / (seg_rms + 1e-7)
+        unvoiced = pitch_flat[:n_frames] <= 1
+        # unvoiced frames (pitch == 1) with sibilant energy or a plosive's crest get the input's high band
+        sibilant = unvoiced & ((hf_ratio > 0.25) | (crest > 4.2)) & (seg_rms > 0.004)
+        strength = np.clip(np.maximum((hf_ratio - 0.22) * 1.6, (crest - 4.0) * 0.18), 0.0, 0.72)
+        # voiced fricatives (/z/, /v/) get a smaller high-band crispness assist
+        voiced_fric = ~unvoiced & (hf_ratio > 0.52) & (seg_rms > 0.008)
+        assist = np.clip((hf_ratio - 0.50) * 0.9, 0.0, 0.35)
+        unvoiced_blend = np.where(sibilant, strength, np.where(voiced_fric, assist, 0.0)).astype(np.float32)
 
         # Smooth frame mask to sample rate without step discontinuities
         frame_centers = np.arange(n_frames, dtype=np.float32) * frame_len + (frame_len * 0.5)
@@ -1897,7 +1889,7 @@ class ONNXVoiceStreamer:
 
                 # Humanize F0 (micro-jitter, prosodic inflection) & apply Schmitt-trigger coarse hysteresis
                 t_convert = time.perf_counter()
-                nsff0_h, pitch_h = self._humanize_f0_and_coarse(nsff0, pitch, chunk_rms)
+                nsff0_h, pitch_h = self._humanize_f0_and_coarse(nsff0, chunk_rms)
 
                 synth = self._convert(
                     chunk,

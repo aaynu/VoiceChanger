@@ -448,7 +448,7 @@ def test_ai_pitch_track_has_no_fixed_rate_vibrato():
     streamer.current_pitch_semitones = 0.0
     track = []
     for _ in range(200):  # 36 s of 10 ms frames
-        f0, _ = streamer._humanize_f0_and_coarse(np.full((1, 18), 200.0, np.float32), None, 0.03)
+        f0, _ = streamer._humanize_f0_and_coarse(np.full((1, 18), 200.0, np.float32), 0.03)
         track.append(f0.ravel())
     dev = np.log2(np.concatenate(track) / 200.0) * 12.0  # semitones
     assert np.std(dev) < 0.1  # the jitter stays small (~0.05 st)
