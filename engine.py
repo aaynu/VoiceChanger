@@ -37,13 +37,15 @@ from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 import hotkeys as hk
 
 # NumPy and SciPy start a BLAS thread pool per logical CPU and reserve about 60 MB of address space for each: over 700 MB
-# of committed memory on a 12-core PC, for nothing, because the DSP only handles 256-sample vectors, which BLAS never
-# splits across threads. This has to be set before NumPy is imported (a variable the player already set wins).
+# of committed memory on a 12-core PC, for nothing, because the DSP only handles 256-sample vectors and small matrices.
+# One thread also keeps the formant engine's matrix-vector products (up to 514 x 64) on the audio thread instead of
+# handing them to a pool. This has to be set before NumPy is imported (a variable the player already set wins).
 for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_blas_var, "1")
 
 import numpy as np
 from scipy import signal
+from scipy.ndimage import maximum_filter1d
 from scipy.signal._signaltools import _sosfilt
 
 try:
@@ -74,10 +76,10 @@ def _rfft_into(x: np.ndarray, out: np.ndarray) -> np.ndarray:
 
 
 def _irfft_into(spec: np.ndarray, out: np.ndarray) -> np.ndarray:
-    """irfft(spec, len(out)) written into ``out`` (float32) without a temporary on NumPy 2."""
+    """irfft(spec) of length ``out.shape[-1]`` written into ``out`` (float32) without a temporary on NumPy 2."""
     if _FFT_OUT:
-        return np.fft.irfft(spec, len(out), out=out)
-    out[:] = np.fft.irfft(spec, len(out))
+        return np.fft.irfft(spec, out.shape[-1], out=out)
+    out[:] = np.fft.irfft(spec, out.shape[-1])
     return out
 
 
@@ -902,8 +904,30 @@ class PsychoacousticFormantAndGlottalEngine:
     # texture). Two cascaded one-pole smoothers, 0.6 per 256-sample piece each, hold it to a third of that.
     SMOOTH_KEEP = 0.6
 
+    @staticmethod
+    def _cosine_bases(n_a: int, n_f: int, cut: int):
+        """The lifter keeps 64 quefrencies, so the cepstrum is a short cosine series and the four FFTs that went in and
+        out of it (two of 1024 points, two of 512) computed ~16x more than was kept. These matrices compute only what is
+        kept, from the same formulas (irfft of a real spectrum, rfft of an even cepstrum): ~25 us less per piece."""
+        k = np.arange(cut, dtype=np.float64)
+        w_a = np.full(n_a // 2 + 1, 2.0)
+        w_a[0] = w_a[-1] = 1.0
+        j_a = np.arange(n_a // 2 + 1, dtype=np.float64)
+        cep = np.cos(2.0 * np.pi * np.outer(k, j_a) / n_a) * (w_a / n_a)        # log |spectrum| -> quefrency 0..cut-1
+        b = np.arange(n_f // 2 + 1, dtype=np.float64)
+        v = np.full(cut, 2.0)
+        v[0] = 1.0
+        env = np.cos(2.0 * np.pi * np.outer(b, k) / n_f) * v                   # ... -> envelope on the filter's bins
+        w_f = np.full(n_f // 2 + 1, 2.0)
+        w_f[0] = w_f[-1] = 1.0
+        fold = np.cos(2.0 * np.pi * np.outer(k, b) / n_f) * (w_f / n_f) * v[:, None]   # log gain -> folded cepstrum
+        ang = 2.0 * np.pi * np.outer(b, k) / n_f
+        spec = np.stack([np.cos(ang), -np.sin(ang)], axis=1).reshape(2 * len(b), cut)  # ... -> complex64 bins, interleaved
+        return tuple(np.ascontiguousarray(m, dtype=np.float32) for m in (cep, env, fold, spec))
+
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
+        self._to_cep, self._to_env, self._to_fold, self._to_spec = self._BASES
         self.mirror = ZeroRollMirrorBuffer(window_size=self.N_FFT)
         self.analysis = ZeroRollMirrorBuffer(window_size=self.ANALYSIS_N)
         self.win = np.hanning(self.ANALYSIS_N).astype(np.float32)
@@ -934,14 +958,15 @@ class PsychoacousticFormantAndGlottalEngine:
         # holds >= 256 samples of history, so the piece never wraps), crossfading from the last piece's filter to this
         # one's. No filter state is carried, so a new filter never meets state left by the old one.
         self._tract_on = False  # the last piece was filtered (False: the plain voice went out)
-        self._h_pad = np.zeros(self.N_FFT, dtype=np.float32)
-        self._seg_spec = np.zeros(self.BINS, dtype=np.complex64)
+        # row 0: the piece's frame, row 1: the new filter's taps, zero-padded; both go through one rfft call
+        self._pair = np.zeros((2, self.N_FFT), dtype=np.float32)
+        self._pair_spec = np.zeros((2, self.BINS), dtype=np.complex64)
+        self._h_min = self._pair[1, : self.FIR_TAPS]  # the filter's taps, made in place
         self._h_spec_now = np.ones(self.BINS, dtype=np.complex64)  # the filter the last piece ended on (ones: none)
-        self._h_spec_new = np.zeros(self.BINS, dtype=np.complex64)
-        self._conv_prod = np.zeros(self.BINS, dtype=np.complex64)
-        self._conv_old = np.zeros(self.N_FFT, dtype=np.float32)
-        self._conv_diff = np.zeros(self.N_FFT, dtype=np.float32)
+        self._conv_prod = np.zeros((2, self.BINS), dtype=np.complex64)  # (old filter, new - old) x the frame
+        self._conv = np.zeros((2, self.N_FFT), dtype=np.float32)
         self._fir_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        self._fir_ramp_n = 0  # the piece length _fir_ramp was made for
 
         nyq = 0.5 * sample_rate
         low_c = min(0.45, max(0.002, 70.0 / nyq))
@@ -955,18 +980,18 @@ class PsychoacousticFormantAndGlottalEngine:
 
         self._windowed = np.zeros(self.ANALYSIS_N, dtype=np.float32)
         self._a_spec = np.zeros(self.ANALYSIS_BINS, dtype=np.complex64)
-        self._a_cep = np.zeros(self.ANALYSIS_N, dtype=np.float32)
+        self._a_cep = np.zeros(self.LIFTER_CUT, dtype=np.float32)
         self._log_mag = np.zeros(self.ANALYSIS_BINS, dtype=np.float32)
         self._peak_scratch = np.zeros(self.ANALYSIS_BINS, dtype=np.float32)
         self._warp_grid = np.zeros(self.BINS, dtype=np.float32)
         self._delta_log = np.zeros(self.BINS, dtype=np.float32)
-        self._h_min = np.zeros(self.FIR_TAPS, dtype=np.float32)
         self._last_pitch: Optional[float] = None
         self._last_formant: Optional[float] = None
         self._cached_oq = np.zeros(self.BINS, dtype=np.float32)
         # FFT / interpolation scratch: the callback path writes into these instead of allocating ~28 KB per block
         self._spec = np.zeros(self.BINS, dtype=np.complex64)
-        self._cep = np.zeros(self.N_FFT, dtype=np.float32)
+        self._cep = np.zeros(self.LIFTER_CUT, dtype=np.float32)
+        self._spec_f = self._spec.view(np.float32)  # re, im, re, im ... for the cosine/sine matrix to write into
         self._env_sh = np.zeros(self.BINS, dtype=np.float32)
         self._env_target = np.zeros(self.BINS, dtype=np.float32)
         self._env_next = np.zeros(self.BINS, dtype=np.float32)
@@ -979,12 +1004,8 @@ class PsychoacousticFormantAndGlottalEngine:
         self._warp_frac = np.zeros(self.BINS, dtype=np.float32)
 
     def _peak_dilate_log_mag(self, log_mag: np.ndarray, radius: int = DILATE) -> np.ndarray:
-        out = self._peak_scratch
-        np.copyto(out, log_mag)
-        for r in range(1, radius + 1):
-            np.maximum(out[:-r], log_mag[r:], out=out[:-r])
-            np.maximum(out[r:], log_mag[:-r], out=out[r:])
-        return out
+        """Each bin <- the largest within ``radius`` bins (fewer at the edges): one C call instead of 2 x radius."""
+        return maximum_filter1d(log_mag, 2 * radius + 1, output=self._peak_scratch, mode="nearest")
 
     def process_into(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float) -> None:
         n = len(x)
@@ -1013,7 +1034,7 @@ class PsychoacousticFormantAndGlottalEngine:
             if self._tract_on:
                 # switched off (both sliders at 0): one more piece fades the filter and the chest resonance out,
                 # instead of cutting to the plain voice mid-waveform; the next setting grows from a flat envelope
-                self._filter_piece(x, frame, None)
+                self._filter_piece(x, frame, False)
                 self._apply_chest(x, 0.0)
                 self._tract_on = False
                 self.smooth_delta.fill(0.0)
@@ -1028,10 +1049,10 @@ class PsychoacousticFormantAndGlottalEngine:
         np.log(self._log_mag, out=self._log_mag)
 
         peak_log = self._peak_dilate_log_mag(self._log_mag)
-        cep = _irfft_into(peak_log, self._a_cep)
-        cep[self.LIFTER_CUT : self.ANALYSIS_N - self.LIFTER_CUT + 1] = 0.0
-        env_sh = self._env_sh  # the smooth envelope on the filter's 257-bin grid (every other bin of the 513)
-        np.copyto(env_sh, _rfft_into(cep, self._a_spec).real[:: self.ANALYSIS_N // self.N_FFT])
+        # liftered cepstrum, then the smooth envelope on the filter's 257-bin grid (every other bin of the 513)
+        np.dot(self._to_cep, peak_log, out=self._a_cep)
+        env_sh = self._env_sh
+        np.dot(self._to_env, self._a_cep, out=env_sh)
 
         retarget = pitch_semitones != self._last_pitch or formant_semitones != self._last_formant
         if retarget:
@@ -1072,9 +1093,8 @@ class PsychoacousticFormantAndGlottalEngine:
         np.multiply(w, 2.0, out=w)
         np.exp(w, out=w)                                  # the voice's power per bin (relative)
         np.multiply(self._delta_log, 2.0, out=g)
-        np.exp(g, out=g)
-        np.multiply(g, w, out=g)                          # ... and through the correction
-        level = 0.5 * math.log(float(np.add.reduce(g)) / (float(np.add.reduce(w)) + 1e-30) + 1e-30)
+        np.exp(g, out=g)                                  # the correction's power gain per bin
+        level = 0.5 * math.log(float(np.dot(g, w)) / (float(np.add.reduce(w)) + 1e-30) + 1e-30)
         np.subtract(self._delta_log, level, out=self._delta_log)
 
         # two-stage envelope smoothing (see SMOOTH_KEEP), tuned per 256-sample piece; scaled so a 128 buffer (one
@@ -1095,41 +1115,44 @@ class PsychoacousticFormantAndGlottalEngine:
         np.multiply(d, 1.0 - keep, out=d)
         np.add(s2, d, out=s2)
 
-        c_diff = _irfft_into(self.smooth_delta, self._cep)
-        c_diff[1 : self.LIFTER_CUT] *= 2.0
-        c_diff[self.LIFTER_CUT :] = 0.0
-
-        H_min = _rfft_into(c_diff, self._spec)
+        # minimum phase: the correction's cepstrum folded onto positive quefrencies, back to a complex spectrum, exp
+        np.dot(self._to_fold, self.smooth_delta, out=self._cep)
+        np.dot(self._to_spec, self._cep, out=self._spec_f)
+        H_min = self._spec
         np.exp(H_min, out=H_min)
         h_raw = _irfft_into(H_min, self._h_full)[: self.FIR_TAPS]
         np.multiply(h_raw, self.win_tap, out=self._h_min)
 
-        self._filter_piece(x, frame, self._h_min)
+        self._filter_piece(x, frame, True)
         self._tract_on = True
         self._apply_chest(x, pitch_semitones)
 
-    def _filter_piece(self, x: np.ndarray, frame: np.ndarray, taps: Optional[np.ndarray]) -> None:
-        """x <- this piece through the vocal-tract filter, crossfading from the filter the last piece ended on to
-        ``taps`` (None: no filter, the plain voice). The filter changes every piece as it follows the voice, and
-        running each new one on the state the previous one left was a transient at every piece edge (worst at a
-        preset switch). Four 512-point FFTs into preallocated buffers, no allocation."""
+    def _filter_piece(self, x: np.ndarray, frame: np.ndarray, filtered: bool) -> None:
+        """x <- this piece through the vocal-tract filter, crossfading from the filter the last piece ended on to the
+        taps in ``_h_min`` (``filtered`` False: to no filter, the plain voice). The filter changes every piece as it
+        follows the voice, and running each new one on the state the previous one left was a transient at every piece
+        edge (worst at a preset switch). Two batched 512-point FFT calls into preallocated buffers, no allocation."""
         n = len(x)
         tail = self.N_FFT - n  # the piece's outputs in the circular convolution (no wrap: tail >= FIR_TAPS - 1)
-        seg = _rfft_into(frame, self._seg_spec)
-        new = self._h_spec_new
-        if taps is None:
-            new.fill(1.0)
+        spec = self._pair_spec
+        seg, new = spec[0], spec[1]
+        if filtered:
+            np.copyto(self._pair[0], frame)
+            _rfft_into(self._pair, spec)
         else:
-            self._h_pad[: self.FIR_TAPS] = taps
-            _rfft_into(self._h_pad, new)
+            _rfft_into(frame, seg)
+            new.fill(1.0)
         old = self._h_spec_now
-        np.multiply(seg, old, out=self._conv_prod)
-        y_old = _irfft_into(self._conv_prod, self._conv_old)[tail:]
+        prod = self._conv_prod
+        np.multiply(seg, old, out=prod[0])
         np.subtract(new, old, out=old)  # (old now holds new - old)
-        np.multiply(seg, old, out=self._conv_prod)
-        y_diff = _irfft_into(self._conv_prod, self._conv_diff)[tail:]
+        np.multiply(seg, old, out=prod[1])
+        conv = _irfft_into(prod, self._conv)
+        y_old, y_diff = conv[0, tail:], conv[1, tail:]
         ramp = self._fir_ramp[:n]
-        np.multiply(self._chest_steps[:n], 1.0 / n, out=ramp)  # 1/n .. 1: ends exactly on the new filter
+        if n != self._fir_ramp_n:
+            np.multiply(self._chest_steps[:n], 1.0 / n, out=ramp)  # 1/n .. 1: ends exactly on the new filter
+            self._fir_ramp_n = n
         np.multiply(y_diff, ramp, out=y_diff)
         np.add(y_old, y_diff, out=x)
         np.copyto(old, new)
@@ -1156,6 +1179,13 @@ class PsychoacousticFormantAndGlottalEngine:
             self._chest_gain_applied = chest_gain
             if chest_gain == 0.0:
                 self.chest_zi.fill(0.0)
+
+
+PsychoacousticFormantAndGlottalEngine._BASES = PsychoacousticFormantAndGlottalEngine._cosine_bases(
+    PsychoacousticFormantAndGlottalEngine.ANALYSIS_N,
+    PsychoacousticFormantAndGlottalEngine.N_FFT,
+    PsychoacousticFormantAndGlottalEngine.LIFTER_CUT,
+)  # shared by every instance (~400 KB once)
 
 
 class VectorizedDarkReverb:
