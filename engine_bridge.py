@@ -484,10 +484,15 @@ class EngineBridge(QObject):
                 if in_idx is not None and out_idx is not None:
                     self._sync_device_names()
                     ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
+                    # the restart opens the streams with the buffer size picked since the last start: show that one
+                    # (the Live page kept the old size and delay), and check Hear Myself like Start does (moving the
+                    # cable onto the headphones closes the headphone stream)
+                    self._running_block_size = self.config.block_size
                     self.engine_state_changed.emit(self._engine_payload())
                     if not ok:
                         self._notify("error", "Couldn't switch audio device", self.engine.last_error or self.engine.status_text)
                     else:
+                        self._check_monitor()
                         self._check_ai_model()
 
     @pyqtSlot(int)

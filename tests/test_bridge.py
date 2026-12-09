@@ -177,6 +177,31 @@ def test_engine_start_stop_and_device_switch(bridge, fake_sd, seed):
         assert any(s.kind == "output" for s in fake_sd.streams)  # Hear Myself opened the headphone stream
 
 
+def test_a_device_switch_shows_the_buffer_size_it_restarted_with(bridge, fake_sd):
+    """Switching the mic restarts the streams with the buffer size picked meanwhile; the Live page kept the old one."""
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running" and v["block_size"] == 256)
+    bridge.call("set_block_size", 512)
+    assert bridge.obj._engine_payload()["block_size"] == 256  # applies at the next start
+    bridge.call("select_device", "input", 5)
+    state = bridge.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "running")
+    assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["blocksize"] == 512
+    assert state["block_size"] == 512 and abs(state["block_ms"] - 512 / 48.0) < 1e-6
+    bridge.call("toggle_engine")
+
+
+def test_moving_the_cable_onto_the_hear_myself_headphones_is_explained(bridge, fake_sd):
+    bridge.call("select_device", "monitor", 4)
+    bridge.call("set_flag", "hear_myself", True)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    bridge.call("select_device", "output", 4)  # the headphones become the output: no second stream for them
+    bridge.wait("notify", where=lambda n: n["title"] == "Hear Myself needs another device")
+    assert bridge.obj.engine.monitor_stream is None
+    bridge.call("toggle_engine")
+
+
 def test_engine_open_failure_is_reported(bridge, fake_sd):
     fake_sd.fail_open = "Device unavailable"
     bridge.call("toggle_engine")
