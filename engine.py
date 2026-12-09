@@ -2433,6 +2433,7 @@ class RealTimeDSPChain:
         self.gate_env: float = 0.0
         self._gate_open = False
         self._gate_hold_s = 0.0  # time left before an open gate may close
+        self._gate_attack_len = max(1, int(0.001 * sample_rate))  # samples the gain takes to rise when it opens
         self.slow_rms: float = 0.01
         self._applied_out_gain: float = 1.0    # output gain the last block ended on
         self._drive_gain_applied: float = 0.0  # drive gain / norm the last block used (gain 0.0 = drive off)
@@ -2717,10 +2718,16 @@ class RealTimeDSPChain:
         if abs(self.gate_env - prev_gate) < 1e-6:
             np.multiply(x, self.gate_env, out=x)
         else:
-            # ramp from the last block's gain to the new one across this block: a step (up to 0.65 when the gate
-            # opens) at the block edge is an audible click on every word onset and tail
-            np.multiply(self._ramp_steps[:n], (self.gate_env - prev_gate) / n, out=scratch_a)
-            np.add(scratch_a, prev_gate, out=scratch_a)
+            # Ramp from the last block's gain to the new one instead of stepping at the block edge (a step, up to 0.65
+            # when the gate opens, is an audible click on every word onset and tail). Opening, the ramp takes 1 ms and
+            # the block carries on at the new gain: ramped across the whole block, the first 5 ms of every word after
+            # a pause went out at a third of its level on average, and a word-initial "p", "t" or "k" burst lives there.
+            # Closing, it ramps across the block.
+            m = min(n, self._gate_attack_len) if self.gate_env > prev_gate else n
+            ramp = scratch_a[:m]
+            np.multiply(self._ramp_steps[:m], (self.gate_env - prev_gate) / m, out=ramp)
+            np.add(ramp, prev_gate, out=ramp)
+            scratch_a[m:].fill(self.gate_env)
             np.multiply(x, scratch_a, out=x)
 
         # Consonant guard analysis (its restore is applied in step 4): the sibilant band filter and the slow level run

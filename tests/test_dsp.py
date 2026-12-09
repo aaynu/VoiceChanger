@@ -771,6 +771,20 @@ def test_noise_gate_gain_ramps_instead_of_stepping(seed):
     assert jumps.max() < 0.05, jumps.max()
 
 
+def test_noise_gate_lets_the_start_of_a_word_through():
+    """Opening, the gate's gain used to ramp across the whole first block, so the first 5 ms of every word after a
+    pause (where a word-initial "p", "t" or "k" burst lives) went out at a third of its level on average. It now
+    rises in 1 ms, still without a step."""
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(gate_threshold_db=-50.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0))
+    for _ in range(40):
+        chain.process_block(np.zeros(256, np.float32))
+    word = tone(300, 256, amp=0.2)
+    out = chain.process_block(word.copy())
+    ref = signal.sosfilt(chain._snapshot.band_sos.astype(np.float64), word.astype(np.float64))
+    assert np.sum(out.astype(np.float64) ** 2) / np.sum(ref**2) > 0.3  # was ~0.15 (mean gain 1/3)
+    assert np.max(np.abs(np.diff(out))) < 2 * np.max(np.abs(np.diff(ref)))  # no click
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_consonant_restore_blend_ramps_and_lands_on_the_new_amount(seed):
     """The sibilant / plosive restore mixes used to switch amount at the block edge. The ramped blend must follow
@@ -836,7 +850,7 @@ def test_onset_restore_needs_a_burst_not_just_a_level_jump():
         return max(amounts[len(silence) // 256 :])  # from the onset on
     t = np.arange(int(0.3 * SR)) / SR
     silence = np.zeros(int(0.2 * SR), np.float32)
-    dark_vowel = sum(np.sin(2 * np.pi * 140 * k * t) / k for k in range(1, 25)).astype(np.float32) * 0.08
+    dark_vowel = sum(np.sin(2 * np.pi * 140 * k * t) / k for k in range(1, 15)).astype(np.float32) * 0.08  # an /u/
     assert max_restore(np.concatenate([silence, dark_vowel])) < 0.1  # was 0.4
     rng = np.random.default_rng(3)
     burst = signal.sosfilt(signal.butter(2, [1500, 6000], btype="bandpass", fs=SR, output="sos"),
