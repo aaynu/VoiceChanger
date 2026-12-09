@@ -553,6 +553,15 @@ class CubicPeriodLockedPitchShifter:
     SPAN = (MAX_JUMP - MIN_JUMP) + REF_LEN  # 1024 samples
     DELAY_FLOOR = 64.0    # head delay limits (a backstop: see _safe_delay)
     DELAY_CEIL = 4096.0
+    # Where the heads run. Pitch down, the delay grows to about UPPER_BOUND, then a splice jumps it back by a few pitch
+    # periods; pitch up, it shrinks to about LOWER_BOUND and jumps forward. The shifted voice is as late as the delay:
+    # with 1700 / 500 it ran 28 ms behind at -4.2 semitones (the delay never came below ~670) and 19-20 ms at +5.5 / +8.
+    # 1300 / 330 take ~8.5 and ~3.4 ms off that with the same splices (same jumps, same rate, the same in-phase match on
+    # speech), now that a splice can only pick a jump that lands inside [SPLICE_MIN, SPLICE_MAX].
+    UPPER_BOUND = 1300.0
+    LOWER_BOUND = 330.0
+    SPLICE_MIN = 160.0
+    SPLICE_MAX = 1850.0
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -562,8 +571,8 @@ class CubicPeriodLockedPitchShifter:
         self.delay_b: float = 1024.0
         self.xfade_pos: int = self.XFADE_LEN
         self.env_tracker: float = 0.02
-        self.upper_bound: float = 1720.0
-        self.lower_bound: float = 480.0
+        self.upper_bound: float = self.UPPER_BOUND + 20.0
+        self.lower_bound: float = self.LOWER_BOUND - 20.0
         self._jitter_state: int = 0x5DEECE66D
         self._steps = np.arange(self.MAX_PIECE, dtype=np.float32)
         self._da = np.zeros(self.MAX_PIECE, dtype=np.float32)
@@ -653,7 +662,16 @@ class CubicPeriodLockedPitchShifter:
         np.sqrt(norm_corr, out=norm_corr)
         np.divide(corr, norm_corr, out=norm_corr)
 
-        best_i = int(np.argmax(norm_corr))
+        # Only jumps that land inside [SPLICE_MIN, SPLICE_MAX] compete: the best match outside was clamped onto the
+        # limit, a jump to a random phase (a crackle) instead of the best match that fits.
+        if search_dir == -1:
+            lo, hi = 0, int(self.delay_a - self.MIN_JUMP - self.SPLICE_MIN)
+        else:
+            lo, hi = int(math.ceil(self.delay_a + self.MAX_JUMP - self.SPLICE_MAX)), len(norm_corr) - 1
+        lo, hi = max(lo, 0), min(hi, len(norm_corr) - 1)
+        if lo > hi:  # (cannot happen with the bounds in use; then the nearest jump that fits)
+            lo = hi = min(max(lo, 0), len(norm_corr) - 1)
+        best_i = lo + int(np.argmax(norm_corr[lo : hi + 1]))
         sub_shift = 0.0
         if 0 < best_i < len(norm_corr) - 1:
             l_val, m_val, r_val = float(norm_corr[best_i - 1]), float(norm_corr[best_i]), float(norm_corr[best_i + 1])
@@ -674,7 +692,7 @@ class CubicPeriodLockedPitchShifter:
             target = self.delay_a - (float(self.MIN_JUMP) + best_offset)
         else:
             target = self.delay_a + (float(self.MAX_JUMP) - best_offset)
-        return float(min(max(target, 420.0), 1850.0))
+        return float(min(max(target, self.SPLICE_MIN), self.SPLICE_MAX))
 
     def _interp_cubic_head(
         self, w: int, n: int, delay_start: float, rate: float,
@@ -790,11 +808,11 @@ class CubicPeriodLockedPitchShifter:
             if rate > 0.0 and ahead > self.upper_bound:
                 self.delay_b = self._find_period_locked_delay(w, search_dir=-1)
                 self.xfade_pos = 0
-                self.upper_bound = 1700.0 + self._next_bound_jitter()
+                self.upper_bound = self.UPPER_BOUND + self._next_bound_jitter()
             elif rate < 0.0 and ahead < self.lower_bound:
                 self.delay_b = self._find_period_locked_delay(w, search_dir=1)
                 self.xfade_pos = 0
-                self.lower_bound = 500.0 + 0.5 * self._next_bound_jitter()
+                self.lower_bound = self.LOWER_BOUND + 0.5 * self._next_bound_jitter()
 
         va = self._va[:n]
         next_da = self._interp_cubic_head(w, n, self.delay_a, rate, self._da[:n], self._ra[:n], va)

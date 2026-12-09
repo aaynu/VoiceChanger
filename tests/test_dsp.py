@@ -219,6 +219,29 @@ def test_pitch_shifter_interpolates_between_samples_cleanly():
         assert abs(nxt - (1000.37 - 0.3 * n)) < 1e-3
 
 
+def test_pitch_shifter_runs_closer_behind_the_voice_without_clamped_splices():
+    """The shifted voice is as late as the heads' delay: 28 ms at -4.2 semitones (the delay never came below ~670
+    samples) and ~20 ms at +8. The delay window is now lower, and a splice only considers jumps that land inside the
+    allowed range: the best match outside it used to be clamped onto the limit, a jump to a random phase."""
+    k = np.arange(SR * 3)
+    f0 = 120.0 * 2 ** (0.25 * np.sin(2 * np.pi * 0.7 * k / SR))  # a voice gliding +-3 semitones
+    phase = 2 * np.pi * np.cumsum(f0) / SR
+    voice = sum((0.12 / h) * np.sin(h * phase) for h in range(1, 25)).astype(np.float32)
+    for semis, worst_ms in ((-4.2, 22.0), (8.0, 18.5)):
+        sh = eng.CubicPeriodLockedPitchShifter(SR)
+        landed = []
+        search = sh._find_period_locked_delay
+        sh._find_period_locked_delay = lambda w, search_dir: landed.append(search(w, search_dir)) or landed[-1]
+        delays = []
+        y = voice.copy()
+        for i in range(0, len(y) - 255, 256):
+            sh.process_into(y[i : i + 256], semis, 0.1)
+            delays.append(sh.delay_a)
+        assert np.mean(delays[40:]) / SR * 1000 < worst_ms, (semis, np.mean(delays[40:]) / SR * 1000)
+        assert len(landed) > 20
+        assert all(sh.SPLICE_MIN + 1.0 < d < sh.SPLICE_MAX - 1.0 for d in landed), (semis, min(landed), max(landed))
+
+
 def test_pitch_shifter_bypass_below_threshold():
     ps = eng.CubicPeriodLockedPitchShifter(SR)
     x = tone(220, 256)
