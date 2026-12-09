@@ -7,7 +7,7 @@ self-test run (and can be tested) without a window; the Fluent GUI reaches all o
 
 Architecture:
   - Lock-Free Read-Copy-Update (RCU) DSP Parameter Swapping
-  - Power-of-Two Bitwise Circular Dual-Head Pitch Shifter (Zero Heap Allocations)
+  - Period-Locked Cubic WSOLA Pitch Shifter (phase-aligned splices, zero heap allocations)
   - Wait-Free Single-Producer Single-Consumer (SPSC) Monitor Ring Buffer
   - Zero-Roll 2x Mirrored Sliding Window Buffer for ONNX DirectML/CUDA Inference
   - Vanguard-Safe Win32 RegisterHotKey API (Zero WH_KEYBOARD_LL Hooks)
@@ -466,11 +466,6 @@ class WaitFreeSpscRingBuffer:
         """Advances consumer read cursor by n samples."""
         self._read_pos += n
 
-    def read_chunk(self, n: int) -> np.ndarray:
-        out = self.peek_chunk(n)
-        self._read_pos += n
-        return out
-
     def skip_to(self, position: int) -> None:
         """Consumer only: moves the read cursor forward to ``position`` (never backwards, never past the writer)."""
         if position > self._read_pos:
@@ -530,122 +525,6 @@ class ZeroRollMirrorBuffer:
         self._head = end if end < w else (end - w)
         return self._mirror_buf[self._head : self._head + w]
 
-
-class BitwiseCircularPitchShifter:
-    """
-    Power-of-Two Dual-Head Rotating Delay-Line Pitch Shifter.
-    - Uses C = 4096 (2^12) circular buffer with bitwise '& 4095' wrapping.
-    - Pre-allocates all scratch vectors at initialization -> process_into() creates no arrays (only NumPy's internal
-      buffer for the one float -> index cast, which a block-sized copy never needs).
-    - Both read heads are one (2, n) array, so every step of the interpolation is a single NumPy call for both.
-    - Uses single-multiply FMA lerp: y = y0 + frac * (y1 - y0)
-    - Uses complementary Hann identity: out = val_b + gain_a * (val_a - val_b)
-      (eliminates second cosine evaluation and gain_b array completely).
-    """
-
-    CAPACITY = 4096
-    MASK = 4095
-
-    def __init__(self, sample_rate: int = 48000, window_ms: float = 36.0):
-        self.sr = sample_rate
-        self.win_size = float(int(sample_rate * (window_ms / 1000.0)))
-        self.buffer = np.zeros(self.CAPACITY, dtype=np.float32)
-        self.write_idx: int = 0
-        self.phase: float = 0.0
-
-        # Pre-allocated scratch arena for O(1) space complexity. The two-head arrays are kept flat and viewed as
-        # (2, n), so the view is C-contiguous for every block size and np.take can write into it directly.
-        two = 2 * MAX_BLOCK_SIZE
-        self._arange_f32 = np.arange(MAX_BLOCK_SIZE, dtype=np.float32)
-        self._steps_f32 = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
-        self._w_pos = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
-        self._gain_a = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
-        self._phases = np.zeros(two, dtype=np.float32)    # row 0: head A, row 1: head B (half a window later)
-        self._read_pos = np.zeros(two, dtype=np.float32)  # read position, then its fractional part
-        self._floor = np.zeros(two, dtype=np.float32)
-        self._idx0 = np.zeros(two, dtype=np.intp)          # intp: np.take uses these without converting them
-        self._idx1 = np.zeros(two, dtype=np.intp)
-        self._val0 = np.zeros(two, dtype=np.float32)
-        self._val1 = np.zeros(two, dtype=np.float32)
-        self._views: Dict[int, tuple] = {}  # block size -> the scratch views for it (made once per size)
-
-    def _views_for(self, n: int) -> tuple:
-        views = self._views.get(n)
-        if views is None:
-            def two_rows(a: np.ndarray) -> np.ndarray:
-                return a[: 2 * n].reshape(2, n)
-
-            phases, val0, val1 = two_rows(self._phases), two_rows(self._val0), two_rows(self._val1)
-            views = (
-                phases, phases[0], phases[1], self._steps_f32[:n], self._arange_f32[:n], self._w_pos[:n],
-                two_rows(self._read_pos), two_rows(self._floor), two_rows(self._idx0), two_rows(self._idx1),
-                val0, val1, val0[0], val0[1], val1[0], self._gain_a[:n],
-            )
-            self._views[n] = views
-        return views
-
-    def _write(self, x: np.ndarray) -> None:
-        """Appends ``x`` to the delay line (two slice copies at most, no index array)."""
-        n = len(x)
-        w = self.write_idx
-        end = w + n
-        if end <= self.CAPACITY:
-            self.buffer[w:end] = x
-        else:
-            first = self.CAPACITY - w
-            self.buffer[w:] = x[:first]
-            self.buffer[: end - self.CAPACITY] = x[first:]
-        self.write_idx = end & self.MASK
-
-    def process_into(self, x: np.ndarray, semitones: float) -> None:
-        """Processes `x` in-place with zero heap allocations."""
-        n = len(x)
-        w = self.write_idx
-        self._write(x)
-
-        if abs(semitones) < 0.05:
-            return
-
-        pitch_ratio = 2.0 ** (semitones / 12.0)
-        phasor_step = (1.0 - pitch_ratio) / self.win_size
-
-        (phases, phases_a, phases_b, steps, arange, w_pos, read_pos, floor, idx0, idx1,
-         val0, val1, val_a, val_b, diff, gain_a) = self._views_for(n)
-        np.multiply(steps, phasor_step, out=phases_a)
-        np.add(phases_a, self.phase, out=phases_a)
-        np.mod(phases_a, 1.0, out=phases_a)
-        self.phase = float(phases_a[-1])
-        np.add(phases_a, 0.5, out=phases_b)
-        np.mod(phases_b, 1.0, out=phases_b)
-
-        # Both heads: read position = write position - phase * window, split into integer index and fraction
-        np.add(arange, w, out=w_pos)  # unmasked: '& MASK' on the integer part wraps it below
-        np.multiply(phases, self.win_size, out=read_pos)
-        np.subtract(w_pos, read_pos, out=read_pos)
-        np.floor(read_pos, out=floor)
-        np.copyto(idx0, floor, casting="unsafe")
-        np.subtract(read_pos, floor, out=read_pos)  # Fractional part in [0.0, 1.0)
-        np.bitwise_and(idx0, self.MASK, out=idx0)
-        np.add(idx0, 1, out=idx1)
-        np.bitwise_and(idx1, self.MASK, out=idx1)
-
-        # Single-multiply lerp: val0 = y0 + frac * (y1 - y0)   ('clip' never fires: the indices are masked already)
-        np.take(self.buffer, idx0, out=val0, mode="clip")
-        np.take(self.buffer, idx1, out=val1, mode="clip")
-        np.subtract(val1, val0, out=val1)
-        np.multiply(val1, read_pos, out=val1)
-        np.add(val0, val1, out=val0)
-
-        # Raised cosine window for Head A: gain_a = 0.5 * (1.0 - cos(2*pi*phases_a))
-        np.multiply(phases_a, 2.0 * np.pi, out=gain_a)
-        np.cos(gain_a, out=gain_a)
-        np.subtract(1.0, gain_a, out=gain_a)
-        np.multiply(gain_a, 0.5, out=gain_a)
-
-        # Complementary Hann identity: x = val_b + gain_a * (val_a - val_b)
-        np.subtract(val_a, val_b, out=diff)
-        np.multiply(gain_a, diff, out=diff)
-        np.add(val_b, diff, out=x)
 
 class CubicPeriodLockedPitchShifter:
     """
@@ -1507,7 +1386,6 @@ class ONNXVoiceStreamer:
         self._has_ctx = False
         self._last_feat_frame: Optional[np.ndarray] = None
         self._rnd_cache: Optional[np.ndarray] = None
-        self._feature_centroid: Optional[np.ndarray] = None
 
         # Bio-acoustic & prosody trackers
         self._lfo_p1: float = 0.0
@@ -1696,11 +1574,6 @@ class ONNXVoiceStreamer:
         if self._last_feat_frame is not None and self._last_feat_frame.shape == (b, c):
             out[:, 0, :] = 0.75 * out[:, 0, :] + 0.25 * self._last_feat_frame
         self._last_feat_frame = feats_50hz[:, -1, :].copy()
-
-        # Optional target centroid manifold pull if a companion .npy centroid was loaded
-        if self._feature_centroid is not None and self._feature_centroid.shape[-1] == c:
-            out = 0.90 * out + 0.10 * self._feature_centroid
-
         return out
 
     def _phase_locked_splice(self, synth_full: np.ndarray, prev_tail: Optional[np.ndarray]) -> np.ndarray:
@@ -2455,7 +2328,6 @@ class RealTimeDSPChain:
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
-        self.pitch_shifter = BitwiseCircularPitchShifter(sample_rate)
         self.human_shifter = CubicPeriodLockedPitchShifter(sample_rate)
         self.formant_engine = PsychoacousticFormantAndGlottalEngine(sample_rate)
         self.reverb = VectorizedDarkReverb(sample_rate)
@@ -2962,9 +2834,7 @@ class AudioEngineManager:
         self._dsp_total_ms: float = 0.0
         self._dsp_worst_ms: float = 0.0
         self.stream_latency_ms: Tuple[float, float] = (0.0, 0.0)  # driver buffering reported by PortAudio when it started
-        self._current_in_idx: Optional[int] = None
         self._current_out_idx: Optional[int] = None
-        self._current_mon_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_layout = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # a stereo mic's channel change, crossfaded
         self._mute_gain: float = 1.0  # 1 = live, 0 = muted; a change is faded over one block
@@ -3284,9 +3154,7 @@ class AudioEngineManager:
             return False
 
         self.stop_engine()
-        self._current_in_idx = in_idx
         self._current_out_idx = out_idx
-        self._current_mon_idx = mon_idx
         try:
             self.dsp = RealTimeDSPChain(self.config.sample_rate)
             self.dsp.update_parameters(self.config.current_params)
@@ -3368,7 +3236,6 @@ class AudioEngineManager:
             latency = STABILITY_LATENCY_S if self.config.stability_buffer else "low"
             mon_info = sd.query_devices(mon_idx)
             mon_ch = min(2, max(1, mon_info["max_output_channels"]))
-            self._current_mon_idx = mon_idx
             self.monitor_ring.reset()
             self._monitor_gain = 0.0  # the new stream fades in (no monitor callback runs here: the old stream is closed)
             self.monitor_stream = sd.OutputStream(
