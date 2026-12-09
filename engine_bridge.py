@@ -475,7 +475,10 @@ class EngineBridge(QObject):
         if self.engine and self.engine.is_running:
             if role == "monitor":
                 if self.config.hear_myself:
-                    self.engine.start_monitor(device_index)
+                    # through the same checks as switching Hear Myself on: picking the cable, or headphones that
+                    # will not open, closed the old headphone stream and left the player hearing nothing, unexplained
+                    self.engine.stop_monitor()
+                    self._check_monitor()
             else:
                 in_idx, out_idx = self._selected["input"], self._selected["output"]
                 if in_idx is not None and out_idx is not None:

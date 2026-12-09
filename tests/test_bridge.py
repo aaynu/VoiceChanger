@@ -195,6 +195,25 @@ def test_hear_myself_on_the_cable_is_refused(bridge):
     bridge.call("toggle_engine")
 
 
+def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_sd):
+    """Picking the cable or headphones that will not open, while Hear Myself plays, used to go silent with no word."""
+    bridge.call("set_flag", "hear_myself", True)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    bridge.call("select_device", "monitor", 2)  # the cable itself
+    bridge.wait("notify", where=lambda n: n["title"] == "Hear Myself needs another device")
+    assert bridge.obj.engine.monitor_stream is None
+    fake_sd.fail_open = "Device in use"
+    bridge.call("select_device", "monitor", 4)  # headphones that refuse to open
+    bridge.wait("notify", where=lambda n: n["title"] == "Couldn't open monitor")
+    fake_sd.fail_open = ""
+    bridge.call("select_device", "monitor", 4)
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    assert bridge.obj.engine.monitor_stream.kwargs["device"] == 4
+    bridge.call("toggle_engine")
+
+
 def test_switching_hear_myself_off_lets_the_fade_out_play(bridge):
     """The headphone stream used to close the moment Hear Myself went off, before its callback could fade the voice
     out: the player heard it cut off mid-word. It now closes once the fade has played."""
