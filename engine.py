@@ -536,6 +536,7 @@ class CubicPeriodLockedPitchShifter:
     - Sub-sample parabolic cross-correlation refinement locks phase to < 0.05 sample error during crossfades.
     - Stochastic LCG splice boundary hysteresis prevents periodic grain-rate modulation on sustained vowels.
     - Processes in pieces of at most 256 samples so large blocks (up to MAX_BLOCK_SIZE = 2048) never drift out of bounds.
+    - Shifts by exactly the slider's amount: no LFO and no level-driven pitch bend of its own (see _shift_piece).
     """
 
     CAPACITY = 8192
@@ -870,6 +871,9 @@ class PsychoacousticFormantAndGlottalEngine:
       the piriform fossa and lip radiation above 3.6 kHz so head size always sounds naturally human.
     - Glottal Open-Quotient (OQ) shaping models female H1-H2 fundamental softness and aspiration air sheen,
       or male glottal closure density + phase-coherent sub-glottal chest resonance (70-145 Hz).
+    - The correction is the shifted voice's envelope (21 ms window, peak-dilated, 64-quefrency lifter) warped back,
+      level-neutral by energy, smoothed by two one-pole stages, held through pauses, and applied as a 200-tap
+      minimum-phase FIR crossfaded across each piece.
     """
 
     N_FFT = 512       # the filter's FFT convolution (the piece plus at least 256 samples of history)
@@ -1420,10 +1424,10 @@ class ONNXVoiceStreamer:
     Includes a 6-stage Bio-Acoustic Conditioning & Phase-Locked WSOLA Streaming Engine:
       1. 80 ms Causal Historical Context Window (zero added latency, eliminates HuBERT/HiFi-GAN edge truncation)
       2. C1-Continuous Phase-Locked WSOLA Splice Alignment (eliminates 6.25 Hz SineGen phase-reset comb notches)
-      3. Schmitt-Trigger Coarse Pitch Hysteresis + Physiological Jitter & Prosodic Inflection
+      3. Schmitt-Trigger Coarse Pitch Hysteresis + irregular micro-jitter & pitch-range expansion (no fixed-rate LFOs)
       4. Linear 100 Hz HuBERT Interpolation + Pre-HuBERT Vocal-Tract Pre-Conditioning
       5. Delay-Aligned Unvoiced Sibilant & Plosive High-Band Transient Bypass (fixes 16 kHz Nyquist lisp)
-      6. Pitch-Synchronous Glottal Chink Aspiration Air + Shimmer + Lombard Dynamic Spectral Tilt
+      6. Pitch-Synchronous Glottal Chink Aspiration Air + Lombard Dynamic Spectral Tilt
     """
 
     HOP_SAMPLES = 7680       # 160 ms @ 48kHz (2560 @ 16kHz = 8 HuBERT frames)
@@ -1588,7 +1592,7 @@ class ONNXVoiceStreamer:
 
     def _humanize_f0_and_coarse(self, nsff0: np.ndarray, chunk_rms: float) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Applies physiological laryngeal micro-jitter, prosodic pitch-range expansion,
+        Applies irregular micro-jitter, pitch-range expansion around the speaker's running mean,
         and Schmitt-trigger hysteresis on coarse mel pitch bins (1..255).
         """
         f0 = nsff0.ravel().copy()
@@ -1908,7 +1912,7 @@ class ONNXVoiceStreamer:
                     stop.wait(0.005)
                     continue
 
-                # Humanize F0 (micro-jitter, prosodic inflection) & apply Schmitt-trigger coarse hysteresis
+                # Humanize F0 (micro-jitter, pitch-range expansion) & apply Schmitt-trigger coarse hysteresis
                 t_convert = time.perf_counter()
                 nsff0_h, pitch_h = self._humanize_f0_and_coarse(nsff0, chunk_rms)
 
@@ -1922,7 +1926,7 @@ class ONNXVoiceStreamer:
                 if stop.is_set():
                     break
 
-                # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, shimmer, spectral tilt)
+                # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, spectral tilt)
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
                 self.convert_ms = (time.perf_counter() - t_convert) * 1000.0
                 if self._feed_generation != seen_generation:
