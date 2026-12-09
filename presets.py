@@ -25,6 +25,7 @@ LIBRARY_FORMAT = "v-comms-presets"        # the file the app keeps next to the p
 FORMAT_VERSION = 1
 LIBRARY_FILENAME = "custom_presets.json"  # lives in the same folder as the auto-loaded profile
 MAX_IMPORT_BYTES = 64 * 1024
+LIBRARY_MAX_BYTES = 512 * 1024            # the library file (30 presets take about 15 KB)
 PARAM_FIELDS = tuple(f.name for f in fields(eng.VoiceParameters) if f.name != "name")
 
 
@@ -101,6 +102,25 @@ def export_text(name: str, params: eng.VoiceParameters) -> str:
     )
 
 
+def write_export(path: Path, name: str, params: eng.VoiceParameters) -> None:
+    """
+    Writes an exported preset atomically, like the library: a temp file next to the target, then swapped in. Exporting
+    over an older copy (the same file sent to a friend again) used to truncate it first, so a full disk or a locked
+    file left a half-written preset behind. Raises OSError.
+    """
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(export_text(name, params), encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def parse_preset_bytes(raw: bytes) -> Tuple[str, eng.VoiceParameters]:
     """Validates and cleans an exported preset. Raises PresetError with a readable reason."""
     if len(raw) > MAX_IMPORT_BYTES:
@@ -154,10 +174,13 @@ class PresetLibrary:
         if not self.path.is_file():
             return
         try:
-            raw = self.path.read_bytes()
-            if len(raw) > 512 * 1024:
+            # never more than the limit (+1 to tell it was over): a damaged multi-gigabyte file was read whole first,
+            # and a MemoryError there is not one of the errors below, so it ended the app at start-up
+            with open(self.path, "rb") as f:
+                raw = f.read(LIBRARY_MAX_BYTES + 1)
+            if len(raw) > LIBRARY_MAX_BYTES:
                 raise PresetError("the preset file is too large")
-            data = json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8-sig"))  # a library tidied up in Notepad starts with a BOM
             if not isinstance(data, dict) or data.get("format") != LIBRARY_FORMAT or data.get("version") != FORMAT_VERSION:
                 raise PresetError("the preset file has an unknown format")
             entries = data.get("presets", [])

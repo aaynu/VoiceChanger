@@ -312,6 +312,59 @@ def test_damaged_library_is_reported_not_overwritten(tmp_path, content):
     assert lib.load_error and lib.names() == []
 
 
+def test_export_over_an_older_copy_is_atomic(tmp_path, monkeypatch):
+    path = tmp_path / "mine.json"
+    pr.write_export(path, "Mine", eng.VoiceParameters(pitch_semitones=2.0))
+    old = path.read_text(encoding="utf-8")
+    assert pr.parse_preset_file(path)[0] == "Mine"
+
+    def fail(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(pr.os, "replace", fail)
+    with pytest.raises(OSError):
+        pr.write_export(path, "Mine", eng.VoiceParameters(pitch_semitones=5.0))
+    assert path.read_text(encoding="utf-8") == old  # the older copy is whole
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["mine.json"]  # and no temp file is left behind
+
+
+def test_an_oversized_library_is_never_read_whole(tmp_path, monkeypatch):
+    path = tmp_path / pr.LIBRARY_FILENAME
+    path.write_bytes(b" " * (3 * pr.LIBRARY_MAX_BYTES))
+    sizes = []
+    real_open = open
+
+    class Recorder:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+        def read(self, n=-1):
+            sizes.append(n)
+            return self.f.read(n)
+
+    monkeypatch.setattr(pr, "open", lambda *a, **k: Recorder(real_open(*a, **k)), raising=False)
+    lib = pr.PresetLibrary(path)
+    lib.load()
+    assert lib.load_error == "the preset file is too large" and lib.names() == []
+    assert sizes == [pr.LIBRARY_MAX_BYTES + 1]
+
+
+def test_library_saved_with_a_bom_still_loads(tmp_path):
+    """Notepad saves UTF-8 with a BOM; the profile and hotkeys.json already allow it, the library made every preset vanish."""
+    path = tmp_path / pr.LIBRARY_FILENAME
+    data = {"format": pr.LIBRARY_FORMAT, "version": 1, "presets": [{"name": "Mine", "params": {"pitch_semitones": 3}}]}
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(data).encode("utf-8"))
+    lib = pr.PresetLibrary(path)
+    lib.load()
+    assert lib.load_error == "" and lib.names() == ["Mine"] and lib.get("Mine").pitch_semitones == 3.0
+
+
 def test_library_skips_bad_entries(tmp_path):
     path = tmp_path / pr.LIBRARY_FILENAME
     entries = [{"name": "Good", "params": {"pitch_semitones": 2}}, {"name": "Omen", "params": {"pitch_semitones": 1}},

@@ -177,6 +177,31 @@ def test_engine_start_stop_and_device_switch(bridge, fake_sd, seed):
         assert any(s.kind == "output" for s in fake_sd.streams)  # Hear Myself opened the headphone stream
 
 
+def test_a_device_switch_shows_the_buffer_size_it_restarted_with(bridge, fake_sd):
+    """Switching the mic restarts the streams with the buffer size picked meanwhile; the Live page kept the old one."""
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running" and v["block_size"] == 256)
+    bridge.call("set_block_size", 512)
+    assert bridge.obj._engine_payload()["block_size"] == 256  # applies at the next start
+    bridge.call("select_device", "input", 5)
+    state = bridge.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "running")
+    assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["blocksize"] == 512
+    assert state["block_size"] == 512 and abs(state["block_ms"] - 512 / 48.0) < 1e-6
+    bridge.call("toggle_engine")
+
+
+def test_moving_the_cable_onto_the_hear_myself_headphones_is_explained(bridge, fake_sd):
+    bridge.call("select_device", "monitor", 4)
+    bridge.call("set_flag", "hear_myself", True)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    bridge.call("select_device", "output", 4)  # the headphones become the output: no second stream for them
+    bridge.wait("notify", where=lambda n: n["title"] == "Hear Myself needs another device")
+    assert bridge.obj.engine.monitor_stream is None
+    bridge.call("toggle_engine")
+
+
 def test_engine_open_failure_is_reported(bridge, fake_sd):
     fake_sd.fail_open = "Device unavailable"
     bridge.call("toggle_engine")
@@ -192,6 +217,25 @@ def test_hear_myself_on_the_cable_is_refused(bridge):
     bridge.call("set_flag", "hear_myself", True)
     bridge.wait("notify", where=lambda n: n["title"] == "Hear Myself needs another device")
     assert bridge.obj.engine.monitor_stream is None
+    bridge.call("toggle_engine")
+
+
+def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_sd):
+    """Picking the cable or headphones that will not open, while Hear Myself plays, used to go silent with no word."""
+    bridge.call("set_flag", "hear_myself", True)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    bridge.call("select_device", "monitor", 2)  # the cable itself
+    bridge.wait("notify", where=lambda n: n["title"] == "Hear Myself needs another device")
+    assert bridge.obj.engine.monitor_stream is None
+    fake_sd.fail_open = "Device in use"
+    bridge.call("select_device", "monitor", 4)  # headphones that refuse to open
+    bridge.wait("notify", where=lambda n: n["title"] == "Couldn't open monitor")
+    fake_sd.fail_open = ""
+    bridge.call("select_device", "monitor", 4)
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    assert bridge.obj.engine.monitor_stream.kwargs["device"] == 4
     bridge.call("toggle_engine")
 
 
@@ -315,11 +359,42 @@ def test_profile_save_and_load(bridge, isolated_home):
     assert data["output_device_name"].startswith("CABLE Input")
     bridge.call("apply_preset", "Female Cute (Airy)")
     bridge.call("load_profile", str(path))
-    bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
-    assert bridge.obj.config.active_preset == "Tactical Comms (Radio)"
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    assert bridge.obj.config.active_preset == "Tactical Comms (Radio)" and note["text"] == "profile.json"  # stopped
     path.write_text("{ broken")
     bridge.call("load_profile", str(path))
     bridge.wait("notify", where=lambda n: n["title"] == "Couldn't load the profile")
+
+
+def test_a_profile_that_turns_hear_myself_on_opens_the_headphones(bridge, isolated_home):
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    assert bridge.obj.engine.monitor_stream is None
+    path = isolated_home / "cwd" / "listen.json"
+    eng.save_profile(eng.AppConfig(hear_myself=True), path)
+    bridge.call("load_profile", str(path))
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    assert "apply when you restart the audio engine" in note["text"]  # the streams keep their devices until then
+    assert bridge.obj.config.hear_myself
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    eng.save_profile(eng.AppConfig(hear_myself=False), path)
+    bridge.call("load_profile", str(path))  # and one that turns it off closes them after the fade
+    assert pump(lambda: bridge.obj.engine.monitor_stream is None)
+    bridge.call("toggle_engine")
+
+
+def test_reset_closes_the_hear_myself_headphones(bridge):
+    bridge.call("set_flag", "hear_myself", True)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    monitor = bridge.obj.engine.monitor_stream
+    bridge.call("reset_all", False)
+    bridge.wait("notify", where=lambda n: n["title"] == "Settings reset")
+    assert not bridge.obj.config.hear_myself and not monitor.closed  # its next callback fades the voice out first
+    assert pump(lambda: monitor.closed and bridge.obj.engine.monitor_stream is None)
+    assert bridge.obj.engine.is_running  # the main streams keep going
+    bridge.call("toggle_engine")
 
 
 def test_startup_profile_is_autoloaded(isolated_home, fake_sd, qapp):
