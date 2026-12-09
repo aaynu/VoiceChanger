@@ -2451,6 +2451,7 @@ class RealTimeDSPChain:
     # ~85 ms of input at 48 kHz: a new band filter run over this from rest has settled (its slowest pole, the 20 Hz
     # high-pass, decays by e^-7 over it), so it starts in the state it would have had if it had been running all along
     BAND_HISTORY = 4096
+    HF_HISTORY = 8192  # > the pitch shifter's longest delay (~2000) + the largest block (2048)
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -2470,8 +2471,7 @@ class RealTimeDSPChain:
         self._drive_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._ring_mix_applied: float = 0.0    # ring-mod mix the last block ended on
         self._ring_hz: float = 50.0            # its carrier (kept while the effect fades out)
-        self._prev_sib_blend: float = 0.0      # last block's sibilant / plosive restore amounts (ramped from)
-        self._prev_plosive_blend: float = 0.0
+        self._prev_restore: float = 0.0        # last block's consonant restore amount (ramped from)
         self._onnx_applied: Optional[bool] = None  # the path (AI voice or preset effects) the last block ran
         self._path_fade_in = False                 # the last block faded its path out: fade the next one in
         self.band_zi = np.zeros((1, 2, 2), dtype=np.float32)
@@ -2500,7 +2500,10 @@ class RealTimeDSPChain:
         # Pre-allocated scratch buffers for audio callback
         self._work_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
         self._sib_buf = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
-        self._raw_buf = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        # The consonant band's recent history, so its restore can be read out as late as the pitch shifter's voice
+        self._hf_hist = np.zeros(self.HF_HISTORY, dtype=np.float32)
+        self._hf_hist_pos: int = 0
+        self._hf_aligned = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_a = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_b = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._time_steps = np.arange(MAX_BLOCK_SIZE, dtype=np.float32) / float(sample_rate)
@@ -2743,6 +2746,7 @@ class RealTimeDSPChain:
         sib_2d = self._sib_buf[:, :n]
         np.copyto(sib_2d[0], x)
         _sosfilt(self.sib_sos, sib_2d, self.sib_zi)
+        self._hf_hist_pos = self._history_append(self._hf_hist, self._hf_hist_pos, sib_2d[0])
         keep = 0.88 ** blocks_elapsed  # same time constant at every block size (see the gate above)
         self.slow_rms = keep * self.slow_rms + (1.0 - keep) * block_rms
 
@@ -2765,8 +2769,7 @@ class RealTimeDSPChain:
             self.human_shifter.record(x)  # (record, not process: a shift fading out must not reach the AI's input)
             self.formant_engine.record(x)
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
-            self._prev_sib_blend = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
-            self._prev_plosive_blend = 0.0
+            self._prev_restore = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
             if self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
@@ -2790,14 +2793,26 @@ class RealTimeDSPChain:
         # 4. Preset Character Effects (Automatically bypassed when ONNX AI Model is active)
         if not use_onnx:
             # Dual-Detector Consonant & Plosive Transient Guard (sib_2d and slow_rms were updated above):
-            raw_x = self._raw_buf[:n]
-            np.copyto(raw_x, x)
             np.multiply(sib_2d[0], sib_2d[0], out=scratch_a)
             sib_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
             sib_ratio = min(1.0, sib_rms / (block_rms + 1e-7))
             onset_crest = float(np.clip((block_rms / (self.slow_rms + 1e-5)) - 1.6, 0.0, 1.0))
             sibilant_blend = float(np.clip((sib_ratio - 0.32) * 1.45, 0.0, 0.70))
             plosive_blend = float(np.clip(onset_crest * 0.45, 0.0, 0.40))
+            restore = max(sibilant_blend, plosive_blend)
+            # The restore is read from the consonant band's history as late as the shifter's voice (its head delay at
+            # the block start, 10-38 ms), so the crisp edge lands on the consonant instead of before it: undelayed, every
+            # "s" and "t" arrived as a flam, a dry copy ahead of the shifted one
+            delay = int(self.human_shifter.delay_a) if abs(p.pitch_semitones) >= 0.05 else 0
+            hf_src = self._hf_aligned[:n]
+            start = (self._hf_hist_pos - n - delay) & (self.HF_HISTORY - 1)
+            stop = start + n
+            if stop <= self.HF_HISTORY:
+                np.copyto(hf_src, self._hf_hist[start:stop])
+            else:
+                first = self.HF_HISTORY - start
+                hf_src[:first] = self._hf_hist[start:]
+                hf_src[first:] = self._hf_hist[: stop - self.HF_HISTORY]
 
             # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter with Laryngeal Micro-Drift
             # Called even at 0 semitones (it then only records the input): a delay line left unfed while a pitch-0
@@ -2807,12 +2822,13 @@ class RealTimeDSPChain:
             # 4b. Minimum-Phase Cepstral Formant, Piriform Anchor & Glottal OQ Engine
             self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)  # same: keeps its window current
 
-            # Restore crisp natural sibilants and plosive attacks during unvoiced phonemes
-            # (ramped from the previous block's amounts: a blend that jumps at the block edge is a gain step, a click)
-            self._blend_ramped(x, sib_2d[0], self._prev_sib_blend, sibilant_blend, 0.55, scratch_a, scratch_b)
-            self._prev_sib_blend = sibilant_blend
-            self._blend_ramped(x, raw_x, self._prev_plosive_blend, plosive_blend, 1.0, scratch_a, scratch_b)
-            self._prev_plosive_blend = plosive_blend
+            # Restore crisp natural sibilants and plosive attacks (ramped from the previous block's amount: a blend that
+            # jumps at the block edge is a gain step, a click). Only the band above 4.2 kHz is restored, for onsets
+            # too: the onset guard used to crossfade up to 40% of the whole unshifted input in at every syllable start
+            # (14% of speech blocks, measured), so the player's real voice, at its real pitch, was heard as a ghost
+            # under each word's attack. Above 4.2 kHz there is the consonant's crispness but little of the voice.
+            self._blend_ramped(x, hf_src, self._prev_restore, restore, 0.55, scratch_a, scratch_b)
+            self._prev_restore = restore
 
             # 4c. Phase-Continuous Ring Modulator (In-place algebraic blend)
             # (the mix ramps from the last block's amount, so switching to or from a ring-mod preset fades the
