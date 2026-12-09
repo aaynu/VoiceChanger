@@ -77,7 +77,7 @@ class SettingsView(PageBase):
             "Uses less memory and CPU: slower meters, no fades or Mica, memory handed back while the window is hidden.",
             self.liteSwitch,
         )
-        self.stabilityRow = self.performanceCard.add_row(
+        self.performanceCard.add_row(
             FluentIcon.SPEED_HIGH,
             "Stability buffer",
             "Rides out longer stalls without a hole in your voice, for roughly 40 ms more delay. Applies at the next start.",

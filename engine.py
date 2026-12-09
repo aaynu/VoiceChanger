@@ -254,7 +254,6 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         output_gain_db=4.6,
     ),
 }
-HOTKEY_PRESET_COUNT = 4  # the first four presets have Ctrl+Alt+F1..F4; the rest are picked from the window
 
 
 @dataclass

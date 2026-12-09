@@ -515,7 +515,6 @@ def test_preset_table_is_consistent():
         for key, (lo, hi) in eng.PARAM_RANGES.items():
             assert lo <= getattr(p, key) <= hi, (name, key)
     assert set(eng.PARAM_RANGES) == {k for k in asdict(eng.VoiceParameters()) if k != "name"}
-    assert eng.HOTKEY_PRESET_COUNT == 4
     copy = eng.preset_parameters("Deep Shadow (Omen)")
     copy.pitch_semitones = 99
     assert eng.TACTICAL_PRESETS["Deep Shadow (Omen)"].pitch_semitones != 99
