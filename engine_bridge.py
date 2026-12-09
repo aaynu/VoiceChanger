@@ -830,7 +830,7 @@ class EngineBridge(QObject):
 
     def _write_export(self, name: str, params: eng.VoiceParameters, path: str) -> None:
         try:
-            Path(path).write_text(pr.export_text(name, params), encoding="utf-8")
+            pr.write_export(Path(path), name, params)
         except OSError as exc:
             self._notify("error", "Couldn't export the preset", f"{Path(path).name} could not be written ({exc.strerror or exc}).")
             return

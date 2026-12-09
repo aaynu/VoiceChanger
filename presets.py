@@ -101,6 +101,25 @@ def export_text(name: str, params: eng.VoiceParameters) -> str:
     )
 
 
+def write_export(path: Path, name: str, params: eng.VoiceParameters) -> None:
+    """
+    Writes an exported preset atomically, like the library: a temp file next to the target, then swapped in. Exporting
+    over an older copy (the same file sent to a friend again) used to truncate it first, so a full disk or a locked
+    file left a half-written preset behind. Raises OSError.
+    """
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(export_text(name, params), encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def parse_preset_bytes(raw: bytes) -> Tuple[str, eng.VoiceParameters]:
     """Validates and cleans an exported preset. Raises PresetError with a readable reason."""
     if len(raw) > MAX_IMPORT_BYTES:
