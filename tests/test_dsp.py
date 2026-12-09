@@ -599,27 +599,77 @@ def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_period_locked_shifter_splice_search_matches_direct_correlation(seed):
-    """The splice search's FFT correlation (now written into scratch arrays) must pick the same target delay as a
-    plain normalised cross-correlation computed directly."""
+    """The splice search's FFT correlation must pick the same jump as a plain normalised cross-correlation of what
+    head A is about to read against every candidate the other head could read instead, and the waveform there must
+    really match: the two directions' mappings were once swapped, so every splice landed at a random phase."""
     rng = np.random.default_rng(seed)
     ps = eng.CubicPeriodLockedPitchShifter(SR)
     ps.buffer[:] = (0.2 * np.sin(2 * np.pi * rng.uniform(60, 180) * np.arange(ps.CAPACITY) / SR)
                     + 0.02 * rng.standard_normal(ps.CAPACITY)).astype(np.float32)
-    ps.delay_a = float(rng.uniform(500, 1700))
     w = int(rng.integers(0, ps.CAPACITY))
-    for direction in (-1, 1):
+
+    def window(start):
+        return ps.buffer[(start + np.arange(ps.REF_LEN)) & ps.MASK].astype(np.float64)
+
+    for direction, delay in ((-1, float(rng.uniform(1400, 1840))), (1, float(rng.uniform(430, 600)))):
+        ps.delay_a = delay
         got = ps._find_period_locked_delay(w, direction)
         ref_start = int(w - ps.delay_a)
-        ref = ps.buffer[(ref_start + np.arange(ps.REF_LEN)) & ps.MASK].astype(np.float64)
-        cand_start = int(w - ps.delay_a - direction * ps.MAX_JUMP)
-        cand = ps.buffer[(cand_start + np.arange(ps.SPAN)) & ps.MASK].astype(np.float64)
-        lags = ps.MAX_JUMP - ps.MIN_JUMP + 1
-        corr = np.array([ref @ cand[k : k + ps.REF_LEN] for k in range(lags)])
-        energy = np.array([cand[k : k + ps.REF_LEN] @ cand[k : k + ps.REF_LEN] for k in range(lags)])
-        best = int(np.argmax(corr / np.sqrt(np.maximum(energy, 1e-8))))
-        jump = (ps.MAX_JUMP - best) if direction == -1 else (ps.MIN_JUMP + best)
-        want = float(np.clip(ps.delay_a + direction * jump, 420.0, 1850.0))
+        ref = window(ref_start)
+        jumps = np.arange(ps.MIN_JUMP, ps.MAX_JUMP + 1)
+        # -1: a shorter delay, so the other head reads later in the buffer; +1: a longer one, earlier
+        cands = [window(ref_start - direction * j) for j in jumps]
+        score = [ref @ c / np.sqrt(max(c @ c, 1e-8)) for c in cands]
+        best = int(np.argmax(score))
+        want = float(np.clip(delay + direction * jumps[best], 420.0, 1850.0))
         assert abs(got - want) <= 1.0 + 1e-6  # the parabolic refinement moves it by at most half a sample either way
+        match = window(int(w - got))
+        assert ref @ match / np.sqrt(ref @ ref * (match @ match)) > 0.9  # the heads are in phase at the splice
+        assert ps._splice_corr > 0.9
+
+
+def test_period_locked_shifter_splices_stay_in_phase_on_a_voice():
+    """Through the whole shifter, up and down, every splice of a steady voiced sound joins the two heads in phase."""
+    t = np.arange(SR * 2) / SR
+    voice = sum(np.sin(2 * np.pi * 131.0 * k * t) / k for k in range(1, 30)).astype(np.float32) * 0.1
+    for semitones in (-7.0, -4.2, 3.0, 8.0, 12.0):
+        ps = eng.CubicPeriodLockedPitchShifter(SR)
+        corrs = []
+        orig = ps._find_period_locked_delay
+
+        def spy(w, search_dir, orig=orig, ps=ps):
+            d = orig(w, search_dir)
+            corrs.append(ps._splice_corr)
+            return d
+
+        ps._find_period_locked_delay = spy
+        y = voice.copy()
+        for i in range(0, len(y), 256):
+            ps.process_into(y[i : i + 256], semitones, 0.05)
+        assert len(corrs) > 5, semitones
+        settled = corrs[2:]  # the first splices can come while the delay line still holds the silence before the voice
+        assert min(settled) > 0.95, (semitones, min(settled))
+        assert np.all(np.isfinite(y))
+
+
+def test_period_locked_shifter_heads_never_hit_the_delay_limits():
+    """Splices are scheduled on where head A will be when the crossfade ends, so the backstop clamp never bites (it
+    used to clamp the head by up to ~20 samples, a phase break, on most splices above +5 semitones)."""
+    rng = np.random.default_rng(3)
+    x = (0.1 * rng.standard_normal(SR * 2)).astype(np.float32)
+    for semitones in (-12.0, -5.0, 5.0, 8.0, 12.0):
+        for n in (128, 256, 512):
+            ps = eng.CubicPeriodLockedPitchShifter(SR)
+            clamps = []
+            orig = ps._safe_delay
+            ps._safe_delay = lambda d, orig=orig: (clamps.append(d) if not ps.DELAY_FLOOR < d < ps.DELAY_CEIL else None, orig(d))[1]
+            lo = hi = ps.delay_a
+            y = x.copy()
+            for i in range(0, len(y), n):
+                ps.process_into(y[i : i + n], semitones, 0.05)
+                lo, hi = min(lo, ps.delay_a), max(hi, ps.delay_a)
+            assert not clamps, (semitones, n, clamps[:3])
+            assert lo > 100 and hi < 2300, (semitones, n, lo, hi)
 
 
 def test_spsc_consumer_only_skips():

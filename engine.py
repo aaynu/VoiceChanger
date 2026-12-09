@@ -665,6 +665,8 @@ class CubicPeriodLockedPitchShifter:
     MIN_JUMP = 260    # ~185 Hz fundamental period @ 48 kHz
     MAX_JUMP = 1028   # ~46 Hz fundamental period @ 48 kHz
     SPAN = (MAX_JUMP - MIN_JUMP) + REF_LEN  # 1024 samples
+    DELAY_FLOOR = 64.0    # head delay limits (a backstop: see _safe_delay)
+    DELAY_CEIL = 4096.0
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -699,8 +701,10 @@ class CubicPeriodLockedPitchShifter:
         self._va = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._vb = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._gain_b = np.zeros(self.MAX_PIECE, dtype=np.float32)
-        self._ref_idx = np.arange(self.REF_LEN, dtype=np.intp)
-        self._span_idx = np.arange(self.SPAN, dtype=np.intp)
+        self._gain_a = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        self._xf_norm = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        self._splice_corr: float = 1.0  # how well the current crossfade's two heads match (1: in phase, 0: unrelated)
+        self._prosody: float = 0.0      # the stress inflection, in semitones, smoothed across pieces
         self._ref_pad = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_buf = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_sq = np.zeros(self.SPAN + 1, dtype=np.float32)
@@ -743,11 +747,17 @@ class CubicPeriodLockedPitchShifter:
             out[first:length] = self.buffer[: end - self.CAPACITY]
 
     def _find_period_locked_delay(self, w: int, search_dir: int) -> float:
+        """The delay for the other head, one pitch period (or a few) away from head A, at the jump whose waveform best
+        matches what head A is about to read, so the crossfade sums two copies in phase. ``search_dir`` -1 jumps to a
+        shorter delay (later in the buffer, pitch down), +1 to a longer one (earlier, pitch up)."""
         base_ref = int(w - self.delay_a)
         self._ref_pad.fill(0.0)
         self._read_slice(base_ref, self.REF_LEN, self._ref_pad)
 
-        cand_start = int(w - self.delay_a - search_dir * self.MAX_JUMP)
+        # Candidate k starts at base_ref + MIN_JUMP + k (forward jumps) or base_ref - MAX_JUMP + k (backward jumps).
+        # (The two mappings used to be swapped, and the forward window started MAX_JUMP ahead: every splice landed at
+        # a random phase, correlation ~0 measured, so each crossfade summed two misaligned copies of the voice.)
+        cand_start = base_ref + self.MIN_JUMP if search_dir == -1 else base_ref - self.MAX_JUMP
         self._read_slice(cand_start, self.SPAN, self._cand_buf)
 
         spec_r = _rfft_into(self._ref_pad, self._spec_r)
@@ -772,11 +782,15 @@ class CubicPeriodLockedPitchShifter:
             denom = l_val - 2.0 * m_val + r_val
             if abs(denom) > 1e-9:
                 sub_shift = float(np.clip(0.5 * (l_val - r_val) / denom, -0.5, 0.5))
+        ref_energy = float(np.dot(self._ref_pad[: self.REF_LEN], self._ref_pad[: self.REF_LEN]))
+        self._splice_corr = float(norm_corr[best_i]) / math.sqrt(ref_energy) if ref_energy > 1e-8 else 0.0
 
         best_offset = float(best_i) + sub_shift
-        jump = (float(self.MAX_JUMP) - best_offset) if search_dir == -1 else (float(self.MIN_JUMP) + best_offset)
-        target = float(self.delay_a + search_dir * jump)
-        return float(np.clip(target, 420.0, 1850.0))
+        if search_dir == -1:
+            target = self.delay_a - (float(self.MIN_JUMP) + best_offset)
+        else:
+            target = self.delay_a + (float(self.MAX_JUMP) - best_offset)
+        return float(min(max(target, 420.0), 1850.0))
 
     def _interp_cubic_head(
         self, w: int, n: int, delay_start: float, rate: float,
@@ -886,18 +900,27 @@ class CubicPeriodLockedPitchShifter:
         keep = 0.92 ** (n * 187.5 / self.sr)
         self.env_tracker = keep * self.env_tracker + (1.0 - keep) * max(block_rms, 0.005)
         stress_ratio = float(np.clip((block_rms - self.env_tracker) / (self.env_tracker + 0.01), -0.8, 1.2))
-        prosody_mod = stress_ratio * (0.12 if semitones > 0 else 0.06)
+        # Smoothed over ~25 ms: the raw per-block value jumped with every block's level (most of all on breath and
+        # fricative noise), so the pitch stepped up to 0.25 semitone every 5 ms, a rough, warbling edge on the voice.
+        # Stress is a syllable-scale inflection, so a short lag costs nothing.
+        glide = 1.0 - math.exp(-n / (0.025 * self.sr))
+        self._prosody += glide * (stress_ratio * (0.12 if semitones > 0 else 0.06) - self._prosody)
 
-        eff_semitones = semitones + laryngeal_drift + prosody_mod
+        eff_semitones = semitones + laryngeal_drift + self._prosody
         pitch_ratio = 2.0 ** (eff_semitones / 12.0)
         rate = 1.0 - pitch_ratio
 
         if self.xfade_pos >= self.XFADE_LEN:
-            if rate > 0.0 and self.delay_a > self.upper_bound:
+            # Splice on where head A will be once a crossfade started now has finished, not where it is now: it moves
+            # by rate * n per piece (150 samples at +8 semitones), so testing the current delay let it run past the
+            # bound and into the hard delay limits, which clamped it, a jump of up to ~20 samples (a phase break heard
+            # as a crackle) on most splices of the higher presets.
+            ahead = self.delay_a + rate * float(n + self.XFADE_LEN)
+            if rate > 0.0 and ahead > self.upper_bound:
                 self.delay_b = self._find_period_locked_delay(w, search_dir=-1)
                 self.xfade_pos = 0
                 self.upper_bound = 1700.0 + self._next_bound_jitter()
-            elif rate < 0.0 and self.delay_a < self.lower_bound:
+            elif rate < 0.0 and ahead < self.lower_bound:
                 self.delay_b = self._find_period_locked_delay(w, search_dir=1)
                 self.xfade_pos = 0
                 self.lower_bound = 500.0 + 0.5 * self._next_bound_jitter()
@@ -918,19 +941,46 @@ class CubicPeriodLockedPitchShifter:
             np.subtract(1.0, gain_b, out=gain_b)
             np.multiply(gain_b, 0.5, out=gain_b)
 
-            np.subtract(vb, va, out=vb)
-            np.multiply(gain_b, vb, out=vb)
-            np.add(va, vb, out=x)
+            r = self._splice_corr
+            if r >= 0.9:
+                # in phase (voiced speech): the plain raised-cosine crossfade keeps the level
+                np.subtract(vb, va, out=vb)
+                np.multiply(gain_b, vb, out=vb)
+                np.add(va, vb, out=x)
+            else:
+                # Weakly related heads (breath, fricatives, a voice changing pitch fast) partly cancel in a plain
+                # crossfade: two unrelated signals at half gain each dip 3 dB mid-splice, a flutter at the splice
+                # rate. Scale both gains so the expected level stays constant for this correlation.
+                gain_a = self._gain_a[:n]
+                norm = self._xf_norm[:n]
+                np.subtract(1.0, gain_b, out=gain_a)
+                np.multiply(gain_a, gain_b, out=norm)               # ga * gb
+                np.multiply(norm, 2.0 * max(r, 0.0), out=norm)      # 2 r ga gb
+                np.multiply(gain_a, gain_a, out=x)
+                np.add(norm, x, out=norm)
+                np.multiply(gain_b, gain_b, out=x)
+                np.add(norm, x, out=norm)                           # ga^2 + gb^2 + 2 r ga gb
+                np.sqrt(norm, out=norm)
+                np.divide(gain_a, norm, out=gain_a)
+                np.divide(gain_b, norm, out=gain_b)
+                np.multiply(va, gain_a, out=x)
+                np.multiply(vb, gain_b, out=vb)
+                np.add(x, vb, out=x)
 
             self.xfade_pos += n
             if self.xfade_pos >= self.XFADE_LEN:
-                self.delay_a = float(np.clip(next_db, 380.0, 1950.0))
+                self.delay_a = self._safe_delay(next_db)
             else:
-                self.delay_a = float(np.clip(next_da, 380.0, 1950.0))
-                self.delay_b = float(np.clip(next_db, 380.0, 1950.0))
+                self.delay_a = self._safe_delay(next_da)
+                self.delay_b = self._safe_delay(next_db)
         else:
             np.copyto(x, va)
-            self.delay_a = float(np.clip(next_da, 380.0, 1950.0))
+            self.delay_a = self._safe_delay(next_da)
+
+    def _safe_delay(self, d: float) -> float:
+        # Only a backstop (normal splicing keeps the heads between ~170 and ~2000 samples at any pitch): a head must
+        # stay behind the write position, and inside the delay line
+        return min(max(d, self.DELAY_FLOOR), self.DELAY_CEIL)
 
 
 class PsychoacousticFormantAndGlottalEngine:
