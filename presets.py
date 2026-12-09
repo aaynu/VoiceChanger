@@ -157,7 +157,7 @@ class PresetLibrary:
             raw = self.path.read_bytes()
             if len(raw) > 512 * 1024:
                 raise PresetError("the preset file is too large")
-            data = json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8-sig"))  # a library tidied up in Notepad starts with a BOM
             if not isinstance(data, dict) or data.get("format") != LIBRARY_FORMAT or data.get("version") != FORMAT_VERSION:
                 raise PresetError("the preset file has an unknown format")
             entries = data.get("presets", [])

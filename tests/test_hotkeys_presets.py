@@ -312,6 +312,16 @@ def test_damaged_library_is_reported_not_overwritten(tmp_path, content):
     assert lib.load_error and lib.names() == []
 
 
+def test_library_saved_with_a_bom_still_loads(tmp_path):
+    """Notepad saves UTF-8 with a BOM; the profile and hotkeys.json already allow it, the library made every preset vanish."""
+    path = tmp_path / pr.LIBRARY_FILENAME
+    data = {"format": pr.LIBRARY_FORMAT, "version": 1, "presets": [{"name": "Mine", "params": {"pitch_semitones": 3}}]}
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(data).encode("utf-8"))
+    lib = pr.PresetLibrary(path)
+    lib.load()
+    assert lib.load_error == "" and lib.names() == ["Mine"] and lib.get("Mine").pitch_semitones == 3.0
+
+
 def test_library_skips_bad_entries(tmp_path):
     path = tmp_path / pr.LIBRARY_FILENAME
     entries = [{"name": "Good", "params": {"pitch_semitones": 2}}, {"name": "Omen", "params": {"pitch_semitones": 1}},
