@@ -905,9 +905,9 @@ def test_pitch_and_formant_smoothing_do_not_depend_on_the_block_size():
                 smooth.append(fe.smooth_delta.copy())
         states[n] = (np.array(trk), np.array(smooth))
     assert np.allclose(states[128][0], states[256][0], rtol=1e-4)
-    # the first analyses see a half-empty window (different at each hop); compare once that start-up has died away
-    # (the envelope goes through two smoothers, so it takes a few 512-sample blocks longer to fade than through one)
-    assert np.allclose(states[128][1][7:], states[256][1][7:], atol=2e-3)
+    # the first analyses see a partly empty window (different at each hop); compare once that start-up has died away
+    # (the 1024-sample window takes two of these blocks to fill, and the envelope goes through two smoothers)
+    assert np.allclose(states[128][1][9:], states[256][1][9:], atol=2e-3)
 
 
 
@@ -1272,11 +1272,47 @@ def test_formant_engine_keeps_the_level_of_a_nearly_flat_setting():
 
 
 
+def test_formant_correction_moves_f1_back_after_a_big_shift():
+    """Resampling the voice up 8 semitones moves an /a/'s F1 from 700 to ~1110 Hz; with formants at 0 the correction
+    should put it back. Measured over 10.7 ms with a 0.5 ms lifter, the envelope smeared F1 and F2 into one hump
+    (the voice's harmonics are 1-2 analysis bins apart) and the correction won back only 5 dB of the 13 dB the shift
+    moved between the two bands. Over 21 ms, with a 1.33 ms lifter, it wins back 8."""
+    n = 256 * 100
+    k = np.arange(n)
+    voice = np.zeros(n)
+    for h in range(1, 82):  # 110 Hz, formants 700 / 1220 / 2600 Hz
+        f = 110.0 * h
+        env = sum(
+            a / np.sqrt((1 - (f / fc) ** 2) ** 2 + (f / (fc * q)) ** 2)
+            for fc, q, a in ((700, 8, 1.0), (1220, 10, 0.5), (2600, 12, 0.25))
+        )
+        voice += env / h * np.sin(2 * np.pi * f * k / SR + h * h)
+    x = (0.1 * voice / np.sqrt(np.mean(voice**2))).astype(np.float32)
+    shifter = eng.CubicPeriodLockedPitchShifter(SR)
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    shifted, corrected = x.copy(), x.copy()
+    for i in range(100):
+        blk = shifted[i * 256 : (i + 1) * 256]
+        shifter.process_into(blk, 8.0, 0.1)
+        out = blk.copy()
+        fe.process_into(out, 8.0, 0.0)
+        corrected[i * 256 : (i + 1) * 256] = out
+
+    def f1_over_shifted_f1(y):
+        y = y[256 * 40 :]
+        spec = np.abs(np.fft.rfft(y * np.hanning(len(y)))) ** 2
+        f = np.fft.rfftfreq(len(y), 1 / SR)
+        return 10 * np.log10(spec[(f >= 550) & (f < 850)].sum() / spec[(f >= 950) & (f < 1350)].sum())
+
+    assert f1_over_shifted_f1(shifted) < -5.0  # the shift did move F1 up
+    assert f1_over_shifted_f1(corrected) - f1_over_shifted_f1(shifted) > 6.5
+
+
 def test_formant_correction_keeps_every_voice_at_its_level():
     """The correction was held at 0 dB on average (in dB, over 190-4200 Hz), so its effect on loudness depended on the
     voice: a correction that lifts the formants and cuts the weak bins between them made one voice 3.5 dB louder and
-    another 0.5 dB quieter at +8 semitones. It now keeps each voice's energy (the chest resonance of the deep presets
-    is left out here: it adds to the voice on purpose)."""
+    another 0.5 dB quieter at +8 semitones. It now keeps each voice's energy, to within a dB for a voice with sparse
+    harmonics (the chest resonance of the deep presets is left out here: it adds to the voice on purpose)."""
     k = np.arange(256 * 60)
 
     def voice(f0, bumps):
@@ -1300,7 +1336,7 @@ def test_formant_correction_keeps_every_voice_at_its_level():
             for i in range(60):
                 fe.process_into(y[i * 256 : (i + 1) * 256], pitch, formant)
             gain_db = 20 * np.log10(np.sqrt(np.mean(y[-256 * 20 :] ** 2)) / np.sqrt(np.mean(x[-256 * 20 :] ** 2)))
-            assert abs(gain_db) < 0.75, (pitch, formant, gain_db)
+            assert abs(gain_db) < 1.0, (pitch, formant, gain_db)
 
 @pytest.mark.parametrize("name", list(eng.TACTICAL_PRESETS))
 def test_presets_keep_the_voice_level(name):

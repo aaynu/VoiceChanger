@@ -160,7 +160,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.07,
         drive_db=1.4,
-        output_gain_db=-1.2,
+        output_gain_db=-1.0,
     ),
     "Tactical Comms (Radio)": VoiceParameters(
         name="Tactical Comms (Radio)",
@@ -199,7 +199,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=0.0,
-        output_gain_db=3.3,
+        output_gain_db=2.7,
     ),
     "Female Natural (Clear)": VoiceParameters(
         name="Female Natural (Clear)",
@@ -212,7 +212,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=0.0,
-        output_gain_db=3.6,
+        output_gain_db=3.2,
     ),
     "Female Bright (Young)": VoiceParameters(
         name="Female Bright (Young)",
@@ -225,7 +225,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=0.0,
-        output_gain_db=4.2,
+        output_gain_db=3.6,
     ),
     "Female Husky (Low)": VoiceParameters(
         name="Female Husky (Low)",
@@ -238,7 +238,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.02,
         drive_db=0.8,
-        output_gain_db=2.0,
+        output_gain_db=1.3,
     ),
     "Female Cute (Airy)": VoiceParameters(
         name="Female Cute (Airy)",
@@ -251,7 +251,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.02,
         drive_db=0.0,
-        output_gain_db=5.2,
+        output_gain_db=4.6,
     ),
 }
 HOTKEY_PRESET_COUNT = 4  # the first four presets have Ctrl+Alt+F1..F4; the rest are picked from the window
@@ -880,25 +880,31 @@ class PsychoacousticFormantAndGlottalEngine:
       or male glottal closure density + phase-coherent sub-glottal chest resonance (70-145 Hz).
     """
 
-    N_FFT = 512
+    N_FFT = 512       # the filter's FFT convolution (the piece plus at least 256 samples of history)
     BINS = 257
-    # 0.75 ms quefrency cutoff @ 48 kHz: well below the shortest pitch period it meets (~2 ms, a 476 Hz voice), and fine
-    # enough to move F1 and F2 rather than only tilting the spectrum (0.50 ms left the formants ~1 dB further from
-    # their target, measured on synthetic /a/ /i/ /u/ vowels)
-    LIFTER_CUT = 36
-    FIR_TAPS = 128    # 2.67 ms causal minimum-phase impulse response (the finer envelope rings a little longer)
+    # The envelope is measured over 21 ms (two to four pitch periods of a voice) instead of the convolution's 10.7 ms.
+    # With one period or so in the window, the estimate swung with where the glottal pulses fell, and the shifted
+    # voice's harmonics were too close (1-2 bins of 94 Hz) to bridge without smearing F1 and F2 into one hump: the
+    # correction hardly moved the formants back (the resampled F1 of an /a/ stayed where it was at +8 semitones).
+    ANALYSIS_N = 1024
+    ANALYSIS_BINS = 513
+    DILATE = 4        # bins of 47 Hz either side: bridges the harmonics of voices up to ~375 Hz, as 2 of 94 Hz did
+    # 1.33 ms quefrency cutoff @ 48 kHz: fine enough to separate F1 from F2, still below the shortest pitch period it
+    # meets (~2 ms, a 500 Hz voice)
+    LIFTER_CUT = 64
+    FIR_TAPS = 200    # 4.2 ms causal minimum-phase impulse response (a finer envelope rings longer; < the 257 allowed)
     MAX_PIECE = 256
-    # The envelope is re-estimated every piece from a 10.7 ms window, so each estimate depends on where the glottal
-    # pulses fall in it: on a perfectly steady vowel the filter still moved ~1 dB every 5.3 ms, a random modulation at the
-    # piece rate that put noise 15-20 dB above the shifter's own between the voice's harmonics (a rough, gritty,
-    # "processed" texture). Two cascaded one-pole smoothers, 0.6 per 256-sample piece each, cut that noise by ~8 dB
-    # (mean over vowels, pitches and presets) for ~10 ms more lag on a vowel change (90% of a step in ~37 ms).
+    # The envelope is re-estimated every piece, so each estimate still depends a little on where the pulses fall: with
+    # one smoother the filter moved ~1 dB every 5.3 ms on a perfectly steady vowel, a random modulation at the piece rate
+    # that put noise 15-20 dB above the shifter's own between the voice's harmonics (a rough, gritty, "processed"
+    # texture). Two cascaded one-pole smoothers, 0.6 per 256-sample piece each, hold it to a third of that.
     SMOOTH_KEEP = 0.6
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
         self.mirror = ZeroRollMirrorBuffer(window_size=self.N_FFT)
-        self.win = np.hanning(self.N_FFT).astype(np.float32)
+        self.analysis = ZeroRollMirrorBuffer(window_size=self.ANALYSIS_N)
+        self.win = np.hanning(self.ANALYSIS_N).astype(np.float32)
         self.bin_idx = np.arange(self.BINS, dtype=np.float32)
         self.freqs_hz = self.bin_idx * (float(sample_rate) / float(self.N_FFT))
 
@@ -945,9 +951,11 @@ class PsychoacousticFormantAndGlottalEngine:
         self._chest_steps = np.arange(1, self.MAX_PIECE + 1, dtype=np.float32)
         self._chest_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
 
-        self._windowed = np.zeros(self.N_FFT, dtype=np.float32)
-        self._log_mag = np.zeros(self.BINS, dtype=np.float32)
-        self._peak_scratch = np.zeros(self.BINS, dtype=np.float32)
+        self._windowed = np.zeros(self.ANALYSIS_N, dtype=np.float32)
+        self._a_spec = np.zeros(self.ANALYSIS_BINS, dtype=np.complex64)
+        self._a_cep = np.zeros(self.ANALYSIS_N, dtype=np.float32)
+        self._log_mag = np.zeros(self.ANALYSIS_BINS, dtype=np.float32)
+        self._peak_scratch = np.zeros(self.ANALYSIS_BINS, dtype=np.float32)
         self._warp_grid = np.zeros(self.BINS, dtype=np.float32)
         self._delta_log = np.zeros(self.BINS, dtype=np.float32)
         self._h_min = np.zeros(self.FIR_TAPS, dtype=np.float32)
@@ -968,7 +976,7 @@ class PsychoacousticFormantAndGlottalEngine:
         self._warp_i1 = np.zeros(self.BINS, dtype=np.intp)
         self._warp_frac = np.zeros(self.BINS, dtype=np.float32)
 
-    def _peak_dilate_log_mag(self, log_mag: np.ndarray, radius: int = 2) -> np.ndarray:
+    def _peak_dilate_log_mag(self, log_mag: np.ndarray, radius: int = DILATE) -> np.ndarray:
         out = self._peak_scratch
         np.copyto(out, log_mag)
         for r in range(1, radius + 1):
@@ -988,6 +996,7 @@ class PsychoacousticFormantAndGlottalEngine:
         """Keeps the analysis window current without touching ``x`` (while the AI voice uses the input). The preset
         path coming back fades the filter in from the plain voice, from a flat envelope."""
         self.mirror.push_and_get_view(x)
+        self.analysis.push_and_get_view(x)
         self._tract_on = False
         self._h_spec_now.fill(1.0)
         self.smooth_delta.fill(0.0)
@@ -997,6 +1006,7 @@ class PsychoacousticFormantAndGlottalEngine:
 
     def _process_piece(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float) -> None:
         frame = self.mirror.push_and_get_view(x)
+        a_frame = self.analysis.push_and_get_view(x)
         if abs(pitch_semitones) < 0.05 and abs(formant_semitones) < 0.05:
             if self._tract_on:
                 # switched off (both sliders at 0): one more piece fades the filter and the chest resonance out,
@@ -1009,17 +1019,17 @@ class PsychoacousticFormantAndGlottalEngine:
             return
 
         n = len(x)
-        np.multiply(frame, self.win, out=self._windowed)
-        spec = _rfft_into(self._windowed, self._spec)
+        np.multiply(a_frame, self.win, out=self._windowed)
+        spec = _rfft_into(self._windowed, self._a_spec)
         np.abs(spec, out=self._log_mag)
         np.add(self._log_mag, 1e-6, out=self._log_mag)
         np.log(self._log_mag, out=self._log_mag)
 
-        peak_log = self._peak_dilate_log_mag(self._log_mag, radius=2)
-        cep = _irfft_into(peak_log, self._cep)
-        cep[self.LIFTER_CUT : self.N_FFT - self.LIFTER_CUT + 1] = 0.0
-        env_sh = self._env_sh
-        np.copyto(env_sh, _rfft_into(cep, self._spec).real)
+        peak_log = self._peak_dilate_log_mag(self._log_mag)
+        cep = _irfft_into(peak_log, self._a_cep)
+        cep[self.LIFTER_CUT : self.ANALYSIS_N - self.LIFTER_CUT + 1] = 0.0
+        env_sh = self._env_sh  # the smooth envelope on the filter's 257-bin grid (every other bin of the 513)
+        np.copyto(env_sh, _rfft_into(cep, self._a_spec).real[:: self.ANALYSIS_N // self.N_FFT])
 
         retarget = pitch_semitones != self._last_pitch or formant_semitones != self._last_formant
         if retarget:
