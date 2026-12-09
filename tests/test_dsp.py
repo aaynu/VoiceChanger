@@ -237,8 +237,8 @@ def band_centroid(x, centre, sr=SR):
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_pitch_shifter_moves_the_pitch(seed):
-    """The shifter the presets use lands on the requested pitch (its laryngeal drift is a few cents, its splices are
-    in phase, so the energy centroid around the target sits on it) and stays bounded."""
+    """The shifter the presets use lands on the requested pitch (its splices are in phase, so the energy centroid
+    around the target sits on it) and stays bounded."""
     rng = np.random.default_rng(seed)
     semis = float(rng.choice([-1, 1]) * rng.uniform(2.0, 12.0))
     f = float(rng.uniform(150, 600))

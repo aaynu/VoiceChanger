@@ -529,7 +529,7 @@ class ZeroRollMirrorBuffer:
 
 class CubicPeriodLockedPitchShifter:
     """
-    4-Point Hermite Cubic Period-Locked WSOLA Pitch Shifter with Physiological Laryngeal Micro-Drift.
+    4-Point Hermite Cubic Period-Locked WSOLA Pitch Shifter.
     - 4-point Catmull-Rom / Hermite cubic spline interpolation via in-place Horner scheme eliminates
       linear-lerp high-frequency droop (-0.36 dB vs -1.60 dB at 9 kHz) and ultrasonic image aliasing.
     - Sub-sample parabolic cross-correlation refinement locks phase to < 0.05 sample error during crossfades.
@@ -561,8 +561,6 @@ class CubicPeriodLockedPitchShifter:
         self.delay_a: float = 1024.0
         self.delay_b: float = 1024.0
         self.xfade_pos: int = self.XFADE_LEN
-        self.lfo_phase1: float = 0.0
-        self.lfo_phase2: float = 0.0
         self.env_tracker: float = 0.02
         self.upper_bound: float = 1720.0
         self.lower_bound: float = 480.0
@@ -764,10 +762,10 @@ class CubicPeriodLockedPitchShifter:
     def _shift_piece(self, x: np.ndarray, w: int, semitones: float, block_rms: float) -> None:
         """Writes the shifted voice for the piece just recorded at ``w`` into ``x``."""
         n = len(x)
-        dt = float(n) / float(self.sr)
-        self.lfo_phase1 = (self.lfo_phase1 + 2.0 * math.pi * 4.7 * dt) % (2.0 * math.pi)
-        self.lfo_phase2 = (self.lfo_phase2 + 2.0 * math.pi * 1.9 * dt) % (2.0 * math.pi)
-        laryngeal_drift = 0.045 * math.sin(self.lfo_phase1) + 0.025 * math.cos(self.lfo_phase2)
+        # (There used to be a "laryngeal micro-drift" here as well: two sine LFOs, 4.7 and 1.9 Hz, adding up to +-7
+        # cents. The voice coming in is already a human one, with its own aperiodic micro-variation, which the shift
+        # keeps; a steady 4.7 Hz vibrato on top of it is a periodic wobble no speaking voice has, and it swept the
+        # upper harmonics back and forth, +-20 Hz at 5 kHz, a shimmer on every sustained vowel.)
 
         # tuned per 256-sample piece at 48 kHz; scaled to this piece's duration so a 128 buffer tracks equally fast
         keep = 0.92 ** (n * 187.5 / self.sr)
@@ -779,7 +777,7 @@ class CubicPeriodLockedPitchShifter:
         glide = 1.0 - math.exp(-n / (0.025 * self.sr))
         self._prosody += glide * (stress_ratio * (0.12 if semitones > 0 else 0.06) - self._prosody)
 
-        eff_semitones = semitones + laryngeal_drift + self._prosody
+        eff_semitones = semitones + self._prosody
         pitch_ratio = 2.0 ** (eff_semitones / 12.0)
         rate = 1.0 - pitch_ratio
 
@@ -2732,7 +2730,7 @@ class RealTimeDSPChain:
                 hf_src[:first] = self._hf_hist[start:]
                 hf_src[first:] = self._hf_hist[: stop - self.HF_HISTORY]
 
-            # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter with Laryngeal Micro-Drift
+            # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter
             # Called even at 0 semitones (it then only records the input): a delay line left unfed while a pitch-0
             # preset is on would replay ~170 ms of old speech when a pitched preset comes back
             self.human_shifter.process_into(x, p.pitch_semitones, block_rms)
