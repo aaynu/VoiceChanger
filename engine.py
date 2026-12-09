@@ -891,6 +891,7 @@ class PsychoacousticFormantAndGlottalEngine:
     # that put noise 15-20 dB above the shifter's own between the voice's harmonics (a rough, gritty, "processed"
     # texture). Two cascaded one-pole smoothers, 0.6 per 256-sample piece each, hold it to a third of that.
     SMOOTH_KEEP = 0.6
+    QUIET_MS = 1e-6  # mean square of a piece below which there is no voice to follow (-60 dBFS)
 
     @staticmethod
     def _cosine_bases(n_a: int, n_f: int, cut: int):
@@ -946,6 +947,7 @@ class PsychoacousticFormantAndGlottalEngine:
         # holds >= 256 samples of history, so the piece never wraps), crossfading from the last piece's filter to this
         # one's. No filter state is carried, so a new filter never meets state left by the old one.
         self._tract_on = False  # the last piece was filtered (False: the plain voice went out)
+        self._held = False      # the last piece held the correction (no voice in it)
         # row 0: the piece's frame, row 1: the new filter's taps, zero-padded; both go through one rfft call
         self._pair = np.zeros((2, self.N_FFT), dtype=np.float32)
         self._pair_spec = np.zeros((2, self.BINS), dtype=np.complex64)
@@ -1009,6 +1011,7 @@ class PsychoacousticFormantAndGlottalEngine:
         self.mirror.push_and_get_view(x)
         self.analysis.push_and_get_view(x)
         self._tract_on = False
+        self._held = False
         self._h_spec_now.fill(1.0)
         self.smooth_delta.fill(0.0)
         self._smooth_stage1.fill(0.0)
@@ -1025,12 +1028,25 @@ class PsychoacousticFormantAndGlottalEngine:
                 self._filter_piece(x, frame, False)
                 self._apply_chest(x, 0.0)
                 self._tract_on = False
+                self._held = False
                 self.smooth_delta.fill(0.0)
                 self._smooth_stage1.fill(0.0)
             return
 
         n = len(x)
         np.multiply(a_frame, self.win, out=self._windowed)
+        retarget = pitch_semitones != self._last_pitch or formant_semitones != self._last_formant
+        if self._tract_on and not retarget and float(np.dot(x, x)) < self.QUIET_MS * n:
+            # No voice in this piece (a pause, the gate closed): the envelope of the window's fading tail, then of
+            # silence or the room's hiss, is not the speaker's, and following it walked the correction back to flat
+            # within ~60 ms of every pause, so each word started uncorrected (5 dB off at its first piece) and took
+            # another ~60 ms to get its formants back. The last word's correction is held instead: the same speaker and
+            # preset, far closer than flat.
+            self._filter_piece(x, frame, True)
+            self._apply_chest(x, pitch_semitones)
+            self._held = True
+            return
+        resumed, self._held = self._held, False
         spec = _rfft_into(self._windowed, self._a_spec)
         np.abs(spec, out=self._log_mag)
         np.add(self._log_mag, 1e-6, out=self._log_mag)
@@ -1042,7 +1058,6 @@ class PsychoacousticFormantAndGlottalEngine:
         env_sh = self._env_sh
         np.dot(self._to_env, self._a_cep, out=env_sh)
 
-        retarget = pitch_semitones != self._last_pitch or formant_semitones != self._last_formant
         if retarget:
             self._last_pitch = pitch_semitones
             self._last_formant = formant_semitones
@@ -1096,6 +1111,12 @@ class PsychoacousticFormantAndGlottalEngine:
             # filter still changes smoothly, crossfaded across this piece by _filter_piece.
             np.copyto(s1, d)
             np.copyto(s2, d)
+        elif resumed:
+            # the first piece of a word after a pause: the first smoother starts from this word's own estimate, the
+            # second from the correction held through the pause (each word's onset is then ~0.3 dB closer to its
+            # formants over its first 64 ms than either starting point alone gives, whether its vowel is the last word's
+            # or another)
+            np.copyto(s1, d)
         np.subtract(d, s1, out=d)
         np.multiply(d, 1.0 - keep, out=d)
         np.add(s1, d, out=s1)

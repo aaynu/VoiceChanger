@@ -1023,6 +1023,28 @@ def test_formant_smoothing_does_not_depend_on_the_block_size():
 
 
 
+def test_formant_correction_is_held_through_a_pause():
+    """In a pause the engine followed the envelope of silence, which walked the correction back to flat within ~60 ms,
+    so every word started with its formants uncorrected. The last word's correction is held until the voice returns,
+    and a slider moved during the pause is still taken up at once."""
+    k = np.arange(int(0.4 * SR))
+    vowel = sum(np.sin(2 * np.pi * 150 * h * k / SR) * (1 + 3 * np.exp(-(((150 * h - 700) / 150) ** 2))) / h
+                for h in range(1, 40)).astype(np.float32) * 0.03
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    for i in range(0, len(vowel) - 255, 256):
+        fe.process_into(vowel[i : i + 256].copy(), 5.5, 2.4)
+    held = fe.smooth_delta.copy()
+    assert np.abs(held).max() > 0.3  # a real correction to hold
+    for _ in range(4):  # the 1024-sample analysis window still holds the word's tail
+        fe.process_into(np.zeros(256, np.float32), 5.5, 2.4)
+    tail = fe.smooth_delta.copy()
+    assert np.abs(tail - held).max() < 0.1
+    for _ in range(60):  # 320 ms of silence
+        fe.process_into(np.zeros(256, np.float32), 5.5, 2.4)
+    assert np.array_equal(fe.smooth_delta, tail)
+    fe.process_into(np.zeros(256, np.float32), -4.0, -2.0)  # new preset during the pause
+    assert not np.allclose(fe.smooth_delta, held)
+
 def test_formant_filter_holds_still_on_a_steady_vowel():
     """The vocal-tract filter is re-estimated every piece from a short window, so on a perfectly steady vowel it still
     moved with where the pitch pulses fell in that window: ~0.6 dB every 5.3 ms here, a random modulation at the piece
