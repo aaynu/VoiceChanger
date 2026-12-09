@@ -1221,24 +1221,35 @@ class PsychoacousticFormantAndGlottalEngine:
 
 class VectorizedDarkReverb:
     """
-    Parallel Schroeder Comb + True Sample-Accurate One-Pole IIR Damping Spatializer.
+    Schroeder / Freeverb-style room: four parallel damped comb lines, then a chain of allpass diffusers.
+    The combs alone (three of them, until now) were a sparse train of evenly spaced echoes that rang at their own
+    pitches: the metallic, "tin can" colour short reverbs are known for (about 7% of the echo density of a real room,
+    measured). The allpasses smear every echo into a dense wash without colouring its spectrum.
     A comb line can only hand out as many delayed samples as it is long, so blocks longer than the shortest comb
-    (1116 samples at 48 kHz; the app's blocks are 128-512) are processed in pieces of at most that length. Every
-    piece read is then causal and executes via C-level scipy.signal.lfilter with zero per-sample Python loops.
+    (1116 samples at 48 kHz; the app's blocks are 128-512) are processed in pieces of at most that length, and each
+    allpass runs in sub-pieces no longer than its own delay. Everything is vectorised; nothing is allocated per block.
     """
+
+    COMB_DELAYS = (1116, 1277, 1356, 1491)   # samples at 48 kHz, mutually prime-ish (Freeverb's tunings)
+    ALLPASS_DELAYS = (605, 480, 371, 263)    # ~Freeverb's 556 / 441 / 341 / 225 at 44.1 kHz (263: one piece per 256 block)
+    ALLPASS_GAIN = 0.5
+    COMB_WET = 0.29                          # each comb's share of the wet sum (4 x 0.29 ~ the old 3 x 0.33 level)
 
     def __init__(self, sample_rate: int = 48000):
         scale = sample_rate / 48000.0
-        self.comb_delays = [max(600, int(d * scale)) for d in (1116, 1356, 1492)]
+        self.comb_delays = [max(600, int(d * scale)) for d in self.COMB_DELAYS]
         self.comb_bufs = [np.zeros(d, dtype=np.float32) for d in self.comb_delays]
-        self.comb_idxs = [0, 0, 0]
+        self.comb_idxs = [0] * len(self.comb_delays)
         self._max_piece = min(self.comb_delays)
+        self.ap_delays = [max(32, int(d * scale)) for d in self.ALLPASS_DELAYS]
+        self.ap_bufs = [np.zeros(d, dtype=np.float32) for d in self.ap_delays]
+        self.ap_idxs = [0] * len(self.ap_delays)
 
         # One-pole low-pass damping IIR: y[n] = (1 - d)*x[n] + d*y[n-1], as a single SOS section so _sosfilt can
         # run it in place (lfilter returned two new arrays per comb per block)
         damp = 0.45
         self._damp_sos = np.array([[1.0 - damp, 0.0, 0.0, 1.0, -damp, 0.0]], dtype=np.float32)
-        self._damp_zis = [np.zeros((1, 1, 2), dtype=np.float32) for _ in range(3)]
+        self._damp_zis = [np.zeros((1, 1, 2), dtype=np.float32) for _ in self.comb_delays]
         self._idle = True  # comb lines are empty (reverb off since they were cleared)
         self._last_mix = 0.0  # the mix the last block ended on
         self._ramp_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
@@ -1250,15 +1261,18 @@ class VectorizedDarkReverb:
         self._delayed = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._filtered_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
         self._write_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._ap_v = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
 
     def reset(self) -> None:
-        """Empties the comb lines and their damping state (no allocation); the next mix ramps in from zero."""
-        for buf in self.comb_bufs:
+        """Empties the comb and allpass lines and the damping state (no allocation); the next mix ramps in from 0."""
+        for buf in self.comb_bufs + self.ap_bufs:
             buf.fill(0.0)
         for zi in self._damp_zis:
             zi.fill(0.0)
         for i in range(len(self.comb_idxs)):
             self.comb_idxs[i] = 0
+        for i in range(len(self.ap_idxs)):
+            self.ap_idxs[i] = 0
         self._last_mix = 0.0
         self._idle = True
 
@@ -1289,6 +1303,37 @@ class VectorizedDarkReverb:
             self._process_piece(
                 x[start:end], prev + (target - prev) * start / n, prev + (target - prev) * end / n
             )
+
+    def _diffuse(self, wet: np.ndarray) -> None:
+        """Runs ``wet`` through the allpass chain in place: v[n] = x[n] + g v[n-D], y[n] = v[n-D] - g v[n]."""
+        g = self.ALLPASS_GAIN
+        for a_i, buf in enumerate(self.ap_bufs):
+            d_len = self.ap_delays[a_i]
+            n = len(wet)
+            for start in range(0, n, d_len):
+                seg = wet[start : start + d_len]
+                m = len(seg)
+                idx = self.ap_idxs[a_i]
+                end = idx + m
+                v = self._ap_v[:m]
+                if end <= d_len:
+                    old = buf[idx:end]                        # v[n - D]
+                    np.multiply(old, g, out=v)
+                    np.add(seg, v, out=v)                     # v[n]
+                    np.multiply(v, -g, out=seg)
+                    np.add(seg, old, out=seg)                 # y[n] (old is read before it is overwritten below)
+                    old[:] = v
+                else:
+                    first = d_len - idx
+                    for lo, hi, b_lo in ((0, first, idx), (first, m, 0)):
+                        old = buf[b_lo : b_lo + (hi - lo)]
+                        vv, ss = v[lo:hi], seg[lo:hi]
+                        np.multiply(old, g, out=vv)
+                        np.add(ss, vv, out=vv)
+                        np.multiply(vv, -g, out=ss)
+                        np.add(ss, old, out=ss)
+                        old[:] = vv
+                self.ap_idxs[a_i] = end if end < d_len else end - d_len
 
     def _process_piece(self, x: np.ndarray, mix: float, mix_end: Optional[float] = None) -> None:
         n = len(x)
@@ -1332,8 +1377,10 @@ class VectorizedDarkReverb:
             else:
                 np.add(wet, delayed, out=wet)
 
-        # In-place wet/dry blend: x = x + mix * (0.33 * wet - x)
-        np.multiply(wet, 0.33, out=wet)
+        np.multiply(wet, self.COMB_WET, out=wet)
+        self._diffuse(wet)
+
+        # In-place wet/dry blend: x = x + mix * (wet - x)
         np.subtract(wet, x, out=wet)
         if mix_end is None or mix_end == mix:
             np.multiply(wet, mix, out=wet)

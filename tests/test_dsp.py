@@ -559,19 +559,24 @@ def test_fft_helpers_match_numpy():
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
-    """The comb damping runs in place through _sosfilt; it must be the same one-pole lfilter it replaced, and a
-    block must not allocate block-sized arrays (lfilter returned two per comb)."""
+    """The comb damping runs in place through _sosfilt; it must be the same one-pole lfilter it replaced, the allpass
+    diffusers must be true Schroeder allpasses (checked sample by sample), and a block must not allocate block-sized
+    arrays (lfilter returned two per comb)."""
     rng = np.random.default_rng(seed)
     n = int(rng.choice([128, 256, 512, 1024]))
     rv = eng.VectorizedDarkReverb(SR)
     rv.process_into(np.zeros(64, np.float32), 0.3)  # already on: the mix ramp at switch-on is tested separately
-    # reference: the original lfilter-damped Schroeder combs
+    # reference: lfilter-damped Schroeder combs, then the allpass chain one sample at a time
+    combs = len(rv.comb_delays)
     bufs = [np.zeros(d, np.float32) for d in rv.comb_delays]
-    idxs, zis = [0, 0, 0], [np.zeros(1, np.float32) for _ in range(3)]
+    idxs, zis = [0] * combs, [np.zeros(1, np.float32) for _ in range(combs)]
+    ap_bufs = [np.zeros(d, np.float64) for d in rv.ap_delays]
+    ap_idx = [0] * len(ap_bufs)
+    g = rv.ALLPASS_GAIN
     b, a = np.array([0.55], np.float32), np.array([1.0, -0.45], np.float32)
     for _ in range(12):
         x = (0.2 * rng.standard_normal(n)).astype(np.float32)
-        want, wet = x.copy(), np.zeros(n, np.float32)
+        want = x.copy()
         for start in range(0, n, rv._max_piece):
             piece = want[start : start + rv._max_piece]
             m = len(piece)
@@ -584,7 +589,15 @@ def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
                 buf[pos] = piece + np.float32(0.62) * filt.astype(np.float32)
                 idxs[c] = (idxs[c] + m) % d
                 wet_p += delayed
-            piece += 0.3 * (0.33 * wet_p - piece)
+            wet_p = wet_p.astype(np.float64) * rv.COMB_WET
+            for k, apb in enumerate(ap_bufs):
+                for i in range(m):
+                    old = apb[ap_idx[k]]
+                    v = wet_p[i] + g * old
+                    wet_p[i] = old - g * v
+                    apb[ap_idx[k]] = v
+                    ap_idx[k] = (ap_idx[k] + 1) % len(apb)
+            piece += (0.3 * (wet_p - piece)).astype(np.float32)
         got = x.copy()
         rv.process_into(got, 0.3)
         assert np.allclose(got, want, atol=1e-5)
