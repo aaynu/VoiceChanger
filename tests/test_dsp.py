@@ -1271,6 +1271,37 @@ def test_formant_engine_keeps_the_level_of_a_nearly_flat_setting():
     assert fe._h_min[0] > 0.5  # the main tap survives the taper
 
 
+
+def test_formant_correction_keeps_every_voice_at_its_level():
+    """The correction was held at 0 dB on average (in dB, over 190-4200 Hz), so its effect on loudness depended on the
+    voice: a correction that lifts the formants and cuts the weak bins between them made one voice 3.5 dB louder and
+    another 0.5 dB quieter at +8 semitones. It now keeps each voice's energy (the chest resonance of the deep presets
+    is left out here: it adds to the voice on purpose)."""
+    k = np.arange(256 * 60)
+
+    def voice(f0, bumps):
+        out = np.zeros(len(k))
+        for h in range(1, int(7000 / f0)):
+            f = f0 * h
+            out += (1 + sum(a * np.exp(-(((f - fc) / bw) ** 2)) for fc, bw, a in bumps)) / h * np.sin(
+                2 * np.pi * f * k / SR + h * h
+            )
+        return (0.1 * out / np.sqrt(np.mean(out**2))).astype(np.float32)
+
+    voices = [
+        voice(120.0, [(700, 150, 3), (1200, 200, 2)]),
+        voice(210.0, [(300, 100, 4), (2300, 250, 3)]),
+        voice(160.0, [(500, 120, 2), (1800, 200, 3), (2600, 250, 2)]),
+    ]
+    for pitch, formant in ((3.0, 1.2), (5.5, 2.4), (8.0, 3.3), (0.0, 0.3)):
+        for x in voices:
+            fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+            y = x.copy()
+            for i in range(60):
+                fe.process_into(y[i * 256 : (i + 1) * 256], pitch, formant)
+            gain_db = 20 * np.log10(np.sqrt(np.mean(y[-256 * 20 :] ** 2)) / np.sqrt(np.mean(x[-256 * 20 :] ** 2)))
+            assert abs(gain_db) < 0.75, (pitch, formant, gain_db)
+
 @pytest.mark.parametrize("name", list(eng.TACTICAL_PRESETS))
 def test_presets_keep_the_voice_level(name):
     """With that window the presets came out 6 to 22 dB below the voice (Radio's 11 dB drive never saturated, and the

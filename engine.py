@@ -160,7 +160,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.07,
         drive_db=1.4,
-        output_gain_db=1.5,
+        output_gain_db=-1.2,
     ),
     "Tactical Comms (Radio)": VoiceParameters(
         name="Tactical Comms (Radio)",
@@ -173,7 +173,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=11.0,
-        output_gain_db=-1.5,
+        output_gain_db=-2.0,
     ),
     "Cybernetic Agent (KAY/O)": VoiceParameters(
         name="Cybernetic Agent (KAY/O)",
@@ -186,7 +186,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.22,
         reverb_mix=0.06,
         drive_db=3.0,
-        output_gain_db=1.0,
+        output_gain_db=-0.2,
     ),
     "Pitch Clean (Up / Helium-Lite)": VoiceParameters(
         name="Pitch Clean (Up / Helium-Lite)",
@@ -199,7 +199,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=0.0,
-        output_gain_db=0.5,
+        output_gain_db=3.3,
     ),
     "Female Natural (Clear)": VoiceParameters(
         name="Female Natural (Clear)",
@@ -212,7 +212,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=0.0,
-        output_gain_db=1.0,
+        output_gain_db=3.6,
     ),
     "Female Bright (Young)": VoiceParameters(
         name="Female Bright (Young)",
@@ -225,7 +225,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=0.0,
-        output_gain_db=0.5,
+        output_gain_db=4.2,
     ),
     "Female Husky (Low)": VoiceParameters(
         name="Female Husky (Low)",
@@ -238,7 +238,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.02,
         drive_db=0.8,
-        output_gain_db=1.0,
+        output_gain_db=2.0,
     ),
     "Female Cute (Airy)": VoiceParameters(
         name="Female Cute (Airy)",
@@ -251,7 +251,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.02,
         drive_db=0.0,
-        output_gain_db=0.5,
+        output_gain_db=5.2,
     ),
 }
 HOTKEY_PRESET_COUNT = 4  # the first four presets have Ctrl+Alt+F1..F4; the rest are picked from the window
@@ -960,6 +960,8 @@ class PsychoacousticFormantAndGlottalEngine:
         self._env_sh = np.zeros(self.BINS, dtype=np.float32)
         self._env_target = np.zeros(self.BINS, dtype=np.float32)
         self._env_next = np.zeros(self.BINS, dtype=np.float32)
+        self._level_w = np.zeros(self.BINS, dtype=np.float32)  # the correction's loudness check (see _process_piece)
+        self._level_g = np.zeros(self.BINS, dtype=np.float32)
         self._h_full = np.zeros(self.N_FFT, dtype=np.float32)
         # the warp grid only changes with the sliders, so its interpolation indices and weights are made then
         self._warp_i0 = np.zeros(self.BINS, dtype=np.intp)
@@ -1019,7 +1021,8 @@ class PsychoacousticFormantAndGlottalEngine:
         env_sh = self._env_sh
         np.copyto(env_sh, _rfft_into(cep, self._spec).real)
 
-        if pitch_semitones != self._last_pitch or formant_semitones != self._last_formant:
+        retarget = pitch_semitones != self._last_pitch or formant_semitones != self._last_formant
+        if retarget:
             self._last_pitch = pitch_semitones
             self._last_formant = formant_semitones
             alpha = float(2.0 ** (pitch_semitones / 12.0))
@@ -1046,15 +1049,33 @@ class PsychoacousticFormantAndGlottalEngine:
         np.subtract(env_target, env_sh, out=self._delta_log)
         np.add(self._delta_log, self._cached_oq, out=self._delta_log)
 
-        mean_pass = float(np.add.reduce(self._delta_log[2:45])) / 43.0
-        np.subtract(self._delta_log, mean_pass, out=self._delta_log)
         np.minimum(self._delta_log, 3.0, out=self._delta_log)
         np.maximum(self._delta_log, -3.0, out=self._delta_log)
+        # Level: the correction must not change the voice's loudness, so it is scaled to leave the voice's energy where
+        # it was (each bin weighted by the voice's own envelope). Holding its average in dB at 0 over 190-4200 Hz instead
+        # let a correction that lifts the strong formants and cuts the weak bins between them raise the level, by more
+        # the better it follows the formants: up to ~4 dB depending on the preset and the vowel.
+        w, g = self._level_w, self._level_g
+        np.subtract(env_sh, float(env_sh.max()), out=w)
+        np.multiply(w, 2.0, out=w)
+        np.exp(w, out=w)                                  # the voice's power per bin (relative)
+        np.multiply(self._delta_log, 2.0, out=g)
+        np.exp(g, out=g)
+        np.multiply(g, w, out=g)                          # ... and through the correction
+        level = 0.5 * math.log(float(np.add.reduce(g)) / (float(np.add.reduce(w)) + 1e-30) + 1e-30)
+        np.subtract(self._delta_log, level, out=self._delta_log)
 
         # two-stage envelope smoothing (see SMOOTH_KEEP), tuned per 256-sample piece; scaled so a 128 buffer (one
         # analysis per 128) smooths the same: s1 += (1 - keep) * (delta - s1), then the same from s1 into smooth_delta
         keep = self.SMOOTH_KEEP ** (n * 187.5 / self.sr)
         s1, s2, d = self._smooth_stage1, self.smooth_delta, self._delta_log
+        if retarget:
+            # new sliders or preset: the correction is wanted for another warp from now on, not blended in over ~40 ms
+            # (the old one, made for the old shift, ran on the new voice meanwhile: a spectral tilt that raised the
+            # waveform's steepest moves by ~60% for a few periods after a switch from a deep preset to pitch 0). The
+            # filter still changes smoothly, crossfaded across this piece by _filter_piece.
+            np.copyto(s1, d)
+            np.copyto(s2, d)
         np.subtract(d, s1, out=d)
         np.multiply(d, 1.0 - keep, out=d)
         np.add(s1, d, out=s1)
