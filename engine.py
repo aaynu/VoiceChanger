@@ -2773,11 +2773,17 @@ class RealTimeDSPChain:
         # 4. Preset Character Effects (Automatically bypassed when ONNX AI Model is active)
         if not use_onnx:
             # Dual-Detector Consonant & Plosive Transient Guard (sib_2d and slow_rms were updated above):
-            sib_rms = math.sqrt(float(np.dot(sib_2d[0], sib_2d[0])) / n + 1e-12)
+            # (no epsilon inside this root: with one, digital silence read as 91% high band, a full sibilant restore,
+            # which every word after a pause then started from)
+            sib_rms = math.sqrt(float(np.dot(sib_2d[0], sib_2d[0])) / n)
             sib_ratio = min(1.0, sib_rms / (block_rms + 1e-7))
             onset_crest = min(max(block_rms / (self.slow_rms + 1e-5) - 1.6, 0.0), 1.0)
             sibilant_blend = min(max((sib_ratio - 0.32) * 1.45, 0.0), 0.70)
-            plosive_blend = min(onset_crest * 0.45, 0.40)
+            # A level jump is a plosive's burst only if it brings high band with it: 14% of speech blocks jumped, and
+            # nearly all were vowel onsets with almost nothing above 4.2 kHz (median 3.5% of the level). Those had 40%
+            # of the input's band crossfaded in anyway, the real voice's own harmonics at its real pitch, a faint
+            # mistuned edge on every syllable. Full restore from 15% high band (a /p/, /k/ or /t/ burst), none below 5%.
+            plosive_blend = min(onset_crest * 0.45, 0.40) * min(max((sib_ratio - 0.05) * 10.0, 0.0), 1.0)
             restore = max(sibilant_blend, plosive_blend)
             # The restore is read from the consonant band's history as late as the shifter's voice (its head delay at
             # the block start, 10-38 ms), so the crisp edge lands on the consonant instead of before it: undelayed, every

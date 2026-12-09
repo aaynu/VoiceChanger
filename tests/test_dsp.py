@@ -797,7 +797,8 @@ def test_consonant_restore_leaves_the_voice_body_alone_at_an_onset():
     the whole shifted voice to make room: at every onset the vowel's body below 3.5 kHz dropped by up to 2-3 dB for a
     block or several. Only the same band of the shifted voice may make way now."""
     t = np.arange(int(0.5 * SR)) / SR
-    vowel = sum(np.sin(2 * np.pi * 140 * k * t) / k for k in range(1, 20)).astype(np.float32) * 0.08
+    # bright enough above 4.2 kHz (~12% of the level) for its onset to count as a burst and get restored
+    vowel = sum(np.sin(2 * np.pi * 140 * k * t) / k ** 0.6 for k in range(1, 100)).astype(np.float32) * 0.03
     x = np.concatenate([np.zeros(int(0.2 * SR), np.float32), vowel])  # a loud onset after silence
     params = eng.preset_parameters("Female Natural (Clear)")
     outs, restores = [], []
@@ -806,9 +807,12 @@ def test_consonant_restore_leaves_the_voice_body_alone_at_an_onset():
         chain.update_parameters(params)
         if not restore_on:
             chain._blend_ramped = lambda *a, **k: None
-        y = np.concatenate([chain.process_block(x[s : s + 256].copy()).copy() for s in range(0, len(x) - 255, 256)])
-        outs.append(y)
-        restores.append(chain._prev_restore)
+        ys = []
+        for s in range(0, len(x) - 255, 256):
+            ys.append(chain.process_block(x[s : s + 256].copy()).copy())
+            restores.append(chain._prev_restore)
+        outs.append(np.concatenate(ys))
+    assert max(restores) > 0.1  # the restore did run
     lp = signal.butter(6, 3500, fs=SR, output="sos")
     on = int(0.2 * SR)
     a, b = (signal.sosfilt(lp, y)[on : on + int(0.12 * SR)] for y in outs)  # the vowel's first 120 ms
@@ -817,6 +821,27 @@ def test_consonant_restore_leaves_the_voice_body_alone_at_an_onset():
     voiced = eb > 0.01 * eb.max()  # (the shifted voice arrives ~20 ms after the onset)
     assert voiced.sum() > 10
     assert np.max(np.abs(10 * np.log10(ea[voiced] / eb[voiced]))) < 0.2
+
+def test_onset_restore_needs_a_burst_not_just_a_level_jump():
+    """Every syllable onset (14% of speech blocks) got 40% of the input's band above 4.2 kHz crossfaded in, though
+    nearly all were vowel onsets with almost nothing there: the real voice's own harmonics at its real pitch, a faint
+    mistuned edge. Only an onset that brings high band with it (a burst) is restored now."""
+    def max_restore(x):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(eng.preset_parameters("Female Natural (Clear)"))
+        amounts = []
+        for s in range(0, len(x) - 255, 256):
+            chain.process_block(x[s : s + 256].copy())
+            amounts.append(chain._prev_restore)
+        return max(amounts[len(silence) // 256 :])  # from the onset on
+    t = np.arange(int(0.3 * SR)) / SR
+    silence = np.zeros(int(0.2 * SR), np.float32)
+    dark_vowel = sum(np.sin(2 * np.pi * 140 * k * t) / k for k in range(1, 25)).astype(np.float32) * 0.08
+    assert max_restore(np.concatenate([silence, dark_vowel])) < 0.1  # was 0.4
+    rng = np.random.default_rng(3)
+    burst = signal.sosfilt(signal.butter(2, [1500, 6000], btype="bandpass", fs=SR, output="sos"),
+                           rng.standard_normal(int(0.015 * SR))).astype(np.float32) * 0.3  # a /k/-like burst
+    assert max_restore(np.concatenate([silence, burst, dark_vowel])) > 0.1
 
 def test_output_gain_change_ramps_over_one_block():
     """Switching preset (or moving the gain slider) can change the output gain by up to 24 dB: it is ramped over the
