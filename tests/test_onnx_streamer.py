@@ -438,3 +438,23 @@ def test_queued_voice_is_dropped_after_a_pause_in_feeding(onnx_models):
         assert streamer.error_count == 0
     finally:
         streamer.unload()
+
+
+def test_ai_pitch_track_has_no_fixed_rate_vibrato():
+    """The AI voice's pitch track got a steady 4.8 Hz + 1.9 Hz sine "tremor" added on top of the speaker's own pitch
+    movement: a periodic wobble no speaking voice has. Only the irregular micro-jitter may remain, so a perfectly
+    steady input pitch must come out without a spectral line at either rate."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    streamer.current_pitch_semitones = 0.0
+    track = []
+    for _ in range(200):  # 36 s of 10 ms frames
+        f0, _ = streamer._humanize_f0_and_coarse(np.full((1, 18), 200.0, np.float32), None, 0.03)
+        track.append(f0.ravel())
+    dev = np.log2(np.concatenate(track) / 200.0) * 12.0  # semitones
+    assert np.std(dev) < 0.1  # the jitter stays small (~0.05 st)
+    power = np.abs(np.fft.rfft(dev - dev.mean())) ** 2
+    freqs = np.fft.rfftfreq(len(dev), 0.010)
+    for rate in (4.8, 1.9):
+        k = int(np.argmin(np.abs(freqs - rate)))
+        assert power[k - 1 : k + 2].max() < 12.0 * np.median(power[(freqs > 0.5) & (freqs < 10.0)])
+

@@ -1478,9 +1478,6 @@ class ONNXVoiceStreamer:
         self._rnd_cache: Optional[np.ndarray] = None
 
         # Bio-acoustic & prosody trackers
-        self._lfo_p1: float = 0.0
-        self._lfo_p2: float = 0.0
-        self._shimmer_phase: float = 0.0
         self._ou_jitter_state: float = 0.0
         self._last_coarse_bin: int = 1
         self._mean_log_f0: float = float(np.log2(160.0))
@@ -1609,21 +1606,18 @@ class ONNXVoiceStreamer:
             stress_ratio = float(np.clip((chunk_rms - self._slow_chunk_rms) / (self._slow_chunk_rms + 0.01), -0.6, 1.0))
             stress_st = stress_ratio * (0.14 if self.current_pitch_semitones >= 0.0 else 0.07)
 
-            for i in range(n_frames):
-                if not voiced_mask[i]:
-                    continue
-                # Advance dual incommensurate laryngeal tremor LFOs (10 ms frame step)
-                self._lfo_p1 = (self._lfo_p1 + 2.0 * np.pi * 4.8 * 0.010) % (2.0 * np.pi)
-                self._lfo_p2 = (self._lfo_p2 + 2.0 * np.pi * 1.9 * 0.010) % (2.0 * np.pi)
-                tremor_st = 0.042 * np.sin(self._lfo_p1) + 0.024 * np.cos(self._lfo_p2)
-
-                # Ornstein-Uhlenbeck (AR(1)) cycle-to-cycle physiological jitter (~0.42% relative)
-                self._ou_jitter_state = 0.62 * self._ou_jitter_state + float(self._rng.normal(0.0, 0.045))
-                jitter_st = float(np.clip(self._ou_jitter_state, -0.14, 0.14))
-
-                log_dev = np.log2(max(float(f0[i]), 50.0)) - self._mean_log_f0
-                mod_st = (range_scale - 1.0) * 12.0 * log_dev + stress_st + tremor_st + jitter_st
-                f0[i] = float(np.clip(f0[i] * (2.0 ** (mod_st / 12.0)), self.F0_MIN_HZ, self.F0_MAX_HZ))
+            # Ornstein-Uhlenbeck (AR(1)) micro-jitter (~0.42% relative), advanced on voiced frames only: the pitch
+            # track is measured over 40 ms windows and median-filtered, which irons out the voice's own fast jitter.
+            # (Two sine LFOs, 4.8 and 1.9 Hz, used to add a steady "laryngeal tremor" on top. The track already
+            # carries the speaker's own slow pitch movement, tremor included, and a fixed-rate vibrato is a periodic
+            # wobble no speaking voice has: the same reasoning that took it out of the preset path's shifter.)
+            noise = self._rng.normal(0.0, 0.045, int(np.count_nonzero(voiced_mask)))
+            ou, _ = signal.lfilter([1.0], [1.0, -0.62], noise, zi=[0.62 * self._ou_jitter_state])
+            self._ou_jitter_state = float(ou[-1])
+            jitter_st = np.clip(ou, -0.14, 0.14)
+            log_dev = np.log2(np.maximum(voiced_f0, 50.0)) - self._mean_log_f0
+            mod_st = (range_scale - 1.0) * 12.0 * log_dev + stress_st + jitter_st
+            f0[voiced_mask] = np.clip(voiced_f0 * np.exp2(mod_st / 12.0), self.F0_MIN_HZ, self.F0_MAX_HZ)
 
         # 2. Schmitt-trigger hysteresis on coarse mel pitch bins (1..255) to prevent embedding chattering
         f0_mel = 1127.0 * np.log(1.0 + np.maximum(0.0, f0) / 700.0)
@@ -1745,8 +1739,7 @@ class ONNXVoiceStreamer:
         Post-vocoder acoustic conditioning on the 180 ms (8640-sample) chunk:
           1. Delay-aligned unvoiced sibilant (/s/, /sh/, /f/) & plosive (/p/, /t/, /k/) high-band bypass
           2. Pitch-synchronous glottal chink aspiration air (5.0 - 10.8 kHz modulated by glottal pulses)
-          3. Cycle-to-cycle physiological shimmer (~0.22 dB)
-          4. Lombard vocal-effort dynamic spectral tilt & smooth syllable envelope restoration
+          3. Lombard vocal-effort dynamic spectral tilt & smooth syllable envelope restoration
         """
         n = len(synth)
         pitch_flat = pitch_18.ravel()
@@ -1804,14 +1797,11 @@ class ONNXVoiceStreamer:
         voiced_env = 1.0 - np.clip(blend_env * 1.4, 0.0, 1.0)
         synth = synth + (air_gain * glot_rect * air_noise * voiced_env)
 
-        # 3. Physiological Sub-Band Shimmer (~0.22 dB / 2.5% micro-modulation)
-        t_vec = np.arange(n, dtype=np.float32) / float(self.sr)
-        shimmer_freq = 11.3
-        shimmer_mod = 1.0 + 0.024 * np.sin(2.0 * np.pi * shimmer_freq * t_vec + self._shimmer_phase)
-        self._shimmer_phase = float((self._shimmer_phase + 2.0 * np.pi * shimmer_freq * (n / float(self.sr))) % (2.0 * np.pi))
-        synth *= shimmer_mod
+        # (A steady 11.3 Hz, +-2.4% amplitude modulation used to be applied here as "shimmer". Real shimmer is
+        # cycle-to-cycle and irregular, and the synthesised voice follows the speaker's own level already; a fixed-rate
+        # tremolo is one more periodic pattern that makes a voice sound machine-made.)
 
-        # 4. Lombard Effort-Coupled Spectral Tilt & Smooth Dynamic Envelope Following
+        # 3. Lombard Effort-Coupled Spectral Tilt & Smooth Dynamic Envelope Following
         self._slow_chunk_rms = 0.90 * self._slow_chunk_rms + 0.10 * max(chunk_rms, 0.008)
         effort = float(np.clip((chunk_rms - self._slow_chunk_rms) / (self._slow_chunk_rms + 0.012), -0.8, 1.0))
         tilt_coeff = float(np.clip(-0.14 * effort, -0.16, 0.16))
@@ -1916,7 +1906,7 @@ class ONNXVoiceStreamer:
                     stop.wait(0.005)
                     continue
 
-                # Humanize F0 (laryngeal jitter, tremor, prosodic inflection) & apply Schmitt-trigger coarse hysteresis
+                # Humanize F0 (micro-jitter, prosodic inflection) & apply Schmitt-trigger coarse hysteresis
                 t_convert = time.perf_counter()
                 nsff0_h, pitch_h = self._humanize_f0_and_coarse(nsff0, pitch, chunk_rms)
 
