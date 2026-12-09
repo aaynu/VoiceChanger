@@ -2460,6 +2460,9 @@ class RealTimeDSPChain:
         sib_cut = min(0.90, max(0.05, 4200.0 / nyq))
         self.sib_sos = signal.butter(2, sib_cut, btype="highpass", output="sos").astype(np.float32)
         self.sib_zi = np.zeros((1, 1, 2), dtype=np.float32)
+        # the same band of the processed voice, the part of it the consonant restore crossfades away from
+        self.duck_zi = np.zeros((1, 1, 2), dtype=np.float32)
+        self._duck_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
 
         # Pre-allocated scratch buffers for audio callback
         self._work_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
@@ -2569,11 +2572,12 @@ class RealTimeDSPChain:
         self._compile_snapshot(params, pin=True)
 
     def _blend_ramped(
-        self, x: np.ndarray, src: np.ndarray, prev: float, new: float, duck: float,
+        self, x: np.ndarray, src: np.ndarray, prev: float, new: float, duck: float, x_band: np.ndarray,
         scratch_a: np.ndarray, scratch_b: np.ndarray,
     ) -> None:
-        """In place: x = x * (1 - duck * b) + src * b, with b ramping linearly from ``prev`` to ``new`` over the block
-        (ends exactly at ``new``). No allocation; skipped while both amounts are negligible."""
+        """In place: x = x - duck * b * x_band + src * b, with b ramping linearly from ``prev`` to ``new`` over the
+        block (ends exactly at ``new``): ``src`` crossfaded in over ``x_band``, the same band of x, and the rest of x
+        left alone. No allocation; skipped while both amounts are negligible."""
         if prev <= 0.01 and new <= 0.01:
             return
         n = len(x)
@@ -2581,10 +2585,10 @@ class RealTimeDSPChain:
         np.multiply(self._ramp_steps[:n], (new - prev) / n, out=b)
         np.add(b, prev, out=b)
         np.multiply(src, b, out=scratch_a)
-        np.multiply(b, -duck, out=b)
-        np.add(b, 1.0, out=b)
-        np.multiply(x, b, out=x)
         np.add(x, scratch_a, out=x)
+        np.multiply(b, -duck, out=b)
+        np.multiply(b, x_band, out=b)
+        np.add(x, b, out=x)
 
     @staticmethod
     def _history_append(hist: np.ndarray, pos: int, x: np.ndarray) -> int:
@@ -2734,6 +2738,7 @@ class RealTimeDSPChain:
             self.formant_engine.record(x)
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
             self._prev_restore = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
+            self.duck_zi.fill(0.0)
             if self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
@@ -2790,7 +2795,13 @@ class RealTimeDSPChain:
             # too: the onset guard used to crossfade up to 40% of the whole unshifted input in at every syllable start
             # (14% of speech blocks, measured), so the player's real voice, at its real pitch, was heard as a ghost
             # under each word's attack. Above 4.2 kHz there is the consonant's crispness but little of the voice.
-            self._blend_ramped(x, hf_src, self._prev_restore, restore, 0.55, scratch_a, scratch_b)
+            # Only the same band of the shifted voice makes way for it. The whole shifted voice used to be ducked by up
+            # to 38%: at every syllable onset (~10% of speech blocks) the vowel's body below 3.5 kHz dropped by up to
+            # 2-3 dB for a block or several while the slow level caught up, a dip on every attack.
+            x_band = self._duck_2d[:, :n]
+            np.copyto(x_band[0], x)
+            _sosfilt(self.sib_sos, x_band, self.duck_zi)  # (every block, so its state is current when a restore starts)
+            self._blend_ramped(x, hf_src, self._prev_restore, restore, 0.55, x_band[0], scratch_a, scratch_b)
             self._prev_restore = restore
 
             # 4c. Phase-Continuous Ring Modulator (In-place algebraic blend)

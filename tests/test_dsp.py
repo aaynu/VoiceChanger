@@ -726,22 +726,49 @@ def test_noise_gate_gain_ramps_instead_of_stepping(seed):
 @pytest.mark.parametrize("seed", SEEDS)
 def test_consonant_restore_blend_ramps_and_lands_on_the_new_amount(seed):
     """The sibilant / plosive restore mixes used to switch amount at the block edge. The ramped blend must follow
-    x * (1 - duck * b) + src * b exactly, with b going from the last block's amount to this one's."""
+    x - duck * b * x_band + src * b exactly, with b going from the last block's amount to this one's."""
     rng = np.random.default_rng(seed)
     chain = eng.RealTimeDSPChain(SR)
     n = int(rng.choice([64, 256, 1024]))
     x = rng.standard_normal(n).astype(np.float32)
     src = rng.standard_normal(n).astype(np.float32)
+    x_band = rng.standard_normal(n).astype(np.float32)
     prev, new, duck = float(rng.uniform(0, 0.7)), float(rng.uniform(0, 0.7)), float(rng.choice([0.55, 1.0]))
     b = prev + (new - prev) * np.arange(1, n + 1) / n
-    want = x * (1 - duck * b) + src * b
+    want = x - duck * b * x_band + src * b
     got = x.copy()
-    chain._blend_ramped(got, src, prev, new, duck, np.zeros(n, np.float32), np.zeros(n, np.float32))
+    chain._blend_ramped(got, src, prev, new, duck, x_band, np.zeros(n, np.float32), np.zeros(n, np.float32))
     assert np.allclose(got, want, atol=1e-5)
     untouched = x.copy()
-    chain._blend_ramped(untouched, src, 0.0, 0.005, duck, np.zeros(n, np.float32), np.zeros(n, np.float32))
+    chain._blend_ramped(untouched, src, 0.0, 0.005, duck, x_band, np.zeros(n, np.float32), np.zeros(n, np.float32))
     assert np.array_equal(untouched, x)  # both amounts negligible: nothing mixed in
 
+
+def test_consonant_restore_leaves_the_voice_body_alone_at_an_onset():
+    """The restore crossfades the input's band above 4.2 kHz in at sibilants and syllable onsets, but it used to duck
+    the whole shifted voice to make room: at every onset the vowel's body below 3.5 kHz dropped by up to 2-3 dB for a
+    block or several. Only the same band of the shifted voice may make way now."""
+    t = np.arange(int(0.5 * SR)) / SR
+    vowel = sum(np.sin(2 * np.pi * 140 * k * t) / k for k in range(1, 20)).astype(np.float32) * 0.08
+    x = np.concatenate([np.zeros(int(0.2 * SR), np.float32), vowel])  # a loud onset after silence
+    params = eng.preset_parameters("Female Natural (Clear)")
+    outs, restores = [], []
+    for restore_on in (True, False):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(params)
+        if not restore_on:
+            chain._blend_ramped = lambda *a, **k: None
+        y = np.concatenate([chain.process_block(x[s : s + 256].copy()).copy() for s in range(0, len(x) - 255, 256)])
+        outs.append(y)
+        restores.append(chain._prev_restore)
+    lp = signal.butter(6, 3500, fs=SR, output="sos")
+    on = int(0.2 * SR)
+    a, b = (signal.sosfilt(lp, y)[on : on + int(0.12 * SR)] for y in outs)  # the vowel's first 120 ms
+    ea = np.array([np.sum(a[i : i + 256] ** 2) for i in range(0, len(a) - 255, 256)])
+    eb = np.array([np.sum(b[i : i + 256] ** 2) for i in range(0, len(b) - 255, 256)])
+    voiced = eb > 0.01 * eb.max()  # (the shifted voice arrives ~20 ms after the onset)
+    assert voiced.sum() > 10
+    assert np.max(np.abs(10 * np.log10(ea[voiced] / eb[voiced]))) < 0.2
 
 def test_output_gain_change_ramps_over_one_block():
     """Switching preset (or moving the gain slider) can change the output gain by up to 24 dB: it is ramped over the
