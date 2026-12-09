@@ -1181,6 +1181,13 @@ class EngineBridge(QObject):
         self.profile_changed.emit({"path": str(Path(path).resolve()), "autoloaded": False})
         self._notify("success", "Profile loaded", Path(path).name)
         self._sync_ai_model_with_config()
+        # A profile that switches Hear Myself on or off while the engine runs does what the switch does: on opens the
+        # headphone stream (or says why it cannot; the voice went into the monitor buffer with nothing to play it),
+        # off closes it once its fade-out has played
+        if self.config.hear_myself:
+            self._check_monitor()
+        else:
+            QTimer.singleShot(MONITOR_FADE_OUT_MS, self._stop_monitor_if_off)
 
     def _sync_ai_model_with_config(self) -> None:
         """A loaded profile can switch the AI voice on, or name another model. Without loading it here the callback

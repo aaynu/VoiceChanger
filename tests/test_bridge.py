@@ -366,6 +366,22 @@ def test_profile_save_and_load(bridge, isolated_home):
     bridge.wait("notify", where=lambda n: n["title"] == "Couldn't load the profile")
 
 
+def test_a_profile_that_turns_hear_myself_on_opens_the_headphones(bridge, isolated_home):
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    assert bridge.obj.engine.monitor_stream is None
+    path = isolated_home / "cwd" / "listen.json"
+    eng.save_profile(eng.AppConfig(hear_myself=True), path)
+    bridge.call("load_profile", str(path))
+    bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    assert bridge.obj.config.hear_myself
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    eng.save_profile(eng.AppConfig(hear_myself=False), path)
+    bridge.call("load_profile", str(path))  # and one that turns it off closes them after the fade
+    assert pump(lambda: bridge.obj.engine.monitor_stream is None)
+    bridge.call("toggle_engine")
+
+
 def test_startup_profile_is_autoloaded(isolated_home, fake_sd, qapp):
     cfg = eng.AppConfig(active_preset="Female Husky (Low)", current_params=eng.preset_parameters("Female Husky (Low)"))
     appdata.roaming_dir().mkdir(parents=True, exist_ok=True)
