@@ -359,8 +359,8 @@ def test_profile_save_and_load(bridge, isolated_home):
     assert data["output_device_name"].startswith("CABLE Input")
     bridge.call("apply_preset", "Female Cute (Airy)")
     bridge.call("load_profile", str(path))
-    bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
-    assert bridge.obj.config.active_preset == "Tactical Comms (Radio)"
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    assert bridge.obj.config.active_preset == "Tactical Comms (Radio)" and note["text"] == "profile.json"  # stopped
     path.write_text("{ broken")
     bridge.call("load_profile", str(path))
     bridge.wait("notify", where=lambda n: n["title"] == "Couldn't load the profile")
@@ -373,7 +373,8 @@ def test_a_profile_that_turns_hear_myself_on_opens_the_headphones(bridge, isolat
     path = isolated_home / "cwd" / "listen.json"
     eng.save_profile(eng.AppConfig(hear_myself=True), path)
     bridge.call("load_profile", str(path))
-    bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    assert "apply when you restart the audio engine" in note["text"]  # the streams keep their devices until then
     assert bridge.obj.config.hear_myself
     assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
     eng.save_profile(eng.AppConfig(hear_myself=False), path)

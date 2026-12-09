@@ -1182,7 +1182,10 @@ class EngineBridge(QObject):
             self._hotkey_commit(persist=True)
         self._publish_everything()
         self.profile_changed.emit({"path": str(Path(path).resolve()), "autoloaded": False})
-        self._notify("success", "Profile loaded", Path(path).name)
+        # The device boxes and the buffer size show the profile's now, but running streams keep theirs until a restart
+        # (as after a reset): say so, rather than show devices that are not the ones in use
+        later = " Its devices and buffer size apply when you restart the audio engine." if self.engine.is_running else ""
+        self._notify("success", "Profile loaded", f"{Path(path).name}.{later}" if later else Path(path).name)
         self._sync_ai_model_with_config()
         # A profile that switches Hear Myself on or off while the engine runs does what the switch does: on opens the
         # headphone stream (or says why it cannot; the voice went into the monitor buffer with nothing to play it),
