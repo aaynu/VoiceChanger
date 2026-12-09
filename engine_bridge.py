@@ -907,6 +907,9 @@ class EngineBridge(QObject):
                 problems.append(f"{self._profile_path.name} could not be rewritten ({exc.strerror or exc})")
 
         self._publish_everything()
+        # Hear Myself is off by default: close the headphone stream once its fade-out has played, as the switch does
+        # (it stayed open, playing silence, until the engine was stopped)
+        QTimer.singleShot(MONITOR_FADE_OUT_MS, self._stop_monitor_if_off)
         if problems:
             self._notify("warning", "Reset, with a problem", "; ".join(problems) + ".")
             return

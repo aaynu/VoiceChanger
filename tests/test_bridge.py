@@ -382,6 +382,20 @@ def test_a_profile_that_turns_hear_myself_on_opens_the_headphones(bridge, isolat
     bridge.call("toggle_engine")
 
 
+def test_reset_closes_the_hear_myself_headphones(bridge):
+    bridge.call("set_flag", "hear_myself", True)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    monitor = bridge.obj.engine.monitor_stream
+    bridge.call("reset_all", False)
+    bridge.wait("notify", where=lambda n: n["title"] == "Settings reset")
+    assert not bridge.obj.config.hear_myself and not monitor.closed  # its next callback fades the voice out first
+    assert pump(lambda: monitor.closed and bridge.obj.engine.monitor_stream is None)
+    assert bridge.obj.engine.is_running  # the main streams keep going
+    bridge.call("toggle_engine")
+
+
 def test_startup_profile_is_autoloaded(isolated_home, fake_sd, qapp):
     cfg = eng.AppConfig(active_preset="Female Husky (Low)", current_params=eng.preset_parameters("Female Husky (Low)"))
     appdata.roaming_dir().mkdir(parents=True, exist_ok=True)
