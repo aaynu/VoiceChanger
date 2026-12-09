@@ -314,6 +314,42 @@ def test_second_copy_is_detected_from_the_saved_last_error(monkeypatch):
     assert wi.claim_instance() is True and wi._mutex_handle == 99
 
 
+def test_window_icon_handles_keep_all_64_bits(monkeypatch):
+    """A 64-bit exe's module base sits above 4 GB: GetModuleHandleW and LoadImageW must return pointers, not ints."""
+    import ctypes
+
+    import val_voice_changer as vvc
+
+    calls = []
+
+    class Fn:
+        def __init__(self, name, result):
+            self.name, self.result, self.restype, self.argtypes = name, result, None, None
+
+        def __call__(self, *args):
+            calls.append((self.name, args, self.restype, self.argtypes))
+            return self.result
+
+    base, icon = 0x7FF6_1234_0000, 0x1_0000_0ABC
+    libs = {"kernel32": {"GetModuleHandleW": Fn("GetModuleHandleW", base)},
+            "user32": {"LoadImageW": Fn("LoadImageW", icon), "SendMessageW": Fn("SendMessageW", 0)}}
+
+    class Lib:
+        def __init__(self, name):
+            self.__dict__.update(libs[name])
+
+    monkeypatch.setattr(ctypes, "WinDLL", Lib, raising=False)
+    vvc.set_native_window_icons(0x1_2345_6789)
+    by_name = {}
+    for name, args, restype, argtypes in calls:
+        by_name.setdefault(name, []).append((args, restype, argtypes))
+    assert all(restype is ctypes.c_void_p for _a, restype, _t in by_name["GetModuleHandleW"] + by_name["LoadImageW"])
+    assert all(args[0] == base and argtypes[0] is ctypes.c_void_p for args, _r, argtypes in by_name["LoadImageW"])
+    sent = by_name["SendMessageW"]
+    assert [args for args, _r, _t in sent] == [(0x1_2345_6789, 0x0080, 1, icon), (0x1_2345_6789, 0x0080, 0, icon)]
+    assert all(argtypes == [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t] for _a, _r, argtypes in sent)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="on Windows these write the real Run key and open Settings")
 def test_windows_helpers_are_safe_elsewhere():
     assert wi.claim_instance() is True and wi.instance_running() is False
