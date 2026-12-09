@@ -2407,6 +2407,13 @@ class RealTimeDSPChain:
     HF_HISTORY = 8192  # > the pitch shifter's longest delay (~2000) + the largest block (2048)
     LIMIT_CEILING = 0.891  # -1.0 dBFS: the output never goes past it
     LIMIT_KNEE = 0.5       # -6 dBFS: below it the output stage is exactly linear
+    # The gate opens at the preset's threshold and only closes once the level has stayed GATE_HYSTERESIS below it for
+    # GATE_HOLD_S. With one threshold and no hold, a level hovering at it (a word's tail, a fan or a hum near the
+    # threshold) flipped the gate open and shut block by block: the fast attack pumped the gain up a little each time
+    # it opened, a 4% flutter at the block rate, and the short closures inside words (the silence before a "t" or a
+    # "k") started the release just before the burst.
+    GATE_HYSTERESIS = 0.708  # -3 dB
+    GATE_HOLD_S = 0.03
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -2418,6 +2425,8 @@ class RealTimeDSPChain:
         # Persistent filter states for compiled C _sosfilt (2 sections per filter)
         self.ring_phase: float = 0.0
         self.gate_env: float = 0.0
+        self._gate_open = False
+        self._gate_hold_s = 0.0  # time left before an open gate may close
         self.slow_rms: float = 0.01
         self._applied_out_gain: float = 1.0    # output gain the last block ended on
         self._drive_gain_applied: float = 0.0  # drive gain / norm the last block used (gain 0.0 = drive off)
@@ -2676,9 +2685,19 @@ class RealTimeDSPChain:
         self._record_band_input(audio_in)
         x = x_2d[0]
 
-        # 2. Smooth Hysteresis Noise Gate (Exponential release avoids cutting off word tails & whispers)
+        # 2. Noise gate with hysteresis and a 30 ms hold (see GATE_HYSTERESIS); the exponential release keeps word tails
         block_rms = math.sqrt(float(np.dot(x, x)) / n + 1e-12)
-        target_gate = 1.0 if block_rms >= snap.thresh_lin else 0.0
+        if block_rms >= snap.thresh_lin:
+            self._gate_open = True
+            self._gate_hold_s = self.GATE_HOLD_S
+        elif self._gate_open:
+            if block_rms >= snap.thresh_lin * self.GATE_HYSTERESIS:
+                self._gate_hold_s = self.GATE_HOLD_S  # between the two thresholds: still speech, stays open
+            else:
+                self._gate_hold_s -= n / self.sr
+                if self._gate_hold_s <= 0.0:
+                    self._gate_open = False
+        target_gate = 1.0 if self._gate_open else 0.0
         # The coefficients were tuned per 256-sample block at 48 kHz. Scaled to this block's real duration, so the gate
         # opens and releases equally fast with the 128 or 512 buffer (it used to release 2x faster at 128, cutting
         # word tails, and 2x slower at 512, letting breaths through)

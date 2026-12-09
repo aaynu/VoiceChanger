@@ -467,6 +467,36 @@ def test_noise_gate_closes_on_silence_and_opens_on_voice(seed):
     assert np.max(np.abs(y)) > 0.1
 
 
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_noise_gate_holds_steady_on_a_level_hovering_at_its_threshold(seed):
+    """A level sitting at the threshold (a word's tail, fan noise) flipped the gate open and shut block by block, and
+    the fast attack pumped its gain a little at every opening: a flutter at the block rate. With hysteresis it picks
+    a state and keeps it."""
+    rng = np.random.default_rng(seed)
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(gate_threshold_db=-54.0))
+    env = []
+    for _ in range(400):
+        level_db = -54.0 + rng.uniform(-1.0, 1.0)  # +-1 dB around the threshold, block to block
+        chain.process_block((rng.standard_normal(256) * 10 ** (level_db / 20)).astype(np.float32))
+        env.append(chain.gate_env)
+    assert np.mean(np.abs(np.diff(env[100:]))) < 0.005
+
+
+def test_noise_gate_rides_through_the_closure_before_a_plosive():
+    """The ~20 ms of silence before a "t" or a "k" started the gate's release, so the burst came in turned down."""
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(gate_threshold_db=-50.0))
+    for _ in range(20):
+        chain.process_block(tone(200, 256, amp=0.2))
+    for _ in range(4):  # 21 ms closure
+        chain.process_block(np.zeros(256, np.float32))
+    assert chain.gate_env > 0.999
+    for _ in range(40):  # a real pause still closes it
+        chain.process_block(np.zeros(256, np.float32))
+    assert chain.gate_env < 0.1
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_ai_voice_without_a_model_is_silent_never_raw(seed):
     chain = eng.RealTimeDSPChain(SR)
@@ -916,7 +946,8 @@ def test_gate_and_onset_timing_do_not_depend_on_the_block_size():
         # during the release (well after the word, all three decaying): the same decay per 512 samples, which is the
         # 256-block tuning applied twice (0.92^2 for the gate, 0.88^2 for the slow level). A larger block may start
         # the release up to one block later (it detects the end of the word once per block); the rate is what changed.
-        assert np.allclose(env[23:32] / env[22:31], 0.92 ** 2, atol=2e-3), (n, env[22:32])
+        # (The gate holds for GATE_HOLD_S before it releases, so its release is compared from 2-3 x 512 later.)
+        assert np.allclose(env[25:34] / env[24:33], 0.92 ** 2, atol=2e-3), (n, env[24:34])
         ref_slow = traces[256][1]
         # (the slow level decays toward the quiet floor, so its ratio drifts a little: compare with the 256 buffer)
         assert np.allclose(slow[23:32] / slow[22:31], ref_slow[23:32] / ref_slow[22:31], atol=2e-3), (n, slow[22:32])
