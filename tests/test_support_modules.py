@@ -225,6 +225,16 @@ def test_scrub_hides_the_user_name(monkeypatch, seed):
     assert out.count("%USERNAME%") >= 3
 
 
+def test_scrub_hides_short_and_bracketed_user_names(monkeypatch):
+    monkeypatch.setenv("USERNAME", "John Smith")
+    text = ("TEMP=C:\\Users\\JOHNSM~1\\AppData\\Local\\Temp, home (C:\\Users\\John Smith), "
+            "('C:/Users/John Smith', 2) and C:\\Users\\JOHNSM~12")
+    out = diagnostics.scrub(text)
+    assert "JOHNSM" not in out and "John Smith" not in out, out
+    assert out.count("%USERNAME%") == 4
+    assert diagnostics.scrub("C:\\Users\\Public\\x") == "C:\\Users\\Public\\x"  # not a user's own folder
+
+
 def test_diagnostics_text(isolated_home):
     applog.setup_logging()
     applog.get_logger().info("hello from the test")

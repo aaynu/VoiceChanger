@@ -28,9 +28,17 @@ def scrub(text: str) -> str:
         if candidate and len(candidate) >= 2:
             names.add(candidate)
     for name in sorted(names, key=len, reverse=True):
-        pattern = re.compile(r"(?<=[\\/])" + re.escape(name) + r"(?=[\\/]|\s|$|['\"])", re.IGNORECASE)
+        pattern = re.compile(r"(?<=[\\/])" + re.escape(name) + _NAME_END, re.IGNORECASE)
         text = pattern.sub("%USERNAME%", text)
-    return text
+    # The 8.3 short form Windows uses for a long user name or one with a space: %TEMP% is often
+    # C:\Users\JOHNSM~1\AppData\Local\Temp, which still gave away most of the name
+    return _SHORT_PROFILE.sub("%USERNAME%", text)
+
+
+# what may follow a user name in a path: a separator, the end of the text, a quote, or the punctuation around a path
+# quoted in a sentence or a tuple ("(C:\Users\name)", "C:\Users\name, ...")
+_NAME_END = r"(?=[\\/]|\s|$|['\"),;\]])"
+_SHORT_PROFILE = re.compile(r"(?<=[\\/]users[\\/])[^\\/\s'\"]{1,8}~\d+" + _NAME_END, re.IGNORECASE)
 
 
 def _safe_getuser() -> str:
