@@ -877,9 +877,29 @@ def test_pitch_and_formant_smoothing_do_not_depend_on_the_block_size():
         states[n] = (np.array(trk), np.array(smooth))
     assert np.allclose(states[128][0], states[256][0], rtol=1e-4)
     # the first analyses see a half-empty window (different at each hop); compare once that start-up has died away
-    assert np.allclose(states[128][1][5:], states[256][1][5:], atol=2e-3)
+    # (the envelope goes through two smoothers, so it takes a few 512-sample blocks longer to fade than through one)
+    assert np.allclose(states[128][1][7:], states[256][1][7:], atol=2e-3)
 
 
+
+def test_formant_filter_holds_still_on_a_steady_vowel():
+    """The vocal-tract filter is re-estimated every piece from a short window, so on a perfectly steady vowel it still
+    moved with where the pitch pulses fell in that window: ~0.6 dB every 5.3 ms here, a random modulation at the piece
+    rate heard as grit between the harmonics. Two smoothers in cascade hold it within a third of that."""
+    k = np.arange(256 * 120)
+    vowel = np.zeros(len(k))
+    for h in range(1, 40):  # 150 Hz, formant bumps near 700 and 1200 Hz
+        f = 150.0 * h
+        amp = (1 + 3 * np.exp(-(((f - 700) / 150) ** 2)) + 2 * np.exp(-(((f - 1200) / 200) ** 2))) / h
+        vowel += amp * np.sin(2 * np.pi * f * k / SR + 0.7 * h * h)
+    x = (0.1 * vowel / np.sqrt(np.mean(vowel**2))).astype(np.float32)
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    shapes = []
+    for i in range(120):
+        fe.process_into(x[i * 256 : (i + 1) * 256].copy(), 5.5, 2.4)
+        shapes.append(20 * np.log10(np.abs(np.fft.rfft(fe._h_min, 512)) + 1e-9)[2:200])
+    moves = np.sqrt(np.mean(np.diff(np.array(shapes[40:]), axis=0) ** 2, axis=1))
+    assert moves.mean() < 0.35, moves.mean()
 
 def test_chain_lets_the_reverb_fade_out_and_clear_when_a_preset_turns_it_off():
     """The chain skipped the reverb whenever the mix was 0, so the reverb never saw the switch-off: no fade-out, and

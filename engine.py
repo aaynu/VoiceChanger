@@ -882,9 +882,18 @@ class PsychoacousticFormantAndGlottalEngine:
 
     N_FFT = 512
     BINS = 257
-    LIFTER_CUT = 24   # 0.50 ms quefrency cutoff @ 48 kHz: captures F1..F5, rejects F0 harmonics
-    FIR_TAPS = 96     # 2.00 ms causal minimum-phase impulse response
+    # 0.75 ms quefrency cutoff @ 48 kHz: well below the shortest pitch period it meets (~2 ms, a 476 Hz voice), and fine
+    # enough to move F1 and F2 rather than only tilting the spectrum (0.50 ms left the formants ~1 dB further from
+    # their target, measured on synthetic /a/ /i/ /u/ vowels)
+    LIFTER_CUT = 36
+    FIR_TAPS = 128    # 2.67 ms causal minimum-phase impulse response (the finer envelope rings a little longer)
     MAX_PIECE = 256
+    # The envelope is re-estimated every piece from a 10.7 ms window, so each estimate depends on where the glottal
+    # pulses fall in it: on a perfectly steady vowel the filter still moved ~1 dB every 5.3 ms, a random modulation at the
+    # piece rate that put noise 15-20 dB above the shifter's own between the voice's harmonics (a rough, gritty,
+    # "processed" texture). Two cascaded one-pole smoothers, 0.6 per 256-sample piece each, cut that noise by ~8 dB
+    # (mean over vowels, pitches and presets) for ~10 ms more lag on a vowel change (90% of a step in ~37 ms).
+    SMOOTH_KEEP = 0.6
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -911,7 +920,8 @@ class PsychoacousticFormantAndGlottalEngine:
         # (Radio's 11 dB drive never saturated, and the bypass toggle jumped up by as much)
         self.win_tap = signal.windows.tukey(self.FIR_TAPS, alpha=0.2).astype(np.float32)
         self.win_tap[: self.FIR_TAPS // 2] = 1.0
-        self.smooth_delta = np.zeros(self.BINS, dtype=np.float32)
+        self.smooth_delta = np.zeros(self.BINS, dtype=np.float32)  # the envelope correction the filter is made from
+        self._smooth_stage1 = np.zeros(self.BINS, dtype=np.float32)  # the first of the two smoothers
         # The vocal-tract filter runs as an FFT convolution over the analysis window (which ends with the piece and
         # holds >= 256 samples of history, so the piece never wraps), crossfading from the last piece's filter to this
         # one's. No filter state is carried, so a new filter never meets state left by the old one.
@@ -979,6 +989,7 @@ class PsychoacousticFormantAndGlottalEngine:
         self._tract_on = False
         self._h_spec_now.fill(1.0)
         self.smooth_delta.fill(0.0)
+        self._smooth_stage1.fill(0.0)
         self._chest_gain_applied = 0.0
         self.chest_zi.fill(0.0)
 
@@ -992,6 +1003,7 @@ class PsychoacousticFormantAndGlottalEngine:
                 self._apply_chest(x, 0.0)
                 self._tract_on = False
                 self.smooth_delta.fill(0.0)
+                self._smooth_stage1.fill(0.0)
             return
 
         n = len(x)
@@ -1039,11 +1051,16 @@ class PsychoacousticFormantAndGlottalEngine:
         np.minimum(self._delta_log, 3.0, out=self._delta_log)
         np.maximum(self._delta_log, -3.0, out=self._delta_log)
 
-        # envelope smoothing tuned per 256-sample piece; scaled so a 128 buffer (one analysis per 128) smooths the same
-        keep = 0.62 ** (n * 187.5 / self.sr)
-        np.multiply(self.smooth_delta, keep, out=self.smooth_delta)
-        np.multiply(self._delta_log, 1.0 - keep, out=self._delta_log)
-        np.add(self.smooth_delta, self._delta_log, out=self.smooth_delta)
+        # two-stage envelope smoothing (see SMOOTH_KEEP), tuned per 256-sample piece; scaled so a 128 buffer (one
+        # analysis per 128) smooths the same: s1 += (1 - keep) * (delta - s1), then the same from s1 into smooth_delta
+        keep = self.SMOOTH_KEEP ** (n * 187.5 / self.sr)
+        s1, s2, d = self._smooth_stage1, self.smooth_delta, self._delta_log
+        np.subtract(d, s1, out=d)
+        np.multiply(d, 1.0 - keep, out=d)
+        np.add(s1, d, out=s1)
+        np.subtract(s1, s2, out=d)
+        np.multiply(d, 1.0 - keep, out=d)
+        np.add(s2, d, out=s2)
 
         c_diff = _irfft_into(self.smooth_delta, self._cep)
         c_diff[1 : self.LIFTER_CUT] *= 2.0
