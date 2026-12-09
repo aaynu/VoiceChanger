@@ -193,6 +193,20 @@ def test_migration_survives_a_damaged_library(isolated_home):
     assert appdata.presets_path().read_text() == "{ also damaged"  # never overwritten
 
 
+def test_migration_reads_an_installer_folder_list_written_in_ansi(isolated_home):
+    """The installer writes legacy_dirs.txt in the ANSI code page: an accented user name must not stop the migration."""
+    old = isolated_home / "home" / "Jos\u00e9e" / "Old V-COMMS"
+    old.mkdir(parents=True)
+    profile = json.dumps(asdict_config(block_size=512))
+    (old / appdata.PROFILE_FILENAME).write_text(profile)
+    listing = appdata.local_dir() / appdata.LEGACY_DIRS_FILENAME
+    listing.write_bytes((str(old) + "\r\n").encode(appdata.ANSI_ENCODING))
+    assert old in appdata._installer_dirs()
+    report = appdata.migrate_legacy()
+    assert report["profile"] == str(old / appdata.PROFILE_FILENAME) and not report["errors"]
+    assert appdata.profile_path().read_text() == profile
+
+
 def test_old_hotkeys_file_moves(isolated_home):
     appdata.local_dir().joinpath(appdata.HOTKEYS_FILENAME).write_text('{"hotkeys": {}}')
     report = appdata.migrate_legacy()

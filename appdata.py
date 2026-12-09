@@ -33,6 +33,7 @@ HOTKEYS_FILENAME = "hotkeys.json"
 SETTINGS_FILENAME = "settings.ini"
 MIGRATION_FILENAME = "migration.json"
 LEGACY_DIRS_FILENAME = "legacy_dirs.txt"   # written by the installer: folders where it saw an old V-COMMS.exe
+ANSI_ENCODING = "mbcs" if sys.platform == "win32" else "latin-1"  # the encoding the installer writes that file in
 LEGACY_EXE = "V-COMMS.exe"
 MUICACHE_KEY = r"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache"
 
@@ -154,9 +155,16 @@ def _muicache_dirs() -> List[Path]:
 def _installer_dirs() -> List[Path]:
     path = local_dir(create=False) / LEGACY_DIRS_FILENAME
     try:
-        return [Path(line.strip()) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        raw = path.read_bytes()
     except OSError:
         return []
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # Inno Setup's SaveStringToFile writes the ANSI code page, not UTF-8: a folder such as C:\Users\José\Downloads
+        # used to raise here and abort the whole migration (no profile, no presets) on every launch
+        text = raw.decode(ANSI_ENCODING, errors="replace")
+    return [Path(line.strip()) for line in text.splitlines() if line.strip()]
 
 
 def legacy_dirs(extra: Iterable[Path] = ()) -> List[Path]:
