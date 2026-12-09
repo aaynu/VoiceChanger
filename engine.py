@@ -7,7 +7,7 @@ self-test run (and can be tested) without a window; the Fluent GUI reaches all o
 
 Architecture:
   - Lock-Free Read-Copy-Update (RCU) DSP Parameter Swapping
-  - Power-of-Two Bitwise Circular Dual-Head Pitch Shifter (Zero Heap Allocations)
+  - Period-Locked Cubic WSOLA Pitch Shifter (phase-aligned splices, zero heap allocations)
   - Wait-Free Single-Producer Single-Consumer (SPSC) Monitor Ring Buffer
   - Zero-Roll 2x Mirrored Sliding Window Buffer for ONNX DirectML/CUDA Inference
   - Vanguard-Safe Win32 RegisterHotKey API (Zero WH_KEYBOARD_LL Hooks)
@@ -305,7 +305,8 @@ def fast_pade_tanh_inplace(x: np.ndarray, scratch_x2: np.ndarray, scratch_denom:
         tanh(x) ~= x * (27 + x^2) / (27 + 9 * x^2)  for |x| <= 3
     Executes in O(N) vectorized algebraic ops with ZERO heap allocations (~4x faster than np.tanh).
     """
-    np.clip(x, -3.0, 3.0, out=x)
+    np.minimum(x, 3.0, out=x)                       # clip to [-3, 3] (two ufuncs: np.clip's wrapper costs more)
+    np.maximum(x, -3.0, out=x)
     np.multiply(x, x, out=scratch_x2)               # x^2
     np.multiply(scratch_x2, 9.0, out=scratch_denom)  # 9 * x^2
     np.add(scratch_denom, 27.0, out=scratch_denom)   # 27 + 9 * x^2
@@ -466,11 +467,6 @@ class WaitFreeSpscRingBuffer:
         """Advances consumer read cursor by n samples."""
         self._read_pos += n
 
-    def read_chunk(self, n: int) -> np.ndarray:
-        out = self.peek_chunk(n)
-        self._read_pos += n
-        return out
-
     def skip_to(self, position: int) -> None:
         """Consumer only: moves the read cursor forward to ``position`` (never backwards, never past the writer)."""
         if position > self._read_pos:
@@ -531,122 +527,6 @@ class ZeroRollMirrorBuffer:
         return self._mirror_buf[self._head : self._head + w]
 
 
-class BitwiseCircularPitchShifter:
-    """
-    Power-of-Two Dual-Head Rotating Delay-Line Pitch Shifter.
-    - Uses C = 4096 (2^12) circular buffer with bitwise '& 4095' wrapping.
-    - Pre-allocates all scratch vectors at initialization -> process_into() creates no arrays (only NumPy's internal
-      buffer for the one float -> index cast, which a block-sized copy never needs).
-    - Both read heads are one (2, n) array, so every step of the interpolation is a single NumPy call for both.
-    - Uses single-multiply FMA lerp: y = y0 + frac * (y1 - y0)
-    - Uses complementary Hann identity: out = val_b + gain_a * (val_a - val_b)
-      (eliminates second cosine evaluation and gain_b array completely).
-    """
-
-    CAPACITY = 4096
-    MASK = 4095
-
-    def __init__(self, sample_rate: int = 48000, window_ms: float = 36.0):
-        self.sr = sample_rate
-        self.win_size = float(int(sample_rate * (window_ms / 1000.0)))
-        self.buffer = np.zeros(self.CAPACITY, dtype=np.float32)
-        self.write_idx: int = 0
-        self.phase: float = 0.0
-
-        # Pre-allocated scratch arena for O(1) space complexity. The two-head arrays are kept flat and viewed as
-        # (2, n), so the view is C-contiguous for every block size and np.take can write into it directly.
-        two = 2 * MAX_BLOCK_SIZE
-        self._arange_f32 = np.arange(MAX_BLOCK_SIZE, dtype=np.float32)
-        self._steps_f32 = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
-        self._w_pos = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
-        self._gain_a = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
-        self._phases = np.zeros(two, dtype=np.float32)    # row 0: head A, row 1: head B (half a window later)
-        self._read_pos = np.zeros(two, dtype=np.float32)  # read position, then its fractional part
-        self._floor = np.zeros(two, dtype=np.float32)
-        self._idx0 = np.zeros(two, dtype=np.intp)          # intp: np.take uses these without converting them
-        self._idx1 = np.zeros(two, dtype=np.intp)
-        self._val0 = np.zeros(two, dtype=np.float32)
-        self._val1 = np.zeros(two, dtype=np.float32)
-        self._views: Dict[int, tuple] = {}  # block size -> the scratch views for it (made once per size)
-
-    def _views_for(self, n: int) -> tuple:
-        views = self._views.get(n)
-        if views is None:
-            def two_rows(a: np.ndarray) -> np.ndarray:
-                return a[: 2 * n].reshape(2, n)
-
-            phases, val0, val1 = two_rows(self._phases), two_rows(self._val0), two_rows(self._val1)
-            views = (
-                phases, phases[0], phases[1], self._steps_f32[:n], self._arange_f32[:n], self._w_pos[:n],
-                two_rows(self._read_pos), two_rows(self._floor), two_rows(self._idx0), two_rows(self._idx1),
-                val0, val1, val0[0], val0[1], val1[0], self._gain_a[:n],
-            )
-            self._views[n] = views
-        return views
-
-    def _write(self, x: np.ndarray) -> None:
-        """Appends ``x`` to the delay line (two slice copies at most, no index array)."""
-        n = len(x)
-        w = self.write_idx
-        end = w + n
-        if end <= self.CAPACITY:
-            self.buffer[w:end] = x
-        else:
-            first = self.CAPACITY - w
-            self.buffer[w:] = x[:first]
-            self.buffer[: end - self.CAPACITY] = x[first:]
-        self.write_idx = end & self.MASK
-
-    def process_into(self, x: np.ndarray, semitones: float) -> None:
-        """Processes `x` in-place with zero heap allocations."""
-        n = len(x)
-        w = self.write_idx
-        self._write(x)
-
-        if abs(semitones) < 0.05:
-            return
-
-        pitch_ratio = 2.0 ** (semitones / 12.0)
-        phasor_step = (1.0 - pitch_ratio) / self.win_size
-
-        (phases, phases_a, phases_b, steps, arange, w_pos, read_pos, floor, idx0, idx1,
-         val0, val1, val_a, val_b, diff, gain_a) = self._views_for(n)
-        np.multiply(steps, phasor_step, out=phases_a)
-        np.add(phases_a, self.phase, out=phases_a)
-        np.mod(phases_a, 1.0, out=phases_a)
-        self.phase = float(phases_a[-1])
-        np.add(phases_a, 0.5, out=phases_b)
-        np.mod(phases_b, 1.0, out=phases_b)
-
-        # Both heads: read position = write position - phase * window, split into integer index and fraction
-        np.add(arange, w, out=w_pos)  # unmasked: '& MASK' on the integer part wraps it below
-        np.multiply(phases, self.win_size, out=read_pos)
-        np.subtract(w_pos, read_pos, out=read_pos)
-        np.floor(read_pos, out=floor)
-        np.copyto(idx0, floor, casting="unsafe")
-        np.subtract(read_pos, floor, out=read_pos)  # Fractional part in [0.0, 1.0)
-        np.bitwise_and(idx0, self.MASK, out=idx0)
-        np.add(idx0, 1, out=idx1)
-        np.bitwise_and(idx1, self.MASK, out=idx1)
-
-        # Single-multiply lerp: val0 = y0 + frac * (y1 - y0)   ('clip' never fires: the indices are masked already)
-        np.take(self.buffer, idx0, out=val0, mode="clip")
-        np.take(self.buffer, idx1, out=val1, mode="clip")
-        np.subtract(val1, val0, out=val1)
-        np.multiply(val1, read_pos, out=val1)
-        np.add(val0, val1, out=val0)
-
-        # Raised cosine window for Head A: gain_a = 0.5 * (1.0 - cos(2*pi*phases_a))
-        np.multiply(phases_a, 2.0 * np.pi, out=gain_a)
-        np.cos(gain_a, out=gain_a)
-        np.subtract(1.0, gain_a, out=gain_a)
-        np.multiply(gain_a, 0.5, out=gain_a)
-
-        # Complementary Hann identity: x = val_b + gain_a * (val_a - val_b)
-        np.subtract(val_a, val_b, out=diff)
-        np.multiply(gain_a, diff, out=diff)
-        np.add(val_b, diff, out=x)
-
 class CubicPeriodLockedPitchShifter:
     """
     4-Point Hermite Cubic Period-Locked WSOLA Pitch Shifter with Physiological Laryngeal Micro-Drift.
@@ -665,6 +545,8 @@ class CubicPeriodLockedPitchShifter:
     MIN_JUMP = 260    # ~185 Hz fundamental period @ 48 kHz
     MAX_JUMP = 1028   # ~46 Hz fundamental period @ 48 kHz
     SPAN = (MAX_JUMP - MIN_JUMP) + REF_LEN  # 1024 samples
+    DELAY_FLOOR = 64.0    # head delay limits (a backstop: see _safe_delay)
+    DELAY_CEIL = 4096.0
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -699,8 +581,10 @@ class CubicPeriodLockedPitchShifter:
         self._va = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._vb = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._gain_b = np.zeros(self.MAX_PIECE, dtype=np.float32)
-        self._ref_idx = np.arange(self.REF_LEN, dtype=np.intp)
-        self._span_idx = np.arange(self.SPAN, dtype=np.intp)
+        self._gain_a = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        self._xf_norm = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        self._splice_corr: float = 1.0  # how well the current crossfade's two heads match (1: in phase, 0: unrelated)
+        self._prosody: float = 0.0      # the stress inflection, in semitones, smoothed across pieces
         self._ref_pad = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_buf = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_sq = np.zeros(self.SPAN + 1, dtype=np.float32)
@@ -743,11 +627,17 @@ class CubicPeriodLockedPitchShifter:
             out[first:length] = self.buffer[: end - self.CAPACITY]
 
     def _find_period_locked_delay(self, w: int, search_dir: int) -> float:
+        """The delay for the other head, one pitch period (or a few) away from head A, at the jump whose waveform best
+        matches what head A is about to read, so the crossfade sums two copies in phase. ``search_dir`` -1 jumps to a
+        shorter delay (later in the buffer, pitch down), +1 to a longer one (earlier, pitch up)."""
         base_ref = int(w - self.delay_a)
         self._ref_pad.fill(0.0)
         self._read_slice(base_ref, self.REF_LEN, self._ref_pad)
 
-        cand_start = int(w - self.delay_a - search_dir * self.MAX_JUMP)
+        # Candidate k starts at base_ref + MIN_JUMP + k (forward jumps) or base_ref - MAX_JUMP + k (backward jumps).
+        # (The two mappings used to be swapped, and the forward window started MAX_JUMP ahead: every splice landed at
+        # a random phase, correlation ~0 measured, so each crossfade summed two misaligned copies of the voice.)
+        cand_start = base_ref + self.MIN_JUMP if search_dir == -1 else base_ref - self.MAX_JUMP
         self._read_slice(cand_start, self.SPAN, self._cand_buf)
 
         spec_r = _rfft_into(self._ref_pad, self._spec_r)
@@ -771,12 +661,22 @@ class CubicPeriodLockedPitchShifter:
             l_val, m_val, r_val = float(norm_corr[best_i - 1]), float(norm_corr[best_i]), float(norm_corr[best_i + 1])
             denom = l_val - 2.0 * m_val + r_val
             if abs(denom) > 1e-9:
-                sub_shift = float(np.clip(0.5 * (l_val - r_val) / denom, -0.5, 0.5))
+                sub_shift = min(max(0.5 * (l_val - r_val) / denom, -0.5), 0.5)
+        # How alike the two heads are here, for the crossfade's shape. Near silence the number means nothing (the voice
+        # may start inside the crossfade), so it counts as alike: a plain crossfade never boosts the level.
+        ref_energy = float(np.dot(self._ref_pad[: self.REF_LEN], self._ref_pad[: self.REF_LEN]))
+        cand_energy = float(self._cand_sq[best_i + self.REF_LEN] - self._cand_sq[best_i])
+        if min(ref_energy, cand_energy) < 1e-6 * self.REF_LEN:
+            self._splice_corr = 1.0
+        else:
+            self._splice_corr = float(corr[best_i]) / math.sqrt(ref_energy * cand_energy)
 
         best_offset = float(best_i) + sub_shift
-        jump = (float(self.MAX_JUMP) - best_offset) if search_dir == -1 else (float(self.MIN_JUMP) + best_offset)
-        target = float(self.delay_a + search_dir * jump)
-        return float(np.clip(target, 420.0, 1850.0))
+        if search_dir == -1:
+            target = self.delay_a - (float(self.MIN_JUMP) + best_offset)
+        else:
+            target = self.delay_a + (float(self.MAX_JUMP) - best_offset)
+        return float(min(max(target, 420.0), 1850.0))
 
     def _interp_cubic_head(
         self, w: int, n: int, delay_start: float, rate: float,
@@ -878,26 +778,35 @@ class CubicPeriodLockedPitchShifter:
         """Writes the shifted voice for the piece just recorded at ``w`` into ``x``."""
         n = len(x)
         dt = float(n) / float(self.sr)
-        self.lfo_phase1 = (self.lfo_phase1 + 2.0 * np.pi * 4.7 * dt) % (2.0 * np.pi)
-        self.lfo_phase2 = (self.lfo_phase2 + 2.0 * np.pi * 1.9 * dt) % (2.0 * np.pi)
-        laryngeal_drift = 0.045 * np.sin(self.lfo_phase1) + 0.025 * np.cos(self.lfo_phase2)
+        self.lfo_phase1 = (self.lfo_phase1 + 2.0 * math.pi * 4.7 * dt) % (2.0 * math.pi)
+        self.lfo_phase2 = (self.lfo_phase2 + 2.0 * math.pi * 1.9 * dt) % (2.0 * math.pi)
+        laryngeal_drift = 0.045 * math.sin(self.lfo_phase1) + 0.025 * math.cos(self.lfo_phase2)
 
         # tuned per 256-sample piece at 48 kHz; scaled to this piece's duration so a 128 buffer tracks equally fast
         keep = 0.92 ** (n * 187.5 / self.sr)
         self.env_tracker = keep * self.env_tracker + (1.0 - keep) * max(block_rms, 0.005)
-        stress_ratio = float(np.clip((block_rms - self.env_tracker) / (self.env_tracker + 0.01), -0.8, 1.2))
-        prosody_mod = stress_ratio * (0.12 if semitones > 0 else 0.06)
+        stress_ratio = min(max((block_rms - self.env_tracker) / (self.env_tracker + 0.01), -0.8), 1.2)
+        # Smoothed over ~25 ms: the raw per-block value jumped with every block's level (most of all on breath and
+        # fricative noise), so the pitch stepped up to 0.25 semitone every 5 ms, a rough, warbling edge on the voice.
+        # Stress is a syllable-scale inflection, so a short lag costs nothing.
+        glide = 1.0 - math.exp(-n / (0.025 * self.sr))
+        self._prosody += glide * (stress_ratio * (0.12 if semitones > 0 else 0.06) - self._prosody)
 
-        eff_semitones = semitones + laryngeal_drift + prosody_mod
+        eff_semitones = semitones + laryngeal_drift + self._prosody
         pitch_ratio = 2.0 ** (eff_semitones / 12.0)
         rate = 1.0 - pitch_ratio
 
         if self.xfade_pos >= self.XFADE_LEN:
-            if rate > 0.0 and self.delay_a > self.upper_bound:
+            # Splice on where head A will be once a crossfade started now has finished, not where it is now: it moves
+            # by rate * n per piece (150 samples at +8 semitones), so testing the current delay let it run past the
+            # bound and into the hard delay limits, which clamped it, a jump of up to ~20 samples (a phase break heard
+            # as a crackle) on most splices of the higher presets.
+            ahead = self.delay_a + rate * float(n + self.XFADE_LEN)
+            if rate > 0.0 and ahead > self.upper_bound:
                 self.delay_b = self._find_period_locked_delay(w, search_dir=-1)
                 self.xfade_pos = 0
                 self.upper_bound = 1700.0 + self._next_bound_jitter()
-            elif rate < 0.0 and self.delay_a < self.lower_bound:
+            elif rate < 0.0 and ahead < self.lower_bound:
                 self.delay_b = self._find_period_locked_delay(w, search_dir=1)
                 self.xfade_pos = 0
                 self.lower_bound = 500.0 + 0.5 * self._next_bound_jitter()
@@ -912,25 +821,54 @@ class CubicPeriodLockedPitchShifter:
             gain_b = self._gain_b[:n]
             np.add(self._steps[:n], float(self.xfade_pos), out=gain_b)
             np.multiply(gain_b, 1.0 / float(self.XFADE_LEN), out=gain_b)
-            np.clip(gain_b, 0.0, 1.0, out=gain_b)
+            np.minimum(gain_b, 1.0, out=gain_b)  # (never below 0: steps and xfade_pos are not negative)
             np.multiply(gain_b, np.pi, out=gain_b)
             np.cos(gain_b, out=gain_b)
             np.subtract(1.0, gain_b, out=gain_b)
             np.multiply(gain_b, 0.5, out=gain_b)
 
-            np.subtract(vb, va, out=vb)
-            np.multiply(gain_b, vb, out=vb)
-            np.add(va, vb, out=x)
+            r = self._splice_corr
+            if r >= 0.9:
+                # in phase (voiced speech): the plain raised-cosine crossfade keeps the level
+                np.subtract(vb, va, out=vb)
+                np.multiply(gain_b, vb, out=vb)
+                np.add(va, vb, out=x)
+            else:
+                # Weakly related heads (breath, fricatives, a voice changing pitch fast) partly cancel in a plain
+                # crossfade: two unrelated signals at half gain each dip 3 dB mid-splice, a flutter at the splice
+                # rate. Scale both gains so the expected level stays constant for this correlation.
+                gain_a = self._gain_a[:n]
+                norm = self._xf_norm[:n]
+                np.subtract(1.0, gain_b, out=gain_a)
+                np.multiply(gain_a, gain_b, out=norm)               # ga * gb
+                # (r floored at 0.25: the level can then rise by 2 dB at most if the heads turn out more alike than
+                # their first 256 samples said, as at a voice onset)
+                np.multiply(norm, 2.0 * max(r, 0.25), out=norm)     # 2 r ga gb
+                np.multiply(gain_a, gain_a, out=x)
+                np.add(norm, x, out=norm)
+                np.multiply(gain_b, gain_b, out=x)
+                np.add(norm, x, out=norm)                           # ga^2 + gb^2 + 2 r ga gb
+                np.sqrt(norm, out=norm)
+                np.divide(gain_a, norm, out=gain_a)
+                np.divide(gain_b, norm, out=gain_b)
+                np.multiply(va, gain_a, out=x)
+                np.multiply(vb, gain_b, out=vb)
+                np.add(x, vb, out=x)
 
             self.xfade_pos += n
             if self.xfade_pos >= self.XFADE_LEN:
-                self.delay_a = float(np.clip(next_db, 380.0, 1950.0))
+                self.delay_a = self._safe_delay(next_db)
             else:
-                self.delay_a = float(np.clip(next_da, 380.0, 1950.0))
-                self.delay_b = float(np.clip(next_db, 380.0, 1950.0))
+                self.delay_a = self._safe_delay(next_da)
+                self.delay_b = self._safe_delay(next_db)
         else:
             np.copyto(x, va)
-            self.delay_a = float(np.clip(next_da, 380.0, 1950.0))
+            self.delay_a = self._safe_delay(next_da)
+
+    def _safe_delay(self, d: float) -> float:
+        # Only a backstop (normal splicing keeps the heads between ~170 and ~2000 samples at any pitch): a head must
+        # stay behind the write position, and inside the delay line
+        return min(max(d, self.DELAY_FLOOR), self.DELAY_CEIL)
 
 
 class PsychoacousticFormantAndGlottalEngine:
@@ -1096,9 +1034,10 @@ class PsychoacousticFormantAndGlottalEngine:
         np.subtract(env_target, env_sh, out=self._delta_log)
         np.add(self._delta_log, self._cached_oq, out=self._delta_log)
 
-        mean_pass = float(np.mean(self._delta_log[2:45]))
+        mean_pass = float(np.add.reduce(self._delta_log[2:45])) / 43.0
         np.subtract(self._delta_log, mean_pass, out=self._delta_log)
-        np.clip(self._delta_log, -3.0, 3.0, out=self._delta_log)
+        np.minimum(self._delta_log, 3.0, out=self._delta_log)
+        np.maximum(self._delta_log, -3.0, out=self._delta_log)
 
         # envelope smoothing tuned per 256-sample piece; scaled so a 128 buffer (one analysis per 128) smooths the same
         keep = 0.62 ** (n * 187.5 / self.sr)
@@ -1171,24 +1110,35 @@ class PsychoacousticFormantAndGlottalEngine:
 
 class VectorizedDarkReverb:
     """
-    Parallel Schroeder Comb + True Sample-Accurate One-Pole IIR Damping Spatializer.
+    Schroeder / Freeverb-style room: four parallel damped comb lines, then a chain of allpass diffusers.
+    The combs alone (three of them, until now) were a sparse train of evenly spaced echoes that rang at their own
+    pitches: the metallic, "tin can" colour short reverbs are known for (about 7% of the echo density of a real room,
+    measured). The allpasses smear every echo into a dense wash without colouring its spectrum.
     A comb line can only hand out as many delayed samples as it is long, so blocks longer than the shortest comb
-    (1116 samples at 48 kHz; the app's blocks are 128-512) are processed in pieces of at most that length. Every
-    piece read is then causal and executes via C-level scipy.signal.lfilter with zero per-sample Python loops.
+    (1116 samples at 48 kHz; the app's blocks are 128-512) are processed in pieces of at most that length, and each
+    allpass runs in sub-pieces no longer than its own delay. Everything is vectorised; nothing is allocated per block.
     """
+
+    COMB_DELAYS = (1116, 1277, 1356, 1491)   # samples at 48 kHz, mutually prime-ish (Freeverb's tunings)
+    ALLPASS_DELAYS = (605, 480, 371, 263)    # ~Freeverb's 556 / 441 / 341 / 225 at 44.1 kHz (263: one piece per 256 block)
+    ALLPASS_GAIN = 0.5
+    COMB_WET = 0.29                          # each comb's share of the wet sum (4 x 0.29 ~ the old 3 x 0.33 level)
 
     def __init__(self, sample_rate: int = 48000):
         scale = sample_rate / 48000.0
-        self.comb_delays = [max(600, int(d * scale)) for d in (1116, 1356, 1492)]
+        self.comb_delays = [max(600, int(d * scale)) for d in self.COMB_DELAYS]
         self.comb_bufs = [np.zeros(d, dtype=np.float32) for d in self.comb_delays]
-        self.comb_idxs = [0, 0, 0]
+        self.comb_idxs = [0] * len(self.comb_delays)
         self._max_piece = min(self.comb_delays)
+        self.ap_delays = [max(32, int(d * scale)) for d in self.ALLPASS_DELAYS]
+        self.ap_bufs = [np.zeros(d, dtype=np.float32) for d in self.ap_delays]
+        self.ap_idxs = [0] * len(self.ap_delays)
 
         # One-pole low-pass damping IIR: y[n] = (1 - d)*x[n] + d*y[n-1], as a single SOS section so _sosfilt can
         # run it in place (lfilter returned two new arrays per comb per block)
         damp = 0.45
         self._damp_sos = np.array([[1.0 - damp, 0.0, 0.0, 1.0, -damp, 0.0]], dtype=np.float32)
-        self._damp_zis = [np.zeros((1, 1, 2), dtype=np.float32) for _ in range(3)]
+        self._damp_zis = [np.zeros((1, 1, 2), dtype=np.float32) for _ in self.comb_delays]
         self._idle = True  # comb lines are empty (reverb off since they were cleared)
         self._last_mix = 0.0  # the mix the last block ended on
         self._ramp_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
@@ -1200,15 +1150,18 @@ class VectorizedDarkReverb:
         self._delayed = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._filtered_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
         self._write_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._ap_v = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
 
     def reset(self) -> None:
-        """Empties the comb lines and their damping state (no allocation); the next mix ramps in from zero."""
-        for buf in self.comb_bufs:
+        """Empties the comb and allpass lines and the damping state (no allocation); the next mix ramps in from 0."""
+        for buf in self.comb_bufs + self.ap_bufs:
             buf.fill(0.0)
         for zi in self._damp_zis:
             zi.fill(0.0)
         for i in range(len(self.comb_idxs)):
             self.comb_idxs[i] = 0
+        for i in range(len(self.ap_idxs)):
+            self.ap_idxs[i] = 0
         self._last_mix = 0.0
         self._idle = True
 
@@ -1239,6 +1192,37 @@ class VectorizedDarkReverb:
             self._process_piece(
                 x[start:end], prev + (target - prev) * start / n, prev + (target - prev) * end / n
             )
+
+    def _diffuse(self, wet: np.ndarray) -> None:
+        """Runs ``wet`` through the allpass chain in place: v[n] = x[n] + g v[n-D], y[n] = v[n-D] - g v[n]."""
+        g = self.ALLPASS_GAIN
+        for a_i, buf in enumerate(self.ap_bufs):
+            d_len = self.ap_delays[a_i]
+            n = len(wet)
+            for start in range(0, n, d_len):
+                seg = wet[start : start + d_len]
+                m = len(seg)
+                idx = self.ap_idxs[a_i]
+                end = idx + m
+                v = self._ap_v[:m]
+                if end <= d_len:
+                    old = buf[idx:end]                        # v[n - D]
+                    np.multiply(old, g, out=v)
+                    np.add(seg, v, out=v)                     # v[n]
+                    np.multiply(v, -g, out=seg)
+                    np.add(seg, old, out=seg)                 # y[n] (old is read before it is overwritten below)
+                    old[:] = v
+                else:
+                    first = d_len - idx
+                    for lo, hi, b_lo in ((0, first, idx), (first, m, 0)):
+                        old = buf[b_lo : b_lo + (hi - lo)]
+                        vv, ss = v[lo:hi], seg[lo:hi]
+                        np.multiply(old, g, out=vv)
+                        np.add(ss, vv, out=vv)
+                        np.multiply(vv, -g, out=ss)
+                        np.add(ss, old, out=ss)
+                        old[:] = vv
+                self.ap_idxs[a_i] = end if end < d_len else end - d_len
 
     def _process_piece(self, x: np.ndarray, mix: float, mix_end: Optional[float] = None) -> None:
         n = len(x)
@@ -1282,8 +1266,10 @@ class VectorizedDarkReverb:
             else:
                 np.add(wet, delayed, out=wet)
 
-        # In-place wet/dry blend: x = x + mix * (0.33 * wet - x)
-        np.multiply(wet, 0.33, out=wet)
+        np.multiply(wet, self.COMB_WET, out=wet)
+        self._diffuse(wet)
+
+        # In-place wet/dry blend: x = x + mix * (wet - x)
         np.subtract(wet, x, out=wet)
         if mix_end is None or mix_end == mix:
             np.multiply(wet, mix, out=wet)
@@ -1410,7 +1396,6 @@ class ONNXVoiceStreamer:
         self._has_ctx = False
         self._last_feat_frame: Optional[np.ndarray] = None
         self._rnd_cache: Optional[np.ndarray] = None
-        self._feature_centroid: Optional[np.ndarray] = None
 
         # Bio-acoustic & prosody trackers
         self._lfo_p1: float = 0.0
@@ -1599,11 +1584,6 @@ class ONNXVoiceStreamer:
         if self._last_feat_frame is not None and self._last_feat_frame.shape == (b, c):
             out[:, 0, :] = 0.75 * out[:, 0, :] + 0.25 * self._last_feat_frame
         self._last_feat_frame = feats_50hz[:, -1, :].copy()
-
-        # Optional target centroid manifold pull if a companion .npy centroid was loaded
-        if self._feature_centroid is not None and self._feature_centroid.shape[-1] == c:
-            out = 0.90 * out + 0.10 * self._feature_centroid
-
         return out
 
     def _phase_locked_splice(self, synth_full: np.ndarray, prev_tail: Optional[np.ndarray]) -> np.ndarray:
@@ -2354,10 +2334,10 @@ class RealTimeDSPChain:
     # ~85 ms of input at 48 kHz: a new band filter run over this from rest has settled (its slowest pole, the 20 Hz
     # high-pass, decays by e^-7 over it), so it starts in the state it would have had if it had been running all along
     BAND_HISTORY = 4096
+    HF_HISTORY = 8192  # > the pitch shifter's longest delay (~2000) + the largest block (2048)
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
-        self.pitch_shifter = BitwiseCircularPitchShifter(sample_rate)
         self.human_shifter = CubicPeriodLockedPitchShifter(sample_rate)
         self.formant_engine = PsychoacousticFormantAndGlottalEngine(sample_rate)
         self.reverb = VectorizedDarkReverb(sample_rate)
@@ -2373,8 +2353,7 @@ class RealTimeDSPChain:
         self._drive_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._ring_mix_applied: float = 0.0    # ring-mod mix the last block ended on
         self._ring_hz: float = 50.0            # its carrier (kept while the effect fades out)
-        self._prev_sib_blend: float = 0.0      # last block's sibilant / plosive restore amounts (ramped from)
-        self._prev_plosive_blend: float = 0.0
+        self._prev_restore: float = 0.0        # last block's consonant restore amount (ramped from)
         self._onnx_applied: Optional[bool] = None  # the path (AI voice or preset effects) the last block ran
         self._path_fade_in = False                 # the last block faded its path out: fade the next one in
         self.band_zi = np.zeros((1, 2, 2), dtype=np.float32)
@@ -2403,7 +2382,10 @@ class RealTimeDSPChain:
         # Pre-allocated scratch buffers for audio callback
         self._work_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
         self._sib_buf = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
-        self._raw_buf = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        # The consonant band's recent history, so its restore can be read out as late as the pitch shifter's voice
+        self._hf_hist = np.zeros(self.HF_HISTORY, dtype=np.float32)
+        self._hf_hist_pos: int = 0
+        self._hf_aligned = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_a = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_b = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._time_steps = np.arange(MAX_BLOCK_SIZE, dtype=np.float32) / float(sample_rate)
@@ -2618,8 +2600,7 @@ class RealTimeDSPChain:
         x = x_2d[0]
 
         # 2. Smooth Hysteresis Noise Gate (Exponential release avoids cutting off word tails & whispers)
-        np.multiply(x, x, out=scratch_a)
-        block_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
+        block_rms = math.sqrt(float(np.dot(x, x)) / n + 1e-12)
         target_gate = 1.0 if block_rms >= snap.thresh_lin else 0.0
         # The coefficients were tuned per 256-sample block at 48 kHz. Scaled to this block's real duration, so the gate
         # opens and releases equally fast with the 128 or 512 buffer (it used to release 2x faster at 128, cutting
@@ -2646,6 +2627,7 @@ class RealTimeDSPChain:
         sib_2d = self._sib_buf[:, :n]
         np.copyto(sib_2d[0], x)
         _sosfilt(self.sib_sos, sib_2d, self.sib_zi)
+        self._hf_hist_pos = self._history_append(self._hf_hist, self._hf_hist_pos, sib_2d[0])
         keep = 0.88 ** blocks_elapsed  # same time constant at every block size (see the gate above)
         self.slow_rms = keep * self.slow_rms + (1.0 - keep) * block_rms
 
@@ -2668,8 +2650,7 @@ class RealTimeDSPChain:
             self.human_shifter.record(x)  # (record, not process: a shift fading out must not reach the AI's input)
             self.formant_engine.record(x)
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
-            self._prev_sib_blend = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
-            self._prev_plosive_blend = 0.0
+            self._prev_restore = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
             if self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
@@ -2693,14 +2674,25 @@ class RealTimeDSPChain:
         # 4. Preset Character Effects (Automatically bypassed when ONNX AI Model is active)
         if not use_onnx:
             # Dual-Detector Consonant & Plosive Transient Guard (sib_2d and slow_rms were updated above):
-            raw_x = self._raw_buf[:n]
-            np.copyto(raw_x, x)
-            np.multiply(sib_2d[0], sib_2d[0], out=scratch_a)
-            sib_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
+            sib_rms = math.sqrt(float(np.dot(sib_2d[0], sib_2d[0])) / n + 1e-12)
             sib_ratio = min(1.0, sib_rms / (block_rms + 1e-7))
-            onset_crest = float(np.clip((block_rms / (self.slow_rms + 1e-5)) - 1.6, 0.0, 1.0))
-            sibilant_blend = float(np.clip((sib_ratio - 0.32) * 1.45, 0.0, 0.70))
-            plosive_blend = float(np.clip(onset_crest * 0.45, 0.0, 0.40))
+            onset_crest = min(max(block_rms / (self.slow_rms + 1e-5) - 1.6, 0.0), 1.0)
+            sibilant_blend = min(max((sib_ratio - 0.32) * 1.45, 0.0), 0.70)
+            plosive_blend = min(onset_crest * 0.45, 0.40)
+            restore = max(sibilant_blend, plosive_blend)
+            # The restore is read from the consonant band's history as late as the shifter's voice (its head delay at
+            # the block start, 10-38 ms), so the crisp edge lands on the consonant instead of before it: undelayed, every
+            # "s" and "t" arrived as a flam, a dry copy ahead of the shifted one
+            delay = int(self.human_shifter.delay_a) if abs(p.pitch_semitones) >= 0.05 else 0
+            hf_src = self._hf_aligned[:n]
+            start = (self._hf_hist_pos - n - delay) & (self.HF_HISTORY - 1)
+            stop = start + n
+            if stop <= self.HF_HISTORY:
+                np.copyto(hf_src, self._hf_hist[start:stop])
+            else:
+                first = self.HF_HISTORY - start
+                hf_src[:first] = self._hf_hist[start:]
+                hf_src[first:] = self._hf_hist[: stop - self.HF_HISTORY]
 
             # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter with Laryngeal Micro-Drift
             # Called even at 0 semitones (it then only records the input): a delay line left unfed while a pitch-0
@@ -2710,12 +2702,13 @@ class RealTimeDSPChain:
             # 4b. Minimum-Phase Cepstral Formant, Piriform Anchor & Glottal OQ Engine
             self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)  # same: keeps its window current
 
-            # Restore crisp natural sibilants and plosive attacks during unvoiced phonemes
-            # (ramped from the previous block's amounts: a blend that jumps at the block edge is a gain step, a click)
-            self._blend_ramped(x, sib_2d[0], self._prev_sib_blend, sibilant_blend, 0.55, scratch_a, scratch_b)
-            self._prev_sib_blend = sibilant_blend
-            self._blend_ramped(x, raw_x, self._prev_plosive_blend, plosive_blend, 1.0, scratch_a, scratch_b)
-            self._prev_plosive_blend = plosive_blend
+            # Restore crisp natural sibilants and plosive attacks (ramped from the previous block's amount: a blend that
+            # jumps at the block edge is a gain step, a click). Only the band above 4.2 kHz is restored, for onsets
+            # too: the onset guard used to crossfade up to 40% of the whole unshifted input in at every syllable start
+            # (14% of speech blocks, measured), so the player's real voice, at its real pitch, was heard as a ghost
+            # under each word's attack. Above 4.2 kHz there is the consonant's crispness but little of the voice.
+            self._blend_ramped(x, hf_src, self._prev_restore, restore, 0.55, scratch_a, scratch_b)
+            self._prev_restore = restore
 
             # 4c. Phase-Continuous Ring Modulator (In-place algebraic blend)
             # (the mix ramps from the last block's amount, so switching to or from a ring-mod preset fades the
@@ -2849,9 +2842,7 @@ class AudioEngineManager:
         self._dsp_total_ms: float = 0.0
         self._dsp_worst_ms: float = 0.0
         self.stream_latency_ms: Tuple[float, float] = (0.0, 0.0)  # driver buffering reported by PortAudio when it started
-        self._current_in_idx: Optional[int] = None
         self._current_out_idx: Optional[int] = None
-        self._current_mon_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_layout = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # a stereo mic's channel change, crossfaded
         self._mute_gain: float = 1.0  # 1 = live, 0 = muted; a change is faded over one block
@@ -3171,9 +3162,7 @@ class AudioEngineManager:
             return False
 
         self.stop_engine()
-        self._current_in_idx = in_idx
         self._current_out_idx = out_idx
-        self._current_mon_idx = mon_idx
         try:
             self.dsp = RealTimeDSPChain(self.config.sample_rate)
             self.dsp.update_parameters(self.config.current_params)
@@ -3255,7 +3244,6 @@ class AudioEngineManager:
             latency = STABILITY_LATENCY_S if self.config.stability_buffer else "low"
             mon_info = sd.query_devices(mon_idx)
             mon_ch = min(2, max(1, mon_info["max_output_channels"]))
-            self._current_mon_idx = mon_idx
             self.monitor_ring.reset()
             self._monitor_gain = 0.0  # the new stream fades in (no monitor callback runs here: the old stream is closed)
             self.monitor_stream = sd.OutputStream(

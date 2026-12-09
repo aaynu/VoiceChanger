@@ -38,12 +38,6 @@ def tone(freq, n, sr=SR, amp=0.3, phase=0.0):
     return (amp * np.sin(2 * np.pi * freq * np.arange(n) / sr + phase)).astype(np.float32)
 
 
-def dominant_freq(x, sr=SR):
-    seg = x * np.hanning(len(x))
-    spec = np.abs(np.fft.rfft(seg, 1 << 18))
-    return float(np.argmax(spec)) * sr / (1 << 18)
-
-
 def random_params(rng) -> eng.VoiceParameters:
     values = {k: float(rng.uniform(lo, hi)) for k, (lo, hi) in eng.PARAM_RANGES.items()}
     return eng.VoiceParameters(name="random", **values)
@@ -126,7 +120,8 @@ def test_spsc_peek_advance_skip(seed):
     off = int(rng.integers(0, 1000))
     assert np.array_equal(ring.peek_chunk(k, offset=off), data[off : off + k])
     ring.advance_read(k)
-    assert np.array_equal(ring.read_chunk(10), data[k : k + 10])
+    assert np.array_equal(ring.peek_chunk(10), data[k : k + 10])
+    ring.advance_read(10)
     keep = int(rng.integers(1, 500))
     ring.skip_to_latest(keep)
     assert ring.available_read() == keep
@@ -206,7 +201,7 @@ def test_mirror_buffer_view_is_the_last_window(seed):
 
 # ------------------------------------------------------------------------------------------------ pitch shifter
 def test_pitch_shifter_bypass_below_threshold():
-    ps = eng.BitwiseCircularPitchShifter(SR)
+    ps = eng.CubicPeriodLockedPitchShifter(SR)
     x = tone(220, 256)
     y = x.copy()
     ps.process_into(y, 0.04)
@@ -223,109 +218,37 @@ def band_centroid(x, centre, sr=SR):
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_pitch_shifter_moves_the_pitch(seed):
-    """A two-head delay line amplitude-modulates its output at the head sweep rate (up to ~28 Hz), so the single
-    strongest FFT bin can sit on a sideband; the energy centroid around the target is the honest measure."""
+    """The shifter the presets use lands on the requested pitch (its laryngeal drift is a few cents, its splices are
+    in phase, so the energy centroid around the target sits on it) and stays bounded."""
     rng = np.random.default_rng(seed)
     semis = float(rng.choice([-1, 1]) * rng.uniform(2.0, 12.0))
     f = float(rng.uniform(150, 600))
-    ps = eng.BitwiseCircularPitchShifter(SR)
+    ps = eng.CubicPeriodLockedPitchShifter(SR)
     x = tone(f, SR)  # one second
     y = x.copy()
     for i in range(0, SR - 255, 256):
-        ps.process_into(y[i : i + 256], semis)
+        ps.process_into(y[i : i + 256], semis, 0.2)
     want = f * 2 ** (semis / 12)
     got = band_centroid(y[SR // 4 :], want)
-    # up to ~10 % for shifts near an octave down, in the original implementation as well (same numbers): sidebands
-    assert abs(got - want) / want < 0.12, (f, semis, got, want)
-    assert abs(got - want) < abs(got - f)
-    assert np.all(np.isfinite(y)) and np.max(np.abs(y)) <= 0.3 * 1.01
-
-
-class ReferencePitchShifter:
-    """The original (v1.2.7) implementation, one head at a time with fancy indexing, kept as the reference the
-    optimised shifter must reproduce."""
-
-    def __init__(self, sr=SR):
-        self.win = float(int(sr * 0.036))
-        self.buf = np.zeros(4096, np.float32)
-        self.w = 0
-        self.phase = 0.0
-
-    def head(self, w_idxs, phases):
-        read = (w_idxs - (phases * np.float32(self.win)).astype(np.float32)).astype(np.float32)
-        fl = np.floor(read)
-        i0 = fl.astype(np.int32) & 4095
-        frac = read - fl
-        y0 = self.buf[i0]
-        return y0 + (self.buf[(i0 + 1) & 4095] - y0) * frac
-
-    def process(self, x, semis):
-        n = len(x)
-        w_idxs = (self.w + np.arange(n, dtype=np.int32)) & 4095
-        self.buf[w_idxs] = x
-        self.w = (self.w + n) & 4095
-        if abs(semis) < 0.05:
-            return x
-        step = (1.0 - 2.0 ** (semis / 12.0)) / self.win
-        pa = np.mod(np.arange(1, n + 1, dtype=np.float32) * np.float32(step) + np.float32(self.phase), 1.0).astype(np.float32)
-        self.phase = float(pa[-1])
-        pb = np.mod(pa + np.float32(0.5), 1.0).astype(np.float32)
-        va, vb = self.head(w_idxs, pa), self.head(w_idxs, pb)
-        gain = (0.5 * (1.0 - np.cos(pa * np.float32(2 * np.pi)))).astype(np.float32)
-        return (vb + gain * (va - vb)).astype(np.float32)
-
-
-@pytest.mark.parametrize("seed", SEEDS)
-def test_pitch_shifter_matches_the_original_algorithm(seed):
-    rng = np.random.default_rng(seed)
-    ref, new = ReferencePitchShifter(), eng.BitwiseCircularPitchShifter(SR)
-    semis = float(rng.uniform(-12, 12))
-    for _ in range(40):
-        n = int(rng.choice([64, 128, 256, 333, 512, 1024, 2048]))
-        if rng.random() < 0.1:
-            semis = float(rng.uniform(-12, 12))
-        x = (rng.standard_normal(n) * 0.3).astype(np.float32)
-        want = ref.process(x.copy(), semis)
-        got = x.copy()
-        new.process_into(got, semis)
-        assert np.max(np.abs(got - want)) < 2e-3  # float32 rounding of the read position on full-scale noise
-        assert new.write_idx == ref.w and abs(new.phase - ref.phase) < 1e-6
-
-
-@pytest.mark.parametrize("seed", SEEDS)
-def test_pitch_shifter_is_block_size_invariant(seed):
-    rng = np.random.default_rng(seed)
-    semis = float(rng.uniform(-12, 12))
-    x = (rng.standard_normal(8192) * 0.3).astype(np.float32)
-    a = eng.BitwiseCircularPitchShifter(SR)
-    b = eng.BitwiseCircularPitchShifter(SR)
-    ya, yb = x.copy(), x.copy()
-    for i in range(0, 8192, 2048):
-        a.process_into(ya[i : i + 2048], semis)
-    pos = 0
-    while pos < 8192:
-        n = min(int(rng.choice([64, 100, 128, 256, 333, 512])), 8192 - pos)
-        b.process_into(yb[pos : pos + n], semis)
-        pos += n
-    assert np.max(np.abs(ya - yb)) < 2e-3  # float32 phase rounding only
+    assert abs(got - want) / want < 0.02, (f, semis, got, want)
+    # (a splice right at the tone's onset can be measured as half-alike and crossfaded for it: +1.2 dB at most)
+    assert np.all(np.isfinite(y)) and np.max(np.abs(y)) <= 0.3 * 1.15
 
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_pitch_shifter_allocates_no_sample_buffers(seed):
-    ps = eng.BitwiseCircularPitchShifter(SR)
-    n = int(np.random.default_rng(seed).choice([128, 256, 512]))
-    x = tone(200, n)
-    for _ in range(5):
-        ps.process_into(x.copy(), -4.5)  # first call per size builds the cached views
-    buf = x.copy()
+    rng = np.random.default_rng(seed)
+    n = int(rng.choice([128, 256, 512, 1024]))
+    ps = eng.CubicPeriodLockedPitchShifter(SR)
+    x = (0.2 * rng.standard_normal(n)).astype(np.float32)
+    for _ in range(20):  # splices included
+        ps.process_into(x.copy(), 7.0, 0.05)
     with traced_peak() as m:
-        for _ in range(50):
-            buf[:] = x
-            ps.process_into(buf, -4.5)
-    peak = m["peak"]
-    # Allowed: NumPy's internal buffer for the one float -> index cast (8 bytes x 2n), which the original paid twice.
-    # Not allowed: the four block-sized arrays fancy indexing used to create.
-    assert peak <= 2 * n * 8 + 4096, f"{peak} bytes: more than the index cast buffer was allocated"
+        for _ in range(40):
+            ps.process_into(x.copy(), 7.0, 0.05)
+    # Allowed: pocketfft's own ~19 KB workspace while a splice is searched (the same for every block size). Not
+    # allowed: per-block arrays (one index array alone would be 8 KB at 1024)
+    assert m["peak"] < 24 * 1024, m["peak"]
 
 
 # ------------------------------------------------------------------------------------------------ reverb
@@ -559,19 +482,24 @@ def test_fft_helpers_match_numpy():
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
-    """The comb damping runs in place through _sosfilt; it must be the same one-pole lfilter it replaced, and a
-    block must not allocate block-sized arrays (lfilter returned two per comb)."""
+    """The comb damping runs in place through _sosfilt; it must be the same one-pole lfilter it replaced, the allpass
+    diffusers must be true Schroeder allpasses (checked sample by sample), and a block must not allocate block-sized
+    arrays (lfilter returned two per comb)."""
     rng = np.random.default_rng(seed)
     n = int(rng.choice([128, 256, 512, 1024]))
     rv = eng.VectorizedDarkReverb(SR)
     rv.process_into(np.zeros(64, np.float32), 0.3)  # already on: the mix ramp at switch-on is tested separately
-    # reference: the original lfilter-damped Schroeder combs
+    # reference: lfilter-damped Schroeder combs, then the allpass chain one sample at a time
+    combs = len(rv.comb_delays)
     bufs = [np.zeros(d, np.float32) for d in rv.comb_delays]
-    idxs, zis = [0, 0, 0], [np.zeros(1, np.float32) for _ in range(3)]
+    idxs, zis = [0] * combs, [np.zeros(1, np.float32) for _ in range(combs)]
+    ap_bufs = [np.zeros(d, np.float64) for d in rv.ap_delays]
+    ap_idx = [0] * len(ap_bufs)
+    g = rv.ALLPASS_GAIN
     b, a = np.array([0.55], np.float32), np.array([1.0, -0.45], np.float32)
     for _ in range(12):
         x = (0.2 * rng.standard_normal(n)).astype(np.float32)
-        want, wet = x.copy(), np.zeros(n, np.float32)
+        want = x.copy()
         for start in range(0, n, rv._max_piece):
             piece = want[start : start + rv._max_piece]
             m = len(piece)
@@ -584,7 +512,15 @@ def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
                 buf[pos] = piece + np.float32(0.62) * filt.astype(np.float32)
                 idxs[c] = (idxs[c] + m) % d
                 wet_p += delayed
-            piece += 0.3 * (0.33 * wet_p - piece)
+            wet_p = wet_p.astype(np.float64) * rv.COMB_WET
+            for k, apb in enumerate(ap_bufs):
+                for i in range(m):
+                    old = apb[ap_idx[k]]
+                    v = wet_p[i] + g * old
+                    wet_p[i] = old - g * v
+                    apb[ap_idx[k]] = v
+                    ap_idx[k] = (ap_idx[k] + 1) % len(apb)
+            piece += (0.3 * (wet_p - piece)).astype(np.float32)
         got = x.copy()
         rv.process_into(got, 0.3)
         assert np.allclose(got, want, atol=1e-5)
@@ -599,27 +535,77 @@ def test_reverb_damping_is_the_one_pole_and_allocates_no_sample_buffers(seed):
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_period_locked_shifter_splice_search_matches_direct_correlation(seed):
-    """The splice search's FFT correlation (now written into scratch arrays) must pick the same target delay as a
-    plain normalised cross-correlation computed directly."""
+    """The splice search's FFT correlation must pick the same jump as a plain normalised cross-correlation of what
+    head A is about to read against every candidate the other head could read instead, and the waveform there must
+    really match: the two directions' mappings were once swapped, so every splice landed at a random phase."""
     rng = np.random.default_rng(seed)
     ps = eng.CubicPeriodLockedPitchShifter(SR)
     ps.buffer[:] = (0.2 * np.sin(2 * np.pi * rng.uniform(60, 180) * np.arange(ps.CAPACITY) / SR)
                     + 0.02 * rng.standard_normal(ps.CAPACITY)).astype(np.float32)
-    ps.delay_a = float(rng.uniform(500, 1700))
     w = int(rng.integers(0, ps.CAPACITY))
-    for direction in (-1, 1):
+
+    def window(start):
+        return ps.buffer[(start + np.arange(ps.REF_LEN)) & ps.MASK].astype(np.float64)
+
+    for direction, delay in ((-1, float(rng.uniform(1400, 1840))), (1, float(rng.uniform(430, 600)))):
+        ps.delay_a = delay
         got = ps._find_period_locked_delay(w, direction)
         ref_start = int(w - ps.delay_a)
-        ref = ps.buffer[(ref_start + np.arange(ps.REF_LEN)) & ps.MASK].astype(np.float64)
-        cand_start = int(w - ps.delay_a - direction * ps.MAX_JUMP)
-        cand = ps.buffer[(cand_start + np.arange(ps.SPAN)) & ps.MASK].astype(np.float64)
-        lags = ps.MAX_JUMP - ps.MIN_JUMP + 1
-        corr = np.array([ref @ cand[k : k + ps.REF_LEN] for k in range(lags)])
-        energy = np.array([cand[k : k + ps.REF_LEN] @ cand[k : k + ps.REF_LEN] for k in range(lags)])
-        best = int(np.argmax(corr / np.sqrt(np.maximum(energy, 1e-8))))
-        jump = (ps.MAX_JUMP - best) if direction == -1 else (ps.MIN_JUMP + best)
-        want = float(np.clip(ps.delay_a + direction * jump, 420.0, 1850.0))
+        ref = window(ref_start)
+        jumps = np.arange(ps.MIN_JUMP, ps.MAX_JUMP + 1)
+        # -1: a shorter delay, so the other head reads later in the buffer; +1: a longer one, earlier
+        cands = [window(ref_start - direction * j) for j in jumps]
+        score = [ref @ c / np.sqrt(max(c @ c, 1e-8)) for c in cands]
+        best = int(np.argmax(score))
+        want = float(np.clip(delay + direction * jumps[best], 420.0, 1850.0))
         assert abs(got - want) <= 1.0 + 1e-6  # the parabolic refinement moves it by at most half a sample either way
+        match = window(int(w - got))
+        assert ref @ match / np.sqrt(ref @ ref * (match @ match)) > 0.9  # the heads are in phase at the splice
+        assert ps._splice_corr > 0.9
+
+
+def test_period_locked_shifter_splices_stay_in_phase_on_a_voice():
+    """Through the whole shifter, up and down, every splice of a steady voiced sound joins the two heads in phase."""
+    t = np.arange(SR * 2) / SR
+    voice = sum(np.sin(2 * np.pi * 131.0 * k * t) / k for k in range(1, 30)).astype(np.float32) * 0.1
+    for semitones in (-7.0, -4.2, 3.0, 8.0, 12.0):
+        ps = eng.CubicPeriodLockedPitchShifter(SR)
+        corrs = []
+        orig = ps._find_period_locked_delay
+
+        def spy(w, search_dir, orig=orig, ps=ps):
+            d = orig(w, search_dir)
+            corrs.append(ps._splice_corr)
+            return d
+
+        ps._find_period_locked_delay = spy
+        y = voice.copy()
+        for i in range(0, len(y), 256):
+            ps.process_into(y[i : i + 256], semitones, 0.05)
+        assert len(corrs) > 5, semitones
+        settled = corrs[2:]  # the first splices can come while the delay line still holds the silence before the voice
+        assert min(settled) > 0.95, (semitones, min(settled))
+        assert np.all(np.isfinite(y))
+
+
+def test_period_locked_shifter_heads_never_hit_the_delay_limits():
+    """Splices are scheduled on where head A will be when the crossfade ends, so the backstop clamp never bites (it
+    used to clamp the head by up to ~20 samples, a phase break, on most splices above +5 semitones)."""
+    rng = np.random.default_rng(3)
+    x = (0.1 * rng.standard_normal(SR * 2)).astype(np.float32)
+    for semitones in (-12.0, -5.0, 5.0, 8.0, 12.0):
+        for n in (128, 256, 512):
+            ps = eng.CubicPeriodLockedPitchShifter(SR)
+            clamps = []
+            orig = ps._safe_delay
+            ps._safe_delay = lambda d, orig=orig: (clamps.append(d) if not ps.DELAY_FLOOR < d < ps.DELAY_CEIL else None, orig(d))[1]
+            lo = hi = ps.delay_a
+            y = x.copy()
+            for i in range(0, len(y), n):
+                ps.process_into(y[i : i + n], semitones, 0.05)
+                lo, hi = min(lo, ps.delay_a), max(hi, ps.delay_a)
+            assert not clamps, (semitones, n, clamps[:3])
+            assert lo > 100 and hi < 2300, (semitones, n, lo, hi)
 
 
 def test_spsc_consumer_only_skips():
