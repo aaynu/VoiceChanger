@@ -286,6 +286,34 @@ def test_logging_and_excepthook(isolated_home):
 
 
 # ------------------------------------------------------------------------------------------------ winintegration
+def test_second_copy_is_detected_from_the_saved_last_error(monkeypatch):
+    """claim_instance reads the error ctypes saved right after CreateMutexW, not a later GetLastError() call."""
+    import ctypes
+
+    class FakeKernel32:
+        class CreateMutexW:
+            restype = None
+
+            def __new__(cls, *_args):
+                saved["error"] = wi.ERROR_ALREADY_EXISTS
+                return 1234
+
+        @staticmethod
+        def GetLastError():
+            return 0  # what a later call can see once something else has reset it
+
+    saved = {"error": 0}
+    opened = []
+    monkeypatch.setattr(wi.sys, "platform", "win32")
+    monkeypatch.setattr(wi, "_mutex_handle", None)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error=False: opened.append((name, use_last_error)) or FakeKernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: saved["error"], raising=False)
+    assert wi.claim_instance() is False and opened == [("kernel32", True)]
+    saved["error"] = 0
+    FakeKernel32.CreateMutexW.__new__ = lambda cls, *_a: 99
+    assert wi.claim_instance() is True and wi._mutex_handle == 99
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="on Windows these write the real Run key and open Settings")
 def test_windows_helpers_are_safe_elsewhere():
     assert wi.claim_instance() is True and wi.instance_running() is False
