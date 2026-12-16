@@ -3096,6 +3096,7 @@ class AudioEngineManager:
         self.callback_errors: int = 0         # blocks the DSP chain raised on (sent as silence instead of ending the stream)
         self.last_callback_error: str = ""    # the first of them since the engine started
         self._last_cb_t0: float = 0.0
+        self._last_mon_t0: float = 0.0  # when the Hear Myself callback last ran (0: not since the stream opened)
         self.stall_threshold_s: float = 0.040   # re-derived from the stream's own output buffer when it starts
         # totals since the engine was last started (for problem reports); three plain numbers, written by the callback
         self._dsp_blocks: int = 0
@@ -3144,6 +3145,14 @@ class AudioEngineManager:
         """Seconds since the main stream's callback last ran (0 while stopped, and before its first call)."""
         last = self._last_cb_t0
         if not self.is_running or not last:
+            return 0.0
+        return time.perf_counter() - last
+
+    def monitor_silence_s(self) -> float:
+        """Seconds since the Hear Myself stream's callback last ran (0 without a monitor stream, and before its first
+        call)."""
+        last = self._last_mon_t0
+        if self.monitor_stream is None or not last:
             return 0.0
         return time.perf_counter() - last
 
@@ -3395,6 +3404,7 @@ class AudioEngineManager:
             self._dsp_worst_ms = dsp_ms
 
     def _monitor_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
+        self._last_mon_t0 = time.perf_counter()
         ring = self.monitor_ring
         heard = outdata[:, 0] if outdata.ndim > 1 else outdata
         ring.read_into(heard)
@@ -3525,6 +3535,7 @@ class AudioEngineManager:
             self.monitor_ring._max_lag = max(self.MONITOR_MAX_LAG, 3 * self._stream_block_size)
             self.monitor_ring.reset()
             self._monitor_gain = 0.0  # the new stream fades in (no monitor callback runs here: the old stream is closed)
+            self._last_mon_t0 = 0.0
             self.monitor_stream = sd.OutputStream(
                 samplerate=self.config.sample_rate,
                 blocksize=self.config.block_size,

@@ -304,6 +304,53 @@ def test_a_device_that_stops_calling_back_stops_the_engine_with_a_message(isolat
         b.close()
 
 
+def test_headphones_that_stop_calling_back_switch_hear_myself_off_with_a_message(isolated_home, fake_sd, qapp, monkeypatch):
+    """Unplugging the Hear Myself headphones stops only their stream's callback: the voice still reached the game, but
+    the switch said on and the player heard nothing, with no reason. Two silent checks close that stream, switch Hear
+    Myself off and say why; the main stream keeps running."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_WATCHDOG_INTERVAL_MS", 10_000_000)  # checks by hand below
+    monkeypatch.setattr(engine_bridge, "AUDIO_LOST_AFTER_S", 0.3)
+    b = Bridge()
+    try:
+        b.call("select_device", "monitor", 4)  # the USB headset (fakes.HEADPHONES)
+        b.call("set_flag", "hear_myself", True)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert pump(lambda: b.obj.engine.monitor_stream is not None)
+        duplex = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        monitor = b.obj.engine.monitor_stream
+        block = np.stack([np.full(256, 0.1, np.float32)] * 2, axis=1)
+
+        def check():
+            duplex.run_block(block)  # the main stream keeps going all along
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+
+        check()
+        assert b.obj.engine.monitor_stream is monitor  # no headphone callback yet: not judged
+        monitor.run_block()
+        time.sleep(0.35)
+        check()
+        assert b.obj.engine.monitor_stream is monitor and b.obj.config.hear_myself  # one silent check
+        monitor.run_block()  # they came back
+        check()
+        time.sleep(0.35)
+        check()
+        assert b.obj.engine.monitor_stream is monitor  # the count started again
+        check()
+        note = b.wait("notify", where=lambda n: n["title"] == "Your headphones stopped")
+        assert note["level"] == "warning" and "unplugged" in note["text"]
+        assert b.obj.engine.monitor_stream is None and monitor.closed and not b.obj.config.hear_myself
+        assert b.last("flags_changed")["hear_myself"] is False
+        assert b.obj.engine.is_running and not duplex.closed  # the voice still reaches the game
+        b.call("set_flag", "hear_myself", True)  # back on: the headphones open again
+        assert pump(lambda: b.obj.engine.monitor_stream is not None and b.obj.engine.monitor_stream is not monitor)
+    finally:
+        b.close()
+
+
 def test_the_audio_watchdog_runs_by_itself(isolated_home, fake_sd, qapp, monkeypatch):
     import engine_bridge
 

@@ -145,6 +145,7 @@ class EngineBridge(QObject):
         self._hk_watchdog: Optional[QTimer] = None
         self._audio_watchdog: Optional[QTimer] = None
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
+        self._monitor_strikes = 0  # the same for the Hear Myself stream
         self._inputs: List = []
         self._outputs: List = []
         self._selected: Dict[str, Optional[int]] = {r: None for r in DEVICE_ROLES}
@@ -552,6 +553,7 @@ class EngineBridge(QObject):
         any error: the window kept saying Live, the tray stayed quiet, and nothing reached the game. Checked once a
         second; the engine is stopped and the player told, so Start can bring it back once the device is there."""
         engine = self.engine
+        self._check_monitor_alive()
         silent = engine.callback_silence_s() if engine is not None else 0.0  # 0 while stopped
         if silent < AUDIO_LOST_AFTER_S:
             self._audio_strikes = 0
@@ -569,6 +571,31 @@ class EngineBridge(QObject):
             "Your audio device stopped",
             "The microphone or the virtual cable stopped responding (unplugged, or in use by another app). "
             "Check it, then start the audio engine again.",
+        )
+
+    def _check_monitor_alive(self) -> None:
+        """The headphones of Hear Myself unplugged (or taken by another app): their stream stops calling back like the
+        main one does, without an error, while the main stream carries on. The switch kept saying on and the player
+        heard nothing, with no reason given. Two silent checks in a row close that stream, switch Hear Myself off (so
+        switching it on again reopens the headphones) and say why."""
+        engine = self.engine
+        silent = engine.monitor_silence_s() if engine is not None and engine.is_running else 0.0
+        if silent < AUDIO_LOST_AFTER_S:
+            self._monitor_strikes = 0
+            return
+        self._monitor_strikes += 1
+        if self._monitor_strikes < 2:
+            return
+        self._monitor_strikes = 0
+        applog.get_logger().warning("The Hear Myself stream stopped calling back (%.1f s); Hear Myself switched off", silent)
+        engine.stop_monitor()
+        self.config.hear_myself = False
+        self.flags_changed.emit(self._flags_payload())
+        self._notify(
+            "warning",
+            "Your headphones stopped",
+            "Hear Myself was switched off because the headphones stopped responding (unplugged, or in use by another "
+            "app). Your voice still reaches the game. Switch Hear Myself on again once they are back.",
         )
 
     @pyqtSlot(bool)
