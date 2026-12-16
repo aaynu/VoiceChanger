@@ -17,6 +17,7 @@ Architecture:
 from __future__ import annotations
 
 import ctypes
+import gc
 from ctypes import wintypes
 import importlib.util
 import json
@@ -96,6 +97,21 @@ def hand_over_gil_quickly() -> None:
     """Shortens the interpreter's thread switch interval to AUDIO_SWITCH_INTERVAL_S (never lengthens it)."""
     if sys.getswitchinterval() > AUDIO_SWITCH_INTERVAL_S:
         sys.setswitchinterval(AUDIO_SWITCH_INTERVAL_S)
+
+
+def settle_garbage_collector() -> None:
+    """Collects now and freezes what survives, for just before the audio streams open.
+
+    A full garbage collection walks every object the interpreter tracks while holding the GIL. With the window, Qt's
+    wrappers, NumPy and the DSP loaded that is about 105,000 objects and took 35 ms (measured on a fast desktop CPU,
+    more on a laptop): the audio callback, which needs the GIL for every block, then waited a whole WASAPI buffer or
+    more, and the voice dropped out. CPython 3.13 starts such a collection by itself every so often, from whichever
+    thread happens to allocate. Frozen objects (gc.freeze) are left out of every later collection, so one then walks
+    only what was made since (measured: under 0.1 ms). Unfrozen first, so whatever became garbage since the last start
+    is freed instead of being kept for good."""
+    gc.unfreeze()
+    gc.collect()
+    gc.freeze()
 
 # onnxruntime is only needed once an AI model is loaded, and importing it costs tens of megabytes, so it is looked for
 # here but imported on first use (see _load_onnxruntime).
@@ -3353,6 +3369,7 @@ class AudioEngineManager:
             # same buffer as "low"): more headroom against a busy PC for a few tens of ms more delay.
             latency = STABILITY_LATENCY_S if self.config.stability_buffer else "low"
             hand_over_gil_quickly()  # before the first callback: it must never wait out another thread's 5 ms slice
+            settle_garbage_collector()  # while no stream runs: a collection later can no longer stall a block
             self.xruns = 0
             self.stalls = 0
             self.callback_errors = 0

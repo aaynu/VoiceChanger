@@ -120,6 +120,27 @@ def test_start_opens_the_right_stream(fake_sd):
     assert stream.closed and not manager.is_running and statuses[-1] == "STOPPED"
 
 
+def test_start_freezes_what_lives_so_a_collection_cannot_stall_the_audio(fake_sd):
+    """A full garbage collection holds the GIL while it walks every tracked object (35 ms with the app loaded), and the
+    callback needs the GIL for every block. Starting the engine collects once and freezes the survivors, so later
+    collections walk only what is new; what became garbage since an earlier start is still freed, not kept."""
+    import gc
+    import weakref
+
+    gc.unfreeze()
+    manager, stream, _ = started_engine(fake_sd)
+    assert gc.get_freeze_count() > 1000
+    old_dsp = weakref.ref(manager.dsp)
+    manager.stop_engine()
+    assert manager.start_engine(MIC, CABLE_IN, HEADPHONES)  # a restart builds a new DSP chain ...
+    assert old_dsp() is None  # ... and the old one (frozen at the first start) is gone, not kept by the freeze
+    assert gc.get_freeze_count() > 1000
+    gc.collect()  # nothing frozen is walked: a collection right after the start only sees new objects
+    assert len(gc.get_objects()) < gc.get_freeze_count() / 4
+    manager.stop_engine()
+    gc.unfreeze()  # leave the rest of the test run as it found it
+
+
 def test_start_shortens_the_gil_switch_interval(fake_sd):
     """CPython lets a thread run Python code for 5 ms before handing the GIL to one that wants it, so the audio
     callback could wait a whole 256-sample block behind the window or the AI voice worker. Starting the engine brings
