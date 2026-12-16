@@ -1254,12 +1254,13 @@ class EngineBridge(QObject):
     def load_onnx_model(self, path: str) -> None:
         if not path:
             return
-        self.config.onnx_model_path = path
-        ok, message = self.engine.dsp.onnx_streamer.load_model(path)
-        if ok:
-            self.config.enable_onnx = True
+        ok, message = self.engine.load_ai_model(path)  # beside the playing one, when the AI voice is playing
+        kept = not ok and self.engine.dsp.onnx_streamer.active  # it failed, and the AI voice goes on with its model
+        if kept:
+            message = f"{message} The current voice model keeps playing."
         else:
-            self.config.enable_onnx = False
+            self.config.onnx_model_path = path
+            self.config.enable_onnx = ok
         self.flags_changed.emit(self._flags_payload())
         self.onnx_changed.emit(self._onnx_payload(message))
         self._tick()

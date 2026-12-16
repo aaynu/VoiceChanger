@@ -3649,6 +3649,24 @@ class AudioEngineManager:
         self.monitor_ring.reset()
         self._monitor_gain = 0.0
 
+    def load_ai_model(self, model_path: str) -> Tuple[bool, str]:
+        """Loads ``model_path`` as the AI voice's model. While the AI voice is playing, the new model loads beside the
+        current one, which keeps playing, and takes over once it is ready; if it fails to load the current one simply
+        goes on. Loading in place cut the voice to silence for the whole load (seconds: HuBERT alone is ~360 MB), and a
+        model that then failed left the player with no AI voice at all. Otherwise (stopped, or the AI voice off)
+        nothing is playing it, and the model loads in place."""
+        old = self.dsp.onnx_streamer
+        if not (self.is_running and self.config.enable_onnx and old.active):
+            return old.load_model(model_path)
+        new = ONNXVoiceStreamer(old.sr)
+        ok, message = new.load_model(model_path)
+        if not ok:
+            return False, message
+        new.set_pitch(old.current_pitch_semitones, old.current_formant_semitones)
+        self.dsp.onnx_streamer = new  # one reference swap: the callback's next block feeds the new model
+        old.unload()
+        return True, message
+
     def _loaded_ai_to_keep(self) -> Optional["ONNXVoiceStreamer"]:
         """The loaded AI model, when a restart would load that same one again (AI voice on, same file, same rate)."""
         cfg = self.config

@@ -510,6 +510,41 @@ def test_startup_profile_is_autoloaded(isolated_home, fake_sd, qapp):
         b.close()
 
 
+def test_a_model_that_fails_while_the_ai_voice_plays_keeps_the_current_one(bridge, onnx_models):
+    """Picking a model that cannot load while the AI voice played left the player with no AI voice (switched off and
+    the old model gone). The current model now keeps playing and the message says so; with nothing playing, the
+    AI voice is switched off as before."""
+    okada = str(onnx_models["rvc_okada"])
+    bridge.call("load_onnx_model", okada)
+    bridge.wait("onnx_changed", where=lambda v: v["message"].startswith("RVC Loaded"))
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    playing = bridge.obj.engine.dsp.onnx_streamer
+    assert playing.active and bridge.obj.config.enable_onnx
+
+    broken = str(onnx_models["rvc_unknown_input"])
+    bridge.call("load_onnx_model", broken)
+    note = bridge.wait("notify", where=lambda n: n["title"] == "ONNX Voice Model" and n["level"] == "error")
+    assert "keeps playing" in note["text"]
+    cfg = bridge.obj.config
+    assert cfg.enable_onnx and cfg.onnx_model_path == okada
+    assert bridge.obj.engine.dsp.onnx_streamer is playing and playing.active
+    assert bridge.last("onnx_changed")["path"] == okada and bridge.last("flags_changed")["enable_onnx"] is True
+
+    webui = str(onnx_models["rvc_webui"])  # a good one takes over
+    bridge.call("load_onnx_model", webui)
+    bridge.wait("onnx_changed", where=lambda v: v["path"] == webui and v["message"].startswith("RVC Loaded"))
+    assert bridge.obj.engine.dsp.onnx_streamer is not playing and not playing.active
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "stopped")
+
+    bridge.got["notify"].clear()
+    bridge.call("load_onnx_model", broken)  # stopped: nothing plays, so the AI voice goes off as before
+    note = bridge.wait("notify", where=lambda n: n["title"] == "ONNX Voice Model" and n["level"] == "error")
+    assert "keeps playing" not in note["text"]
+    assert not cfg.enable_onnx and cfg.onnx_model_path == broken
+
+
 def test_ai_model_paths(bridge, onnx_models):
     bridge.call("load_onnx_model", str(onnx_models["rvc_no_hubert"]))
     assert bridge.wait("hubert_download_requested") == str(onnx_models["rvc_no_hubert"])

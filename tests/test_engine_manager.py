@@ -582,6 +582,66 @@ def test_telemetry_counts_the_pitch_shifters_own_delay(fake_sd):
     manager.config.enable_onnx = False
     manager.stop_engine()
     assert manager.read_telemetry()["fx_delay_ms"] == 0.0
+
+
+def test_switching_ai_models_while_it_plays_keeps_the_voice_until_the_new_one_is_ready(fake_sd, onnx_models, monkeypatch):
+    """Picking another AI model while the AI voice played unloaded the current one first: silence for the whole load
+    (seconds), and a model that then failed left no AI voice at all. The new one now loads beside the playing one and
+    takes over once ready; one that fails changes nothing."""
+    okada, webui = str(onnx_models["rvc_okada"]), str(onnx_models["rvc_webui"])
+    manager = eng.AudioEngineManager(eng.AppConfig(onnx_model_path=okada, enable_onnx=True))
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    stream = fake_sd.streams[-1]
+    old = manager.dsp.onnx_streamer
+    t = np.arange(256) / 48000.0
+    blocks = [0]
+
+    def run_block():
+        block = (0.4 * (((150.0 * (t + blocks[0] * 256 / 48000.0)) % 1.0) - 0.5)).astype(np.float32)
+        blocks[0] += 1
+        return stream.run_block(np.stack([block] * 2, axis=1))[:, 0].copy()
+
+    during = []
+    real_load = eng.ONNXVoiceStreamer.load_model
+
+    def load_while_playing(self, path):
+        for _ in range(5):  # the callback keeps running on the current model while the new one loads
+            during.append(manager.dsp.onnx_streamer is old and old.active)
+            run_block()
+        return real_load(self, path)
+
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "load_model", load_while_playing)
+    ok, msg = manager.load_ai_model(webui)
+    assert ok and msg.startswith("RVC Loaded")
+    assert during and all(during)
+    new = manager.dsp.onnx_streamer
+    assert new is not old and new.active and new.loaded_path == webui
+    assert not old.active and old.session is None and old._worker_thread is None  # the old one's memory is freed
+    params = manager.config.current_params  # the callback sets the pitch every block: the new one starts with it
+    assert new.current_pitch_semitones == params.pitch_semitones
+    assert new.current_formant_semitones == params.formant_semitones
+    heard = []
+    deadline = time.perf_counter() + 10.0
+    while time.perf_counter() < deadline:
+        heard.append(run_block())
+        if len(heard) > 60 and np.abs(np.concatenate(heard[-20:])).max() > 1e-4:
+            break
+        time.sleep(256 / 48000.0)
+    assert np.abs(np.concatenate(heard[-20:])).max() > 1e-4, "the new model never took over"
+
+    # a model that fails to load changes nothing: the playing one goes on
+    ok, msg = manager.load_ai_model(str(onnx_models["rvc_no_hubert"]))
+    assert not ok and msg.startswith("NEED_HUBERT")
+    assert manager.dsp.onnx_streamer is new and new.active and new.loaded_path == webui
+
+    # nothing playing it (the AI voice off): loaded in place, as before
+    manager.config.enable_onnx = False
+    ok, _msg = manager.load_ai_model(okada)
+    assert ok and manager.dsp.onnx_streamer is new and new.loaded_path == okada
+    manager.stop_engine()
+
+
+# ------------------------------------------------------------------------------------------------ audio path test
 def mic_take(level):
     return tone(96000, 300, amp=level)
 
