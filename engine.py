@@ -3142,19 +3142,36 @@ class AudioEngineManager:
         self._silence = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # what the effects hear while muted (never written)
         self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
         self._mic_layout_votes: int = 0  # consecutive blocks that asked for another layout
+        self._fx_delay_avg: float = 0.0  # the pitch shifter's delay as the telemetry reports it (see read_telemetry)
 
     def _set_status(self, text: str) -> None:
         self.status_text = text
         if self.on_status is not None:
             self.on_status(text)
 
+    def _pitch_shift_delay_ms(self) -> float:
+        """How far behind the mic the pitch shifter's voice runs, averaged (0 when no shift goes out). Its read head
+        sweeps between the splice bounds (5-30 ms), so each read is smoothed into the last: the Live page refreshes
+        only a few times a second. Only the thread that reads the telemetry calls this."""
+        cfg = self.config
+        shifter = self.dsp.human_shifter if self.dsp else None
+        now = 0.0
+        if self.is_running and shifter is not None and shifter._engaged and not (cfg.enable_onnx or cfg.bypass_effects):
+            now = shifter.delay_a * 1000.0 / shifter.sr
+        avg = self._fx_delay_avg
+        avg = now if (now == 0.0 or avg == 0.0) else avg + 0.1 * (now - avg)
+        self._fx_delay_avg = avg
+        return avg
+
     def read_telemetry(self) -> Dict[str, float]:
         """Plain-value snapshot of what the audio callback last published. Safe to call from any thread."""
         peak, self.peak_dsp_ms = self.peak_dsp_ms, 0.0
         streamer = self.dsp.onnx_streamer if self.dsp else None
         return {
-            # the AI voice's own buffering, when it is the voice going out (it adds ~0.35 s or more to the round trip)
+            # the AI voice's own buffering, when it is the voice going out (it adds ~0.25 s or more to the round trip)
             "ai_delay_ms": streamer.delay_ms() if streamer is not None and self.config.enable_onnx else 0.0,
+            # a pitched preset's own delay (15-20 ms on average: as much again as the buffers, which the readout left out)
+            "fx_delay_ms": self._pitch_shift_delay_ms(),
             "in_db": self.latest_in_db,
             "out_db": self.latest_out_db,
             "dsp_ms": self.latest_dsp_ms,

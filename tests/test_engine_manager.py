@@ -497,7 +497,55 @@ def test_restart_with_the_ai_voice_on_keeps_its_model_loaded(fake_sd, onnx_model
     manager.stop_engine()
 
 
-# ------------------------------------------------------------------------------------------------ audio path test
+
+def test_telemetry_counts_the_pitch_shifters_own_delay(fake_sd):
+    """The round trip on the Live page counted the buffers, the DSP time and the driver: ~17 ms for every preset. A
+    pitched preset's voice runs another 15-20 ms behind (the shifter's read head sweeps 5-30 ms back), so the readout
+    was half the real delay. The telemetry now reports that delay, averaged; 0 when no shift goes out."""
+    manager, stream, _ = started_engine(fake_sd)
+    n = 256
+    t = np.arange(48000 * 3) / 48000.0
+    voice = (0.2 * np.sign(np.sin(2 * np.pi * 140.0 * t)) + 0.05 * np.sin(2 * np.pi * 420.0 * t)).astype(np.float32)
+
+    def run(seconds):
+        delays, reported = [], []
+        for i in range(int(seconds * 48000) // n):
+            block = voice[(i * n) % (len(voice) - n):][:n]
+            stream.run_block(np.stack([block] * 2, axis=1))
+            delays.append(manager.dsp.human_shifter.delay_a / 48.0)
+            if i % 6 == 0:  # the bridge reads ~30 times a second
+                reported.append(manager.read_telemetry()["fx_delay_ms"])
+        return np.array(delays), np.array(reported)
+
+    for name, pitch in (("Deep Shadow (Omen)", -4.2), ("Female Natural (Clear)", 5.5)):
+        manager.config.current_params = eng.preset_parameters(name)
+        manager.dsp.update_parameters(manager.config.current_params)
+        assert manager.config.current_params.pitch_semitones == pitch
+        delays, reported = run(3.0)
+        true_mean = float(delays[len(delays) // 3 :].mean())
+        assert 8.0 < true_mean < 30.0
+        settled = reported[len(reported) // 3 :]
+        assert abs(float(settled.mean()) - true_mean) < 3.0, (name, settled.mean(), true_mean)
+        assert settled.min() > 4.0 and settled.max() < 32.0
+
+    manager.config.current_params = eng.preset_parameters("Tactical Comms (Radio)")  # pitch 0: no shift goes out
+    manager.dsp.update_parameters(manager.config.current_params)
+    _, reported = run(0.5)
+    assert reported[-1] == 0.0
+
+    manager.config.current_params = eng.preset_parameters("Deep Shadow (Omen)")
+    manager.dsp.update_parameters(manager.config.current_params)
+    _, reported = run(1.0)
+    assert reported[-1] > 4.0
+    manager.config.bypass_effects = True  # the dry voice goes out
+    _, reported = run(0.2)
+    assert reported[-1] == 0.0
+    manager.config.bypass_effects = False
+    manager.config.enable_onnx = True  # the AI voice goes out (its delay is reported apart)
+    assert manager.read_telemetry()["fx_delay_ms"] == 0.0
+    manager.config.enable_onnx = False
+    manager.stop_engine()
+    assert manager.read_telemetry()["fx_delay_ms"] == 0.0
 def mic_take(level):
     return tone(96000, 300, amp=level)
 

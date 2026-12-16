@@ -138,6 +138,13 @@ def test_round_trip_readout_names_the_ai_voice_delay(window):
     live._stats_at = 0.0
     live.update_status({**base, "roundtrip_ms": 417.0, "ai_delay_ms": 400.0})
     assert live.roundtripStat._value == "~417 ms" and live.roundtripStat._detail.endswith("+ 400 ms AI voice")
+    # a pitched preset's own delay is named too (it doubled the real round trip, unshown)
+    live._stats_at = 0.0
+    live.update_status({**base, "roundtrip_ms": 35.0, "ai_delay_ms": 0.0, "fx_delay_ms": 18.0})
+    assert live.roundtripStat._value == "~35.0 ms" and live.roundtripStat._detail.endswith("+ 18 ms pitch shift")
+    live._stats_at = 0.0
+    live.update_status({**base, "roundtrip_ms": 17.0, "ai_delay_ms": 0.0, "fx_delay_ms": 0.0})
+    assert "pitch shift" not in live.roundtripStat._detail
 
 
 def test_ai_switch_dims_presets_without_a_permanent_effect(window):
