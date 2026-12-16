@@ -3102,6 +3102,7 @@ class AudioEngineManager:
         self.dsp = RealTimeDSPChain(config.sample_rate)
         self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=self.MONITOR_MAX_LAG)
         self._stream_block_size: int = int(config.block_size)  # the block size the running streams were opened with
+        self._stream_rate: int = int(config.sample_rate)  # and their sample rate
 
         self.primary_stream = None
         self.monitor_stream = None
@@ -3491,6 +3492,7 @@ class AudioEngineManager:
         self.stop_engine(keep_ai_model=kept_ai is not None)
         self._current_out_idx = out_idx
         self._stream_block_size = int(self.config.block_size)
+        self._stream_rate = int(self.config.sample_rate)
         try:
             self.dsp = RealTimeDSPChain(self.config.sample_rate)
             self.dsp.update_parameters(self.config.current_params)
@@ -3583,9 +3585,14 @@ class AudioEngineManager:
             self.monitor_ring.reset()
             self._monitor_gain = 0.0  # the new stream fades in (no monitor callback runs here: the old stream is closed)
             self._last_mon_t0 = 0.0
+            # The main stream's own block size and rate, not the settings': a buffer size picked on the Devices page (or
+            # a profile loaded) while the engine runs applies at the next start, and Hear Myself switched on meanwhile
+            # opened the headphones with it. Fed 256 samples at a time while reading 2048, the headphone ring (which
+            # keeps at most 1536 queued) ran dry on every read: Hear Myself came out chopped to pieces. Another rate
+            # played the voice at the wrong pitch and speed, and drifted.
             self.monitor_stream = sd.OutputStream(
-                samplerate=self.config.sample_rate,
-                blocksize=self.config.block_size,
+                samplerate=self._stream_rate,
+                blocksize=self._stream_block_size,
                 device=mon_idx,
                 channels=mon_ch,
                 dtype="float32",

@@ -292,6 +292,42 @@ def test_hear_myself_keeps_every_block_at_large_buffers(fake_sd, block):
     manager.stop_engine()
 
 
+@pytest.mark.parametrize("new_block", [128, 512, 1024, 2048])
+def test_hear_myself_switched_on_after_a_buffer_change_keeps_the_running_streams_size(fake_sd, new_block):
+    """A buffer size picked while the engine runs applies at the next start, but Hear Myself switched on meanwhile
+    opened the headphones with it: reading 2048 samples from a ring fed 256 at a time (and kept to 1536 queued), every
+    read ran dry and the player heard their voice chopped to pieces. A profile's sample rate did the same to the
+    pitch. The headphones now open like the running main stream."""
+    manager, stream, _ = started_engine(fake_sd, monitor_volume=1.0, bypass_effects=True, block_size=256)
+    manager.config.block_size = new_block       # picked on the Devices page while running
+    manager.config.sample_rate = 44100          # or a profile loaded while running
+    manager.config.hear_myself = True
+    assert manager.start_monitor(HEADPHONES)
+    monitor = fake_sd.streams[-1]
+    assert monitor.kind == "output"
+    assert monitor.kwargs["blocksize"] == 256 and monitor.kwargs["samplerate"] == 48000
+
+    step = 1e-5
+    pos = [0]
+    heard = []
+    for _ in range(60):
+        values = (np.arange(pos[0] + 1, pos[0] + 257) * step).astype(np.float32)
+        pos[0] += 256
+        stream.run_block(np.stack([values, values], axis=1))
+        heard.append(monitor.run_block()[:, 0])
+    got = np.round(np.concatenate(heard).astype(np.float64) / step)
+    live = np.flatnonzero(got > 0)
+    tail = got[live[0] + 256 :]  # past the first block, which fades in
+    assert tail.size > 50 * 256 and np.all(tail > 0), "the headphones ran dry"
+    assert np.all(np.diff(tail) == 1), "a piece of the voice was skipped"
+    manager.stop_engine()
+    # the next start takes the new settings, for both streams
+    manager.config.sample_rate = 48000
+    assert manager.start_engine(MIC, CABLE_IN, HEADPHONES)
+    assert fake_sd.streams[-2].kwargs["blocksize"] == new_block and fake_sd.streams[-1].kwargs["blocksize"] == new_block
+    manager.stop_engine()
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_hear_myself_drift_jump_is_crossfaded(fake_sd, seed):
     """When the headphones' clock runs slower than the mic's, the ring jumps ~20 ms ahead each time too much is queued.
