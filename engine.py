@@ -348,6 +348,8 @@ class WaitFreeSpscRingBuffer:
     _FADE_RAMPS = tuple(np.linspace(1.0, 0.0, k, dtype=np.float32) for k in range(UNDERRUN_FADE + 1))
     # and the fade-ins for the audio that follows the gap
     _FADE_IN_RAMPS = tuple(np.ascontiguousarray(r[::-1]) for r in _FADE_RAMPS)
+    # A drift-guard jump: how much of what would have come next is kept for the consumer's crossfade (3 ms at 48 kHz)
+    SKIP_FADE = 128
 
     def __init__(
         self, capacity: int = 16384, max_lag_samples: int = 1536, target_cushion: int = 512, unprime_after_blocks: int = 10
@@ -372,6 +374,10 @@ class WaitFreeSpscRingBuffer:
         # Set by the writer's side (a plain int: read once per priming); _preroll_left counts it down (-1: not started)
         self.preroll: int = 0
         self._preroll_left: int = -1
+        # The last read jumped forward (the drift guard): its first ``skipped`` samples follow on from _skip_tail[:skipped]
+        # only after a jump of up to a few thousand samples. Consumer-owned: the consumer clears it once it has used it.
+        self.skipped: int = 0
+        self._skip_tail = np.zeros(self.SKIP_FADE, dtype=np.float32)
 
     def reset(self) -> None:
         """Clears cursors and unprimes so next stream begins with fresh cushion."""
@@ -381,6 +387,7 @@ class WaitFreeSpscRingBuffer:
         self._underrun_blocks = 0
         self._after_gap = False
         self._preroll_left = -1
+        self.skipped = 0
         self._buf.fill(0.0)
 
     def available_read(self) -> int:
@@ -469,6 +476,17 @@ class WaitFreeSpscRingBuffer:
         # Clock-drift guard: prevent buildup of side-tone latency, but retain cushion so
         # the very next callback does not immediately underflow
         if avail > self._max_lag:
+            # Keep what would have come next, so the consumer can crossfade across the jump (see skipped): this read
+            # itself stays exact stream samples
+            k = n if n < self.SKIP_FADE else self.SKIP_FADE
+            old_idx = r_pos & self.mask
+            if old_idx + k <= self.capacity:
+                self._skip_tail[:k] = self._buf[old_idx : old_idx + k]
+            else:
+                first = self.capacity - old_idx
+                self._skip_tail[:first] = self._buf[old_idx:]
+                self._skip_tail[first:k] = self._buf[: k - first]
+            self.skipped = k
             # never closer to the writer than this read: a block larger than the cushion would otherwise run past the
             # write cursor into audio from a lap ago (avail >= n here, so the cursor still only moves forward)
             r_pos = w_pos - max(cushion, n)
@@ -3046,6 +3064,12 @@ class AudioEngineManager:
     # Hear Myself's ring jumps to the newest audio once more than this is queued (clock drift between the two devices);
     # never less than three blocks, or two unsynced streams one block apart (normal jitter) would trip it
     MONITOR_MAX_LAG = 1536
+    # equal-power fades for the drift guard's jump, one pair per length (made once: nothing is allocated in the callback)
+    _SKIP_FADE_IN = tuple(
+        np.sin(0.5 * np.pi * np.arange(1, k + 1, dtype=np.float64) / (k + 1)).astype(np.float32)
+        for k in range(WaitFreeSpscRingBuffer.SKIP_FADE + 1)
+    )
+    _SKIP_FADE_OUT = tuple(np.ascontiguousarray(r[::-1]) for r in _SKIP_FADE_IN)
 
     def __init__(self, config: AppConfig, on_status: Optional[Callable[[str], None]] = None):
         self.config = config
@@ -3089,6 +3113,7 @@ class AudioEngineManager:
         self._monitor_ramp = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # the monitor callback's own (another thread)
         self._monitor_volume_applied: float = float(config.monitor_volume)  # the Hear Myself volume the last block had
         self._scratch_monitor = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # a block written at a ramped volume
+        self._skip_mix = np.zeros(WaitFreeSpscRingBuffer.SKIP_FADE, dtype=np.float32)  # the monitor callback's own
         self._scratch_out = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._silence = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # what the effects hear while muted (never written)
         self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
@@ -3373,6 +3398,18 @@ class AudioEngineManager:
         ring = self.monitor_ring
         heard = outdata[:, 0] if outdata.ndim > 1 else outdata
         ring.read_into(heard)
+        k = ring.skipped
+        if k:
+            # The headphones' clock ran slower than the mic's and the ring jumped ~20 ms ahead to keep the delay down:
+            # mid-waveform, a click in the player's ears every few minutes of drift. Crossfade (equal power: the two
+            # sides are unrelated points of the voice) from what would have come next into where the read landed.
+            ring.skipped = 0
+            head = heard[:k]
+            fade_in, fade_out = self._SKIP_FADE_IN[k], self._SKIP_FADE_OUT[k]
+            np.multiply(head, fade_in, out=head)
+            tail = self._skip_mix[:k]
+            np.multiply(ring._skip_tail[:k], fade_out, out=tail)
+            np.add(head, tail, out=head)
         # Hear Myself fades in and out over one block instead of cutting in or out mid-word: switched on or off, the
         # first block after the monitor opens, and the voice coming back after the ring ran dry (a block the ring could
         # not fill counts as silence, so the voice is faded out under it and faded in again when it returns)

@@ -291,6 +291,43 @@ def test_hear_myself_keeps_every_block_at_large_buffers(fake_sd, block):
     manager.stop_engine()
 
 
+@pytest.mark.parametrize("seed", SEEDS)
+def test_hear_myself_drift_jump_is_crossfaded(fake_sd, seed):
+    """When the headphones' clock runs slower than the mic's, the ring jumps ~20 ms ahead each time too much is queued.
+    The jump landed mid-waveform: a click in the player's ears every few minutes of drift (every few seconds here).
+    It is now crossfaded from what would have come next, so the waveform never steps."""
+    rng = np.random.default_rng(seed)
+    block = int(rng.choice([128, 256, 512]))
+    manager, stream, _ = started_engine(
+        fake_sd, hear_myself=True, monitor_volume=1.0, bypass_effects=True, block_size=block
+    )
+    monitor = fake_sd.streams[-1]
+    f = float(rng.uniform(150, 400))
+    pos = [0]
+
+    def main_block():
+        t = (np.arange(pos[0], pos[0] + block) / 48000.0).astype(np.float64)
+        values = (0.5 * np.sin(2 * np.pi * f * t)).astype(np.float32)
+        pos[0] += block
+        stream.run_block(np.stack([values, values], axis=1))
+
+    heard, jumps = [], 0
+    extra_every = int(rng.integers(3, 6))
+    for i in range(240):
+        main_block()
+        if i % extra_every == 0:
+            main_block()  # the mic's clock is faster: an extra block now and then
+        jumps += manager.monitor_ring.available_read() > manager.monitor_ring._max_lag
+        heard.append(monitor.run_block()[:, 0].copy())
+    got = np.concatenate(heard).astype(np.float64)
+    live = np.flatnonzero(np.abs(got) > 0)
+    got = got[live[0] + block :]  # past the monitor's fade-in
+    natural = 2 * np.pi * f / 48000.0 * 0.5  # the largest step of the sine itself
+    assert jumps >= 3
+    assert np.abs(np.diff(got)).max() < natural + 0.03, np.abs(np.diff(got)).max()
+    manager.stop_engine()
+
+
 def test_hear_myself_volume_changes_are_ramped(fake_sd):
     """The headphones got the new volume from one block to the next: dragging the slider was a zipper of small steps,
     and a big jump a click. A change now ramps across one block."""
