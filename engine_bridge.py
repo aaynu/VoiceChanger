@@ -392,19 +392,25 @@ class EngineBridge(QObject):
         """The buffer size the audio streams actually use (a change in the UI only applies at the next start)."""
         return self._running_block_size if self.engine and self.engine.is_running else self.config.block_size
 
+    def _sample_rate(self) -> int:
+        """The rate the audio streams actually run at. A profile loaded while they run sets the next start's rate: the
+        Live page showed that one (and timed every block by it, so the load and the round trip were off) right away."""
+        return self.engine.stream_rate if self.engine and self.engine.is_running else self.config.sample_rate
+
     def _engine_payload(self) -> dict:
         cfg = self.config
         running = bool(self.engine and self.engine.is_running)
         error = (self.engine.last_error if self.engine else "") or ""
         block = self._block_size()
+        rate = self._sample_rate()
         return {
             "state": "running" if running else ("error" if error else "stopped"),
             "running": running,
             "text": self.engine.status_text if self.engine else "STOPPED",
             "error": error,
             "block_size": block,
-            "sample_rate": cfg.sample_rate,
-            "block_ms": block / cfg.sample_rate * 1000.0,
+            "sample_rate": rate,
+            "block_ms": block / rate * 1000.0,
             "driver_latency_ms": list(self.engine.stream_latency_ms) if running else [0.0, 0.0],
         }
 
@@ -622,7 +628,7 @@ class EngineBridge(QObject):
             )
             self._callback_errors_logged = errors
         block_size = self._block_size()
-        block_ms = block_size / cfg.sample_rate * 1000.0
+        block_ms = block_size / self._sample_rate() * 1000.0
         peak = t["peak_dsp_ms"] or t["dsp_ms"]
         driver_ms = sum(self.engine.stream_latency_ms) if self.engine.is_running else 0.0
         driver_ms = driver_ms if driver_ms > 0.0 else 6.0  # until the driver reports its buffering, assume a typical 6 ms
@@ -1270,7 +1276,7 @@ class EngineBridge(QObject):
             "input": self._label_for("input"),
             "output": self._label_for("output"),
             "monitor": self._label_for("monitor"),
-            "sample_rate": cfg.sample_rate,
+            "sample_rate": self._sample_rate(),
             "block_size": self._block_size(),
             "preset": cfg.active_preset,
             "flags": self._flags_payload(),

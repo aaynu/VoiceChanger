@@ -3182,6 +3182,11 @@ class AudioEngineManager:
             "callback_errors": self.callback_errors,
         }
 
+    @property
+    def stream_rate(self) -> int:
+        """The sample rate the running streams were opened with (a profile's new rate only applies at the next start)."""
+        return self._stream_rate
+
     def callback_silence_s(self) -> float:
         """Seconds since the main stream's callback last ran (0 while stopped, and before its first call)."""
         last = self._last_cb_t0

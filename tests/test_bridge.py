@@ -436,6 +436,30 @@ def test_a_profile_that_turns_hear_myself_on_opens_the_headphones(bridge, isolat
     bridge.call("toggle_engine")
 
 
+def test_a_profile_loaded_while_running_does_not_change_the_rate_on_screen(bridge, isolated_home):
+    """A profile's sample rate and buffer size apply at the next start. The Live page (and a problem report) showed
+    the profile's rate at once, and timed each block by it: the block length, the load and the round trip were all off
+    while the streams kept running at the old rate."""
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    path = isolated_home / "cwd" / "rate.json"
+    eng.save_profile(eng.AppConfig(sample_rate=44100, block_size=1024), path)
+    bridge.call("load_profile", str(path))
+    bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    assert bridge.obj.config.sample_rate == 44100 and bridge.obj.config.block_size == 1024
+    state = bridge.last("engine_state_changed")
+    assert state["sample_rate"] == 48000 and state["block_size"] == 256
+    assert state["block_ms"] == pytest.approx(256 / 48.0)
+    bridge.got["status_updated"].clear()  # a meter update from after the load
+    status = bridge.wait("status_updated", where=lambda s: s["running"])
+    assert status["block_ms"] == pytest.approx(256 / 48.0) and status["block_size"] == 256
+    assert bridge.obj._diagnostics_snapshot("")["sample_rate"] == 48000
+    bridge.got["engine_state_changed"].clear()
+    bridge.call("toggle_engine")
+    state = bridge.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    assert state["sample_rate"] == 44100 and state["block_size"] == 1024  # what the next start will use
+
+
 def test_reset_closes_the_hear_myself_headphones(bridge):
     bridge.call("set_flag", "hear_myself", True)
     bridge.call("toggle_engine")
