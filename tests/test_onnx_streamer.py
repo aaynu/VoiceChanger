@@ -242,10 +242,46 @@ def test_worker_streams_converted_voice_and_never_leaks_the_raw_one(onnx_models,
         want = f * 2 ** (semis / 12)
         assert abs(streamed_freq(out, first[0]) - want) / want < 0.02
         assert streamer.error_count == 0, streamer.last_error
-        assert streamer.convert_ms > 0.0 and streamer.delay_ms() == pytest.approx(340.0 + streamer.convert_ms)
+        preroll_ms = streamer._out_ring.preroll * 1000.0 / 48000
+        assert eng.ONNXVoiceStreamer.PREROLL_MIN_MS <= preroll_ms <= eng.ONNXVoiceStreamer.PREROLL_MAX_MS
+        assert streamer.convert_ms > 0.0 and streamer.delay_ms() == pytest.approx(180.0 + preroll_ms + streamer.convert_ms)
     finally:
         streamer.unload()
     assert streamer.delay_ms() == 0.0 and streamer.convert_ms == 0.0
+
+
+def test_ai_voice_starts_a_pre_roll_after_the_first_hop_not_a_whole_hop_later(onnx_models):
+    """The output used to wait until two hops were queued: 340 ms behind the mic plus the conversion, with any model.
+    It now starts a pre-roll (60-160 ms, sized from the conversion times) after the first hop: about 100 ms sooner
+    with a fast model."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        assert streamer._out_ring.preroll == int(eng.ONNXVoiceStreamer.PREROLL_MIN_MS * 48)  # the stand-in is fast
+        n = 48000
+        raw = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(n) / 48000)).astype(np.float32)
+        out = _stream(streamer, raw)
+        onset = int(np.flatnonzero(out)[0])
+        chunk, hop = eng.ONNXVoiceStreamer.CHUNK_SAMPLES, eng.ONNXVoiceStreamer.HOP_SAMPLES
+        assert onset >= chunk + streamer._out_ring.preroll - 256
+        assert onset < chunk + hop - 2400, onset  # at least 50 ms sooner than the old 340 ms
+        assert np.abs(out[-4800:]).max() > 0.05  # and it keeps flowing
+    finally:
+        streamer.unload()
+
+
+def test_slow_conversions_widen_the_pre_roll():
+    streamer = eng.ONNXVoiceStreamer(48000)
+    lo, hi = eng.ONNXVoiceStreamer.PREROLL_MIN_MS, eng.ONNXVoiceStreamer.PREROLL_MAX_MS
+    streamer._update_preroll(5.0)
+    assert streamer._out_ring.preroll == int(lo * 48)
+    streamer._update_preroll(80.0)
+    assert streamer._out_ring.preroll == int((1.3 * 80.0 + 15.0) * 48)
+    streamer._update_preroll(400.0)
+    assert streamer._out_ring.preroll == int(hi * 48)  # never more than the old fixed margin
+    for _ in range(400):
+        streamer._update_preroll(5.0)  # a spike long ago is forgotten
+    assert streamer._out_ring.preroll == int(lo * 48)
 
 
 def test_worker_goes_quiet_after_speech_and_fades(onnx_models):

@@ -349,7 +349,9 @@ class WaitFreeSpscRingBuffer:
     # and the fade-ins for the audio that follows the gap
     _FADE_IN_RAMPS = tuple(np.ascontiguousarray(r[::-1]) for r in _FADE_RAMPS)
 
-    def __init__(self, capacity: int = 16384, max_lag_samples: int = 1536, target_cushion: int = 512):
+    def __init__(
+        self, capacity: int = 16384, max_lag_samples: int = 1536, target_cushion: int = 512, unprime_after_blocks: int = 10
+    ):
         if capacity <= 0 or capacity & (capacity - 1):
             raise ValueError("capacity must be a power of two (the cursors wrap with '& mask')")
         self.capacity = capacity
@@ -359,9 +361,17 @@ class WaitFreeSpscRingBuffer:
         self._read_pos: int = 0
         self._max_lag = max_lag_samples
         self._target_cushion = target_cushion
+        # consecutive dry reads after which the reader waits for a fresh cushion (and pre-roll) before playing again
+        self._unprime_after = unprime_after_blocks
         self._primed = False
         self._underrun_blocks: int = 0
         self._after_gap = False  # the last read ran dry: the next audio read starts mid-waveform and is faded in
+        # Samples of silence the reader waits out after the cushion is there, before it starts (0: none). For a writer
+        # that delivers in bursts (the AI voice: one 160 ms hop per chunk) a time margin after the first burst is what
+        # absorbs a late one; a cushion of two bursts was a whole burst of margin whether it was needed or not.
+        # Set by the writer's side (a plain int: read once per priming); _preroll_left counts it down (-1: not started)
+        self.preroll: int = 0
+        self._preroll_left: int = -1
 
     def reset(self) -> None:
         """Clears cursors and unprimes so next stream begins with fresh cushion."""
@@ -370,6 +380,7 @@ class WaitFreeSpscRingBuffer:
         self._primed = False
         self._underrun_blocks = 0
         self._after_gap = False
+        self._preroll_left = -1
         self._buf.fill(0.0)
 
     def available_read(self) -> int:
@@ -407,13 +418,21 @@ class WaitFreeSpscRingBuffer:
 
         cushion = min(self._target_cushion, max(n, self._max_lag // 2))
 
-        # Initial priming / underrun recovery: wait until we have a healthy cushion
+        # Initial priming / underrun recovery: wait until we have a healthy cushion (and then the pre-roll, if any)
         if not self._primed:
-            if avail >= cushion:
-                self._primed = True
-            else:
+            if avail < cushion:
                 out.fill(0.0)
                 return
+            if self.preroll > 0:
+                if self._preroll_left < 0:
+                    self._preroll_left = self.preroll
+                if self._preroll_left > 0:
+                    left = self._preroll_left - n
+                    self._preroll_left = left if left > 0 else 0  # 0: waited out (-1 would start it again)
+                    out.fill(0.0)
+                    return
+            self._primed = True
+            self._preroll_left = -1
 
         if avail < n:
             # Handle micro-underrun smoothly without violent unpriming:
@@ -441,7 +460,7 @@ class WaitFreeSpscRingBuffer:
             self._underrun_blocks += 1
             # Unprime after brief starvation (~10 blocks = ~53ms) so subsequent speech
             # starts with a healthy 2-chunk cushion without underrunning on GPU latency
-            if self._underrun_blocks > 10:
+            if self._underrun_blocks > self._unprime_after:
                 self._primed = False
             return
 
@@ -503,6 +522,7 @@ class WaitFreeSpscRingBuffer:
         self._primed = False
         self._underrun_blocks = 0
         self._after_gap = False
+        self._preroll_left = -1
 
     def skip_to_latest(self, keep_samples: int) -> None:
         """Discards older unread samples so only the most recent keep_samples remain unread."""
@@ -1467,6 +1487,14 @@ class ONNXVoiceStreamer:
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
     STALE_OUTPUT_S = 0.25    # a gap this long between callback feeds means queued output is from before a pause
+    # The output starts PREROLL_FACTOR x the slowest recent conversion + PREROLL_EXTRA_MS after the first hop is queued,
+    # within [PREROLL_MIN_MS, PREROLL_MAX_MS] (see _update_preroll). PREROLL_MAX_MS is the margin the old two-hop cushion
+    # always gave.
+    PREROLL_MIN_MS = 60.0
+    PREROLL_MAX_MS = 160.0
+    PREROLL_FACTOR = 1.3
+    PREROLL_EXTRA_MS = 15.0
+    PEAK_DECAY = 0.98        # per converted chunk: the slowest recent conversion forgets a spike over ~5 s of speech
 
     # f0 search range and YIN thresholds (see _extract_f0)
     F0_MIN_HZ = 50.0
@@ -1486,7 +1514,12 @@ class ONNXVoiceStreamer:
         self._hubert_dtype = np.float32
         self._rvc_inputs: List[Tuple[str, str, type, int]] = []  # (name, kind, dtype, noise channels)
         self._in_ring = WaitFreeSpscRingBuffer(capacity=131072, max_lag_samples=48000, target_cushion=self.CHUNK_SAMPLES)
-        self._out_ring = WaitFreeSpscRingBuffer(capacity=131072, max_lag_samples=48000, target_cushion=self.HOP_SAMPLES * 2)
+        # One hop of cushion, then the pre-roll (see _update_preroll). A hop that arrives late anyway sends the reader
+        # back to waiting for a fresh hop and pre-roll at once (unprime_after_blocks=0): resuming the moment the late hop
+        # landed left no margin at all, and the next slow conversion was another gap.
+        self._out_ring = WaitFreeSpscRingBuffer(
+            capacity=131072, max_lag_samples=48000, target_cushion=self.HOP_SAMPLES, unprime_after_blocks=0
+        )
         self._worker_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self.current_pitch_semitones: float = 0.0
@@ -1501,6 +1534,8 @@ class ONNXVoiceStreamer:
         self._resume_write_pos: int = 0
         self._feed_generation: int = 0
         self.convert_ms: float = 0.0  # how long the worker took for its last chunk (model + post-processing)
+        self._convert_peak_ms: float = 0.0  # the slowest recent conversion (decays; see _update_preroll)
+        self._update_preroll(0.0)
 
         # Precompute raised-cosine overlap-add crossfade envelopes
         self._fade_out = (np.cos(np.linspace(0.0, np.pi / 2.0, self.OVERLAP_SAMPLES, dtype=np.float32)) ** 2)
@@ -1942,6 +1977,7 @@ class ONNXVoiceStreamer:
                 # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, spectral tilt)
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
                 self.convert_ms = (time.perf_counter() - t_convert) * 1000.0
+                self._update_preroll(self.convert_ms)
                 if self._feed_generation != seen_generation:
                     continue  # this chunk is from before a pause that ended while it was converted: drop it
                 if stop.is_set():
@@ -1970,6 +2006,18 @@ class ONNXVoiceStreamer:
                 prev_tail = None
                 self.error_count += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
+
+    def _update_preroll(self, convert_ms: float) -> None:
+        """Sizes the output's start margin from how long conversions take. The worker writes one hop each time a chunk
+        is converted, and the callback reads steadily from the moment it starts: every later hop must be converted by
+        the time the reader reaches it, so the margin after the first hop must cover the slowest conversion (the first
+        hop is usually a pause, written at once without the model). The output used to wait for two hops instead, a
+        fixed 160 ms margin: 340 ms of delay plus the conversion even when the model takes 20 ms on a GPU. A margin
+        that turns out short costs one gap, after which the reader runs that much later and the margin holds."""
+        self._convert_peak_ms = max(float(convert_ms), self._convert_peak_ms * self.PEAK_DECAY)
+        margin = self.PREROLL_FACTOR * self._convert_peak_ms + self.PREROLL_EXTRA_MS
+        margin = min(max(margin, self.PREROLL_MIN_MS), self.PREROLL_MAX_MS)
+        self._out_ring.preroll = int(margin * self.sr / 1000.0)
 
     def _join_head(self, prev_tail: Optional[np.ndarray], head: np.ndarray) -> np.ndarray:
         """The chunk's first 20 ms crossfaded with the previous chunk's last 20 ms (or faded in when there is none).
@@ -2225,6 +2273,11 @@ class ONNXVoiceStreamer:
                 # shape before the first word, and a model that cannot run is reported now instead of going quiet.
                 try:
                     self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
+                    # and once more, timed (the first run includes compiling the kernels): it sizes the output margin
+                    t_test = time.perf_counter()
+                    self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
+                    self._convert_peak_ms = 0.0
+                    self._update_preroll((time.perf_counter() - t_test) * 1000.0)
                 except Exception as exc:
                     self.unload()
                     return False, f"The voice model could not run a test chunk ({type(exc).__name__}: {exc})."
@@ -2252,18 +2305,19 @@ class ONNXVoiceStreamer:
             return False, str(exc)
 
     def delay_ms(self) -> float:
-        """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms) and the
-        output starts once two hops (320 ms) are queued, so the first sample of each hop comes out (HOP + CHUNK) /
-        rate later (340 ms at 48 kHz, measured 341 ms with an instant model), plus the conversion itself. 0 when no
-        RVC model runs (a direct model converts inside the callback)."""
+        """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms), and the
+        output starts the pre-roll after the first hop is queued, so the first sample of each hop comes out
+        (CHUNK + pre-roll) / rate later (240 ms at 48 kHz with a fast model: 60 ms of pre-roll), plus the conversion
+        itself. 0 when no RVC model runs (a direct model converts inside the callback)."""
         if not (self.active and self.is_rvc):
             return 0.0
-        return (self.HOP_SAMPLES + self.CHUNK_SAMPLES) * 1000.0 / self.sr + self.convert_ms
+        return (self.CHUNK_SAMPLES + self._out_ring.preroll) * 1000.0 / self.sr + self.convert_ms
 
     def unload(self) -> None:
         """Forgets the model (and frees its memory). Stops the background worker thread."""
         self.active = False
         self.convert_ms = 0.0
+        self._convert_peak_ms = 0.0
         self._stop_worker()
         self.loaded_path = ""
         self.session = None

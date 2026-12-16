@@ -367,9 +367,11 @@ def test_ai_model_only_loads_when_the_ai_voice_is_on(fake_sd, onnx_models):
     manager.config.enable_onnx = True
     assert manager.start_engine(MIC, CABLE_IN, None)
     assert manager.dsp.onnx_streamer.active and manager.onnx_message.startswith("RVC Loaded")
-    # the round trip on the Live page includes the AI voice's buffering (two hops queued + one chunk) and conversion
+    # the round trip on the Live page includes the AI voice's buffering (one chunk + the pre-roll) and conversion
     manager.dsp.onnx_streamer.convert_ms = 42.0
-    assert manager.read_telemetry()["ai_delay_ms"] == pytest.approx(340.0 + 42.0)
+    preroll_ms = manager.dsp.onnx_streamer._out_ring.preroll / 48.0
+    assert 60.0 <= preroll_ms <= 160.0
+    assert manager.read_telemetry()["ai_delay_ms"] == pytest.approx(180.0 + preroll_ms + 42.0)
     manager.config.enable_onnx = False  # switched back to the presets: no AI delay in the estimate
     assert manager.read_telemetry()["ai_delay_ms"] == 0.0
     manager.config.enable_onnx = True
