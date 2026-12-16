@@ -1565,7 +1565,6 @@ class ONNXVoiceStreamer:
         # Streaming context state (worker-thread owned)
         self._ctx_16k = np.zeros(self.CTX_SAMPLES_16K, dtype=np.float32)
         self._has_ctx = False
-        self._last_feat_frame: Optional[np.ndarray] = None
         self._rnd_cache: Optional[np.ndarray] = None
 
         # Bio-acoustic & prosody trackers
@@ -1609,7 +1608,6 @@ class ONNXVoiceStreamer:
     def _reset_stream_state(self) -> None:
         self._ctx_16k.fill(0.0)
         self._has_ctx = False
-        self._last_feat_frame = None
         self._rnd_cache = None
         self._speech_hangover = 0
         self._ou_jitter_state = 0.0
@@ -1726,8 +1724,12 @@ class ONNXVoiceStreamer:
 
     def _interpolate_feats_100hz(self, feats_50hz: np.ndarray) -> np.ndarray:
         """
-        Replaces staircase np.repeat(feats_50hz, 2, axis=1) with smooth linear 100 Hz upsampling
-        and cross-chunk latent trajectory continuity (compensating for missing FAISS .index).
+        Replaces staircase np.repeat(feats_50hz, 2, axis=1) with smooth linear 100 Hz upsampling.
+        Each chunk's features start 80 ms before it (the causal context), so consecutive chunks' features overlap and
+        need no stitching. (The first frame used to be blended 25% with the previous chunk's last frame for
+        "continuity", but that frame lies 80 ms after this one: 1280 samples at 16 kHz, (chunk end - 280) versus
+        (hop - context + 40). Every chunk's first frame carried a quarter of the sound from 80 ms later, which the
+        generator's attention spreads over the whole chunk.)
         """
         b, t50, c = feats_50hz.shape
         out = np.empty((b, t50 * 2, c), dtype=feats_50hz.dtype)
@@ -1737,11 +1739,6 @@ class ONNXVoiceStreamer:
         if t50 > 1:
             out[:, 1:-1:2, :] = 0.5 * (feats_50hz[:, :-1, :] + feats_50hz[:, 1:, :])
         out[:, -1, :] = feats_50hz[:, -1, :]
-
-        # Smooth first boundary frame with previous chunk's feature state if available
-        if self._last_feat_frame is not None and self._last_feat_frame.shape == (b, c):
-            out[:, 0, :] = 0.75 * out[:, 0, :] + 0.25 * self._last_feat_frame
-        self._last_feat_frame = feats_50hz[:, -1, :].copy()
         return out
 
     def _phase_locked_splice(self, synth_full: np.ndarray, prev_tail: Optional[np.ndarray]) -> np.ndarray:

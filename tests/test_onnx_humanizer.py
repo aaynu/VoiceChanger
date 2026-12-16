@@ -39,6 +39,59 @@ def _rising_zero_crossings(y):
     return z + (-y[z]) / (y[z + 1] - y[z])
 
 
+def test_each_chunks_features_are_its_own_at_its_own_time(onnx_models):
+    """A chunk's features start 80 ms before it (the causal context), so the previous chunk's last HuBERT frame lies
+    80 ms after this chunk's first one. Blending the two "for continuity" put a quarter of the sound from 80 ms later
+    into every chunk's first frame. The generator now gets exactly HuBERT's frames, upsampled, whatever came before."""
+    s = eng.ONNXVoiceStreamer(48000)
+    # where the frames sit, from HuBERT's front end (400-sample receptive field, 320 hop) and the 160-sample padding:
+    # the previous chunk's last frame against this chunk's first, in 16 kHz samples from the previous chunk's start
+    frames = (s.CTX_SAMPLES_16K + s.CHUNK_SAMPLES_16K + 320 - 400) // 320 + 1
+    assert 2 * frames == s.TOTAL_FRAMES_100HZ
+    prev_last = -s.CTX_SAMPLES_16K + 320 * (frames - 1) + 200 - 160
+    this_first = s.HOP_SAMPLES_16K - s.CTX_SAMPLES_16K + 200 - 160
+    assert prev_last - this_first == 1280  # 80 ms apart: not neighbours
+
+    rng = np.random.default_rng(3)
+    first = rng.standard_normal((1, 13, 768)).astype(np.float32)
+    second = rng.standard_normal((1, 13, 768)).astype(np.float32)
+    s._interpolate_feats_100hz(first)
+    out = s._interpolate_feats_100hz(second)
+    assert out.shape == (1, 26, 768)
+    assert np.array_equal(out[:, 0::2], second)  # the 50 Hz frames themselves, the first one included
+    assert np.allclose(out[:, 1:-1:2], 0.5 * (second[:, :-1] + second[:, 1:]))
+    assert np.array_equal(out[:, -1], second[:, -1])
+    fresh = eng.ONNXVoiceStreamer(48000)._interpolate_feats_100hz(second)
+    assert np.array_equal(out, fresh)  # nothing carries over from the chunk before
+
+    # and through the real streaming path: the generator receives the same features however the stream got here
+    assert s.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        s._stop_worker()
+        seen = []
+        real_feed = s._rvc_feed
+
+        def spy(feats, pitch, nsff0):
+            seen.append(np.array(feats, copy=True))
+            return real_feed(feats, pitch, nsff0)
+
+        s._rvc_feed = spy
+        t = np.arange(s.CHUNK_SAMPLES) / 48000.0
+        voice = (0.2 * np.sign(np.sin(2 * np.pi * 150 * t))).astype(np.float32)
+        noise = (0.05 * rng.standard_normal(s.CHUNK_SAMPLES)).astype(np.float32)
+        s._reset_stream_state()
+        s._convert(voice)
+        s._ctx_16k[:] = 0.0
+        s._has_ctx = False
+        s._convert(noise)                # a different chunk before ...
+        s._ctx_16k[:] = 0.0
+        s._has_ctx = False
+        s._convert(voice)                # ... does not change what this one is fed
+        assert np.array_equal(seen[0], seen[2])
+    finally:
+        s.unload()
+
+
 def test_phase_locked_splice_keeps_the_pitch_steady():
     """The splice used to shift the chunk's head into phase with the previous tail and then relax that offset back to
     zero across the chunk: a time warp, which played the middle of every chunk up to a few percent fast or slow. On a
