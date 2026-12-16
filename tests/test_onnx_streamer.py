@@ -196,6 +196,36 @@ def test_direct_model_runs_in_the_callback(onnx_models):
     streamer.unload()
 
 
+def test_a_model_that_cannot_convert_a_block_is_refused_at_load(onnx_models, tmp_path):
+    """Any ONNX file with one or two inputs loaded as a "Direct Model" and only failed later, on every block: HuBERT
+    picked by mistake as the voice said "Direct Model Loaded" and the AI voice stayed silent. A test block now goes
+    through it first, and a model that fails or returns something other than one waveform is refused with the reason."""
+    from onnx import TensorProto, helper
+
+    import onnx_models as om
+
+    streamer = eng.ONNXVoiceStreamer(48000)
+    ok, msg = streamer.load_model(str(onnx_models["hubert"]))  # wants [1, 1, N]: the callback's window cannot run
+    assert not ok and "not a voice model" in msg and "test block" in msg
+    assert not streamer.active and streamer.session is None and streamer.loaded_path == ""
+
+    features = helper.make_graph(  # runs, but returns frames of features, not a waveform
+        [helper.make_node("Reshape", ["audio", "shape"], ["out"])],
+        "features_stub",
+        [helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 4096])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 16, 256])],
+        [helper.make_tensor("shape", TensorProto.INT64, [3], [1, 16, 256])],
+    )
+    path = om._save(features, tmp_path / "features.onnx")
+    ok, msg = streamer.load_model(str(path))
+    assert not ok and "not one waveform" in msg and "(1, 16, 256)" in msg
+    assert not streamer.active and streamer.session is None
+
+    ok, msg = streamer.load_model(str(onnx_models["direct"]))  # a real waveform model still loads
+    assert ok and msg.startswith("Direct") and streamer.active
+    streamer.unload()
+
+
 def test_direct_model_failures_are_counted_and_silent(onnx_models):
     streamer = eng.ONNXVoiceStreamer(48000)
     assert streamer.load_model(str(onnx_models["direct"]))[0]

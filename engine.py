@@ -2322,6 +2322,10 @@ class ONNXVoiceStreamer:
             else:
                 self.is_rvc = False
                 self.input_name = inputs[0].name
+                problem = self._check_direct_model()
+                if problem:
+                    self.unload()
+                    return False, problem
                 self.active = True
                 self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
@@ -2332,6 +2336,32 @@ class ONNXVoiceStreamer:
             # held, the old worker's rings) that a status read or the next load would trip over
             self.unload()
             return False, str(exc)
+
+    def _check_direct_model(self) -> Optional[str]:
+        """A model that is not RVC runs in the callback, on the newest 4096 samples. One silent window goes through it
+        the same way before it is accepted: any ONNX file with one or two inputs (HuBERT itself, picked by mistake as
+        the voice) loaded as "Direct Model Loaded", then failed on every block, and the AI voice stayed silent with
+        the success message on screen; a model that returns something other than one waveform (features) would
+        have played numbers as sound. Returns why it cannot be used, or None."""
+        window = np.zeros((1, self.mirror_buf.W), dtype=np.float32)
+        try:
+            out = np.asarray(self.session.run(None, {self.input_name: window})[0])
+        except Exception as exc:
+            return (
+                "This is not a voice model V-COMMS can run: a test block through it failed "
+                f"({type(exc).__name__}: {exc}). Pick an RVC voice model (.onnx)."
+            )
+        if (
+            not np.issubdtype(out.dtype, np.floating)
+            or out.size < MAX_BLOCK_SIZE
+            or out.size != out.shape[-1]
+            or not np.isfinite(out).all()
+        ):
+            return (
+                f"This is not a voice model V-COMMS can run: it returns {out.dtype} {tuple(out.shape)}, not one "
+                "waveform. Pick an RVC voice model (.onnx)."
+            )
+        return None
 
     def delay_ms(self) -> float:
         """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms), and the
