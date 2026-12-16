@@ -152,6 +152,7 @@ class EngineBridge(QObject):
         self._pending: Dict[str, float] = {}
         self._path_test_running = False
         self._running_block_size = self.config.block_size
+        self._offered_block_sizes = tuple(BLOCK_SIZES)  # what the Devices page's buffer box lists (see _devices_payload)
         self._profile_path = appdata.profile_path()  # %APPDATA%\V-COMMS; presets sit next to it
         self._profile_autoloaded = False
         self._library = pr.PresetLibrary(self._profile_path.with_name(pr.LIBRARY_FILENAME))  # next to the profile
@@ -380,12 +381,16 @@ class EngineBridge(QObject):
         return d
 
     def _devices_payload(self) -> dict:
+        # A profile may set any buffer size from 32 to 2048 samples. Offered only 128 / 256 / 512, the Devices page fell
+        # back to showing 256 for a profile's 1024 (the engine then started at 1024, unlike what the box said). Its own
+        # size is offered too, and picking it again is accepted.
+        self._offered_block_sizes = tuple(sorted(set(BLOCK_SIZES) | {int(self.config.block_size)}))
         return {
             "inputs": list(self._inputs),
             "outputs": list(self._outputs),
             "selected": dict(self._selected),
             "block_size": self.config.block_size,
-            "block_sizes": list(BLOCK_SIZES),
+            "block_sizes": list(self._offered_block_sizes),
         }
 
     def _block_size(self) -> int:
@@ -504,7 +509,7 @@ class EngineBridge(QObject):
 
     @pyqtSlot(int)
     def set_block_size(self, samples: int) -> None:
-        if samples in BLOCK_SIZES:
+        if samples in BLOCK_SIZES or samples in self._offered_block_sizes:
             self.config.block_size = int(samples)
 
     @pyqtSlot()

@@ -183,6 +183,29 @@ def test_engine_start_stop_and_device_switch(bridge, fake_sd, seed):
         assert any(s.kind == "output" for s in fake_sd.streams)  # Hear Myself opened the headphone stream
 
 
+def test_a_profiles_own_buffer_size_is_offered_on_the_devices_page(bridge, isolated_home):
+    """A profile may set any buffer size from 32 to 2048, but the Devices page only listed 128, 256 and 512: for a
+    profile's 1024 it showed 256, and the engine then started at 1024. The profile's size is listed too, and picking it
+    again after another one works; a size that was never offered is still ignored."""
+    path = isolated_home / "cwd" / "big.json"
+    eng.save_profile(eng.AppConfig(block_size=1024), path)
+    bridge.call("load_profile", str(path))
+    bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    devices = bridge.last("devices_changed")
+    assert devices["block_size"] == 1024 and devices["block_sizes"] == [128, 256, 512, 1024]
+    bridge.call("set_block_size", 256)
+    assert pump(lambda: bridge.obj.config.block_size == 256)
+    bridge.call("set_block_size", 1024)  # still in the box: back to the profile's size
+    assert pump(lambda: bridge.obj.config.block_size == 1024)
+    bridge.call("set_block_size", 333)  # never offered: ignored
+    pump(timeout=0.05)
+    assert bridge.obj.config.block_size == 1024
+    eng.save_profile(eng.AppConfig(block_size=512), path)  # a profile with a standard size lists the standard ones
+    bridge.call("load_profile", str(path))
+    assert pump(lambda: bridge.last("devices_changed")["block_size"] == 512)
+    assert bridge.last("devices_changed")["block_sizes"] == [128, 256, 512]
+
+
 def test_a_device_switch_shows_the_buffer_size_it_restarted_with(bridge, fake_sd):
     """Switching the mic restarts the streams with the buffer size picked meanwhile; the Live page kept the old one."""
     bridge.call("toggle_engine")

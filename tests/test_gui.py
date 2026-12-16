@@ -226,6 +226,16 @@ def test_device_boxes(window, seed):
     assert pump(lambda: abs(window.bridge.config.monitor_volume - (seed % 21) * 5 / 100) < 1e-9)
 
 
+def test_buffer_box_shows_a_profiles_own_size(window):
+    """For a profile's 1024-sample buffer the box fell back to showing 256 while the engine used 1024."""
+    dv = window.devicesView
+    data = window.bridge._devices_payload()
+    dv.apply_devices({**data, "block_size": 1024, "block_sizes": [128, 256, 512, 1024]})
+    assert dv.blockCombo.currentData() == 1024 and dv.blockCombo.currentText().startswith("1024 samples")
+    dv.apply_devices({**data, "block_size": 512, "block_sizes": [128, 256, 512]})
+    assert dv.blockCombo.currentData() == 512 and dv.blockCombo.count() == 3
+
+
 def test_path_test_results_render(window, fake_sd):
     fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
     fake_sd.playrec_fn = lambda sent: sent * 0.9
