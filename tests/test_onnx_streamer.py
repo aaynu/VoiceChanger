@@ -292,6 +292,42 @@ def test_reloading_never_leaves_two_workers(onnx_models, seed):
     assert streamer._worker_thread is None
 
 
+def test_load_resets_the_rings_before_the_callback_is_let_in(onnx_models, monkeypatch):
+    """The callback writes the input ring and reads the output ring whenever the streamer is active. Loading a model
+    used to switch it active first and reset both rings after, under a callback that could be halfway through a read:
+    its stale cursor then left the output ring "emptier than empty" and the AI voice silent for minutes."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    seen = []
+    real_reset = eng.WaitFreeSpscRingBuffer.reset
+
+    def recording_reset(ring):
+        if ring is streamer._in_ring or ring is streamer._out_ring:
+            seen.append(streamer.active)
+        real_reset(ring)
+
+    monkeypatch.setattr(eng.WaitFreeSpscRingBuffer, "reset", recording_reset)
+    try:
+        for model in ("rvc_okada", "rvc_webui", "rvc_okada"):  # a first load, then switching models while "running"
+            assert streamer.load_model(str(onnx_models[model]))[0]
+            assert streamer.active
+        assert seen and not any(seen), seen
+    finally:
+        streamer.unload()
+
+
+def test_worker_recovers_when_its_input_cursor_raced_a_reset(onnx_models):
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        streamer._in_ring._read_pos = streamer._in_ring._write_pos + 3_000_000  # ~1 minute ahead of the writer
+        speech = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(48000) / 48000)).astype(np.float32)
+        out = _stream(streamer, speech)
+        assert np.abs(out[-4800:]).max() > 0.05, "the worker is still waiting for the writer to catch up"
+        assert streamer.error_count == 0, streamer.last_error
+    finally:
+        streamer.unload()
+
+
 def test_worker_records_errors_instead_of_hiding_them(onnx_models):
     streamer = eng.ONNXVoiceStreamer(48000)
     assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]

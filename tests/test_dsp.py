@@ -166,6 +166,29 @@ def test_spsc_underrun_fades_and_reprimes(seed):
     assert np.all(out == 1.0)
 
 
+@pytest.mark.parametrize("seed", SEEDS)
+def test_spsc_read_cursor_ahead_of_the_writer_heals_at_once(seed):
+    """A reset from another thread that races a read in progress leaves the read cursor where the old stream was,
+    far ahead of the writer's fresh one. The reader used to wait for the writer to catch up: silence for as long as
+    the stream had run before (an hour of play, an hour of silence). It must start again from the writer."""
+    rng = np.random.default_rng(seed)
+    ring = eng.WaitFreeSpscRingBuffer(max_lag_samples=1536, target_cushion=512)
+    block = int(rng.choice([128, 256, 512]))
+    ring._read_pos = int(rng.integers(block, 10_000_000))  # what the race leaves behind (writer at 0)
+    out = np.zeros(block, np.float32)
+    played = False
+    for _ in range(8):
+        ring.write(np.ones(block, np.float32))
+        ring.read_into(out)
+        assert 0 <= ring.available_read() <= 1536
+        played = played or bool(out.any())
+    assert played, "still waiting for the writer to catch up"
+    with traced_peak() as m:
+        ring._read_pos = ring._write_pos + 5000
+        ring.read_into(out)
+    assert m["peak"] < 512
+
+
 def test_spsc_rejects_non_power_of_two():
     with pytest.raises(ValueError):
         eng.WaitFreeSpscRingBuffer(capacity=1000)

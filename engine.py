@@ -381,6 +381,13 @@ class WaitFreeSpscRingBuffer:
         w_pos = self._write_pos
         r_pos = self._read_pos
         avail = w_pos - r_pos
+        if avail < 0:
+            # The read cursor is ahead of the writer, which an SPSC ring never does on its own: a reset from a third
+            # thread raced a read in progress. Waiting for the writer to catch up meant silence for as long as the
+            # stream had run; start again from the writer instead (a consumer-only move)
+            r_pos = w_pos
+            self._read_pos = r_pos
+            avail = 0
 
         cushion = min(self._target_cushion, max(n, self._max_lag // 2))
 
@@ -1857,6 +1864,9 @@ class ONNXVoiceStreamer:
                 self._reset_stream_state()
 
             avail = self._in_ring.available_read()
+            if avail < 0:
+                self._in_ring.discard_unread()  # cursors raced a reset (see read_into): start from the newest input
+                continue
             if avail < total_chunk:
                 stop.wait(0.005)
                 continue
@@ -2201,8 +2211,11 @@ class ONNXVoiceStreamer:
                     return False, f"The voice model could not run a test chunk ({type(exc).__name__}: {exc})."
 
                 self._reset_stream_state()
-                self.active = True
+                # The rings are reset (by _start_worker) before the callback is let in. Reset while it ran, a read in
+                # progress stored its old cursor back over the reset one: the output ring then looked emptier than
+                # empty, and the AI voice stayed silent for as long as the stream had run before the switch.
                 self._start_worker()
+                self.active = True
                 self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
                 return True, f"RVC Loaded on {prov_str}"
