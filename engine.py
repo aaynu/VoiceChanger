@@ -2615,6 +2615,9 @@ class RealTimeDSPChain:
         self._ai_eq_old_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
         self._ai_eq_applied: Optional[np.ndarray] = None  # the EQ design formant_zi belongs to (None: EQ off)
         self._ai_eq_live = False  # the AI voice (and so its EQ history) ran since it was last left
+        # Another AI model loaded while the AI voice plays: set by the thread that loaded it, taken by the callback at
+        # the end of a block of the current model, which fades out over that block (see switch_ai_streamer)
+        self._next_streamer: Optional["ONNXVoiceStreamer"] = None
 
         nyq = 0.5 * sample_rate
         sib_cut = min(0.90, max(0.05, 4200.0 / nyq))
@@ -2814,6 +2817,12 @@ class RealTimeDSPChain:
         np.multiply(x, ramp, out=x)
         np.add(x, old, out=x)
 
+    def switch_ai_streamer(self, streamer: "ONNXVoiceStreamer") -> None:
+        """Hands the callback a loaded AI model to switch to. Its next AI block is the current model's last, faded out
+        to silence, and the new model (which starts from silence, fading its first chunk in) takes over from the block
+        after: swapped from another thread, the voice was cut off mid-waveform, a click. Any thread."""
+        self._next_streamer = streamer
+
     def _leave_ai_eq(self) -> None:
         """The AI voice stopped (preset path, or its model went away): it comes back from silence (the path fades in),
         so its EQ starts again from rest, not from the state and history of minutes ago. Once per exit."""
@@ -2915,9 +2924,26 @@ class RealTimeDSPChain:
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
             self._prev_restore = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
             self.duck_zi.fill(0.0)
-            if self.onnx_streamer.active:
+            nxt = self._next_streamer
+            if nxt is not None:
+                # another model is ready: this block is the current one's last, faded out to silence ((n-1)/n .. 0,
+                # before the EQ, so the EQ's own tail carries on smoothly), and the new one takes over from the next
+                if self.onnx_streamer.active:
+                    self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
+                    self.onnx_streamer.process_into(x)
+                    np.multiply(self._ramp_steps[:n], -1.0 / n, out=scratch_a)
+                    np.add(scratch_a, 1.0, out=scratch_a)
+                    np.multiply(x, scratch_a, out=x)
+                else:
+                    x.fill(0.0)
+                self.onnx_streamer = nxt
+                self._next_streamer = None
+            elif self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
+            else:
+                x.fill(0.0)  # no model running: silence, never the raw voice
+            if self.onnx_streamer.active:
                 self._ai_eq_hist_pos = self._history_append(self._ai_eq_hist, self._ai_eq_hist_pos, x)
                 self._ai_eq_live = True
                 eq = snap.formant_sos if snap.has_formant else None
@@ -3649,6 +3675,8 @@ class AudioEngineManager:
         self.monitor_ring.reset()
         self._monitor_gain = 0.0
 
+    AI_SWITCH_WAIT_S = 0.25  # how long a model switch waits for the callback to take the new model over
+
     def load_ai_model(self, model_path: str) -> Tuple[bool, str]:
         """Loads ``model_path`` as the AI voice's model. While the AI voice is playing, the new model loads beside the
         current one, which keeps playing, and takes over once it is ready; if it fails to load the current one simply
@@ -3663,7 +3691,14 @@ class AudioEngineManager:
         if not ok:
             return False, message
         new.set_pitch(old.current_pitch_semitones, old.current_formant_semitones)
-        self.dsp.onnx_streamer = new  # one reference swap: the callback's next block feeds the new model
+        dsp = self.dsp
+        dsp.switch_ai_streamer(new)  # the callback fades the current voice out over its next block, then switches
+        deadline = time.perf_counter() + self.AI_SWITCH_WAIT_S
+        while dsp._next_streamer is not None and time.perf_counter() < deadline:
+            time.sleep(0.002)
+        if dsp._next_streamer is not None:  # no AI block ran meanwhile (the device stalled, the AI voice went off)
+            dsp.onnx_streamer = new
+            dsp._next_streamer = None
         old.unload()
         return True, message
 

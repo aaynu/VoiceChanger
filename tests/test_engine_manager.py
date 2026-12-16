@@ -641,6 +641,66 @@ def test_switching_ai_models_while_it_plays_keeps_the_voice_until_the_new_one_is
     manager.stop_engine()
 
 
+def test_switching_ai_models_fades_the_old_voice_out_instead_of_cutting_it(fake_sd, onnx_models):
+    """The new model was swapped in from the loading thread between two blocks: the AI voice stopped mid-waveform
+    (the new model starts from silence), a click. The callback now takes it over at the end of a block of the old
+    model, which fades out to silence over that block."""
+    okada, webui = str(onnx_models["rvc_okada"]), str(onnx_models["rvc_webui"])
+    manager = eng.AudioEngineManager(eng.AppConfig(onnx_model_path=okada, enable_onnx=True))
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    stream = fake_sd.streams[-1]
+    old = manager.dsp.onnx_streamer
+    t = np.arange(256) / 48000.0
+    blocks = [0]
+
+    def run_block():
+        block = (0.4 * (((150.0 * (t + blocks[0] * 256 / 48000.0)) % 1.0) - 0.5)).astype(np.float32)
+        blocks[0] += 1
+        return stream.run_block(np.stack([block] * 2, axis=1))[:, 0].copy()
+
+    heard = []
+    deadline = time.perf_counter() + 10.0
+    while time.perf_counter() < deadline:  # until the AI voice plays at full level
+        heard.append(run_block())
+        if len(heard) > 80 and np.abs(heard[-1]).max() > 0.05:
+            break
+        time.sleep(256 / 48000.0)
+    last = heard[-1]
+    assert np.abs(last).max() > 0.05, "the AI voice never played"
+
+    new = eng.ONNXVoiceStreamer(48000)
+    assert new.load_model(webui)[0]
+    manager.dsp.switch_ai_streamer(new)
+    assert manager.dsp.onnx_streamer is old  # nothing changes until the callback takes it
+    swap = run_block()
+    assert manager.dsp.onnx_streamer is new and manager.dsp._next_streamer is None
+    assert abs(float(swap[0]) - float(last[-1])) < 0.1  # the old voice carries on into the block ...
+    assert abs(float(swap[-1])) < 0.03  # ... and fades out over it: no step into the new model's silent start
+    after = run_block()
+    assert abs(float(after[0]) - float(swap[-1])) < 0.01 and np.abs(after).max() < 0.03
+    old.unload()
+
+    # through load_ai_model, with the callback running on another thread: it takes the model over at a block edge
+    stop = threading.Event()
+    out = []
+
+    def callback_thread():
+        while not stop.is_set():
+            out.append(run_block())
+            time.sleep(256 / 48000.0)
+
+    runner = threading.Thread(target=callback_thread)
+    runner.start()
+    try:
+        ok, _msg = manager.load_ai_model(okada)
+    finally:
+        stop.set()
+        runner.join()
+    assert ok and manager.dsp.onnx_streamer is not new and manager.dsp.onnx_streamer.loaded_path == okada
+    assert not new.active and manager.dsp._next_streamer is None
+    manager.stop_engine()
+
+
 # ------------------------------------------------------------------------------------------------ audio path test
 def mic_take(level):
     return tone(96000, 300, amp=level)
