@@ -146,6 +146,21 @@ def test_load_failures_are_reported(onnx_models, tmp_path):
     assert streamer.session is None and streamer.hubert_session is None and not streamer.is_rvc
 
 
+@pytest.mark.parametrize("rate", [16000, 22050, 32000, 44100, 96000])
+def test_rvc_model_is_refused_at_another_engine_rate(onnx_models, rate):
+    """The RVC pipeline's sizes are 48 kHz sample counts and it decimates 3:1 to 16 kHz: at 44.1 kHz (a hand-edited
+    profile) HuBERT heard the voice 8% slow and the AI voice came out at the wrong pitch, unexplained. It is refused,
+    with the reason, and nothing stays loaded."""
+    streamer = eng.ONNXVoiceStreamer(rate)
+    ok, msg = streamer.load_model(str(onnx_models["rvc_okada"]))
+    assert not ok and "48 kHz" in msg and str(rate) in msg
+    assert not streamer.active and streamer.session is None and streamer.hubert_session is None
+    assert not streamer.is_rvc and streamer._worker_thread is None
+    x = np.full(256, 0.3, np.float32)
+    streamer.process_into(x)
+    assert np.all(x == np.float32(0.3))  # not running (the DSP chain mutes the AI path while no model is loaded)
+
+
 @pytest.mark.parametrize("model", ["rvc_okada", "rvc_webui", "rvc_fp16"])
 def test_rvc_exports_convert_at_the_right_pitch(onnx_models, model):
     """Three export conventions (nsff0/sid, pitchf/ds/rnd, fp16 features): each converts, at the input pitch."""

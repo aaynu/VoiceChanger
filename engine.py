@@ -1505,6 +1505,7 @@ class ONNXVoiceStreamer:
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
     STALE_OUTPUT_S = 0.25    # a gap this long between callback feeds means queued output is from before a pause
+    RVC_SAMPLE_RATE = 48000  # the only engine rate the RVC pipeline's sizes (and its 3:1 decimation) are made for
     # The output starts PREROLL_FACTOR x the slowest recent conversion + PREROLL_EXTRA_MS after the first hop is queued,
     # within [PREROLL_MIN_MS, PREROLL_MAX_MS] (see _update_preroll). PREROLL_MAX_MS is the margin the old two-hop cushion
     # always gave.
@@ -2256,6 +2257,16 @@ class ONNXVoiceStreamer:
                 if problem:
                     self.unload()
                     return False, problem
+                if self.sr != self.RVC_SAMPLE_RATE:
+                    # Every size in the RVC pipeline is a count of 48 kHz samples and its input is decimated 3:1 to
+                    # HuBERT's 16 kHz. At another rate (only a hand-edited profile sets one) HuBERT and the pitch tracker
+                    # heard the voice time-stretched (8% at 44.1 kHz) and the AI voice came out at the wrong pitch and
+                    # speed, with nothing saying why. Refused with the reason instead.
+                    self.unload()
+                    return False, (
+                        f"The AI voice needs the audio engine at 48 kHz, and it is set to {self.sr} Hz. "
+                        "Set \"sample_rate\" back to 48000 in the profile."
+                    )
                 # Look for HuBERT ContentVec feature extractor in models/ or model directory
                 model_dir = os.path.dirname(os.path.abspath(model_path))
                 appdata_models = os.path.join(os.environ.get("APPDATA", ""), "V-COMMS", "models")
