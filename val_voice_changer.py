@@ -84,6 +84,34 @@ def build_gui(background: bool = False):
     return app, window
 
 
+def set_native_window_icons(hwnd: int) -> None:
+    """
+    Gives the window the exe's own icon (PyInstaller embeds it as resource 1) at both sizes. The handles are 64-bit:
+    with ctypes' default int restype, GetModuleHandleW's module base (0x140000000 or an ASLR address above 4 GB in a
+    64-bit exe) came back cut to 32 bits, LoadImageW failed on it and the window never got its icon. A private WinDLL,
+    so these prototypes do not change the shared ``ctypes.windll`` functions other modules call.
+    """
+    kernel32 = ctypes.WinDLL("kernel32")
+    user32 = ctypes.WinDLL("user32")
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+    kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+    user32.LoadImageW.restype = ctypes.c_void_p
+    user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    user32.SendMessageW.restype = ctypes.c_ssize_t   # LRESULT
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    WM_SETICON, ICON_SMALL, ICON_BIG = 0x0080, 0, 1
+    IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED = 1, 0x0040, 0x8000
+
+    h_instance = kernel32.GetModuleHandleW(None)
+    resource = ctypes.c_void_p(1)  # MAKEINTRESOURCE(1)
+    h_icon_big = user32.LoadImageW(h_instance, resource, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED)
+    h_icon_small = user32.LoadImageW(h_instance, resource, IMAGE_ICON, 16, 16, LR_SHARED)
+    if h_icon_big:
+        user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_icon_big)
+    if h_icon_small:
+        user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_icon_small)
+
+
 def run_gui(background: bool = False) -> int:
     app, window = build_gui(background)
     if not background:  # started at sign-in: stay in the tray
@@ -93,24 +121,7 @@ def run_gui(background: bool = False) -> int:
     # the taskbar button displays the icon under all Windows 11 shell states.
     if sys.platform == "win32":
         try:
-            hwnd = int(window.winId())
-            WM_SETICON = 0x0080
-            ICON_SMALL = 0
-            ICON_BIG = 1
-
-            h_instance = ctypes.windll.kernel32.GetModuleHandleW(None)
-            # PyInstaller embeds the primary icon as resource ID 1
-            h_icon_big = ctypes.windll.user32.LoadImageW(
-                h_instance, ctypes.c_wchar_p(1), 1, 0, 0, 0x0040 | 0x8000  # LR_DEFAULTSIZE | LR_SHARED
-            )
-            h_icon_small = ctypes.windll.user32.LoadImageW(
-                h_instance, ctypes.c_wchar_p(1), 1, 16, 16, 0x8000  # LR_SHARED
-            )
-
-            if h_icon_big:
-                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_icon_big)
-            if h_icon_small:
-                ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_icon_small)
+            set_native_window_icons(int(window.winId()))
         except Exception:
             pass
 

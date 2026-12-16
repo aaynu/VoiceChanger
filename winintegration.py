@@ -47,10 +47,13 @@ def claim_instance() -> bool:
     global _mutex_handle
     if sys.platform != "win32":
         return True
-    kernel32 = ctypes.windll.kernel32
+    # use_last_error: ctypes saves the error right after CreateMutexW returns. A separate GetLastError() call through
+    # ctypes.windll can see a value that the interpreter's own work in between has overwritten, and a lost
+    # ERROR_ALREADY_EXISTS starts a second copy that fights the first one over the microphone and the cable.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.restype = ctypes.c_void_p
     handle = kernel32.CreateMutexW(None, False, APP_MUTEX)
-    already = kernel32.GetLastError() == ERROR_ALREADY_EXISTS
+    already = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
     if handle:
         _mutex_handle = handle
     return not already
