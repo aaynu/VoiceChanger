@@ -3,6 +3,8 @@ from __future__ import annotations
 import time
 import tracemalloc
 import numpy as np
+import pytest
+
 import engine as eng
 
 
@@ -66,6 +68,33 @@ def test_phase_locked_splice_keeps_the_pitch_steady():
         assert corr > 0.97, (f, corr)
         lag = s.CTX_SAMPLES_48K - starts[0]
         assert lag <= period + 1, (f, lag, period)  # the nearest in-phase start, not one periods further back
+
+
+def test_chunk_join_keeps_the_level_of_unrelated_sounds():
+    """Consecutive AI chunks were joined with raised-cosine gains that sum to 1: right for two in-phase copies of a
+    vowel, but two unrelated pieces (breath, an "s", the generator's noise) dipped 3 dB in the middle of every join, a
+    flutter six times a second on every fricative. The join now keeps the expected level for any correlation."""
+    s = eng.ONNXVoiceStreamer(48000)
+    ov = s.OVERLAP_SAMPLES
+    rng = np.random.default_rng(5)
+    mid = slice(ov // 2 - 120, ov // 2 + 120)
+    ratios = []
+    for _ in range(200):
+        level = float(rng.uniform(0.01, 0.3))
+        tail = (level * rng.standard_normal(ov)).astype(np.float32)
+        head = (level * rng.standard_normal(ov)).astype(np.float32)
+        joined = s._join_head(tail, head)
+        assert joined.shape == (ov,) and joined.dtype == np.float32
+        ratios.append(float(np.mean(joined[mid] ** 2)) / level**2)
+    assert 0.85 < np.mean(ratios) < 1.25, np.mean(ratios)  # the old join: 0.5 (-3 dB)
+    # in phase (a vowel after the splice): exactly the plain crossfade, which keeps the waveform
+    t = np.arange(ov) / 48000.0
+    tone = (0.2 * np.sin(2 * np.pi * 180.0 * t)).astype(np.float32)
+    assert np.allclose(s._join_head(tone, tone.copy()), tone, atol=1e-6)
+    # no previous chunk, or a silent one: a fade-in from zero, never a boost
+    assert np.allclose(s._join_head(None, tone), tone * s._fade_in)
+    quiet = s._join_head(np.zeros(ov, np.float32), tone)
+    assert np.allclose(quiet, tone * s._fade_in) and joined[0] == pytest.approx(tail[0], rel=1e-5)
 
 
 def test_unvoiced_sibilant_preserved_and_callback_realtime(onnx_models):

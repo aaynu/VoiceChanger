@@ -1945,13 +1945,7 @@ class ONNXVoiceStreamer:
                     continue
 
                 if len(synth) == total_chunk:
-                    if prev_tail is not None and len(prev_tail) == overlap:
-                        blended_head = prev_tail * self._fade_out + synth[:overlap] * self._fade_in
-                        ready = np.concatenate([blended_head, synth[overlap:hop]])
-                    else:
-                        head = synth[:overlap] * self._fade_in
-                        ready = np.concatenate([head, synth[overlap:hop]])
-
+                    ready = np.concatenate([self._join_head(prev_tail, synth[:overlap]), synth[overlap:hop]])
                     prev_tail = synth[hop:total_chunk].copy()
                     self._out_ring.write(ready)
             except Exception as exc:
@@ -1960,6 +1954,28 @@ class ONNXVoiceStreamer:
                 prev_tail = None
                 self.error_count += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
+
+    def _join_head(self, prev_tail: Optional[np.ndarray], head: np.ndarray) -> np.ndarray:
+        """The chunk's first 20 ms crossfaded with the previous chunk's last 20 ms (or faded in when there is none).
+        The raised-cosine gains sum to 1, which keeps the level when the two are in phase (voiced speech after the
+        splice). Two unrelated signals (breath, an "s", the generator's noise) summed that way dip by 3 dB mid-fade, a
+        flutter 6 times a second on every fricative; the gains are scaled for the two pieces' correlation instead
+        (as in the pitch shifter's splices), so the expected level stays constant."""
+        if prev_tail is None or len(prev_tail) != len(head):
+            return head * self._fade_in
+        e_tail = float(np.dot(prev_tail, prev_tail))
+        e_head = float(np.dot(head, head))
+        if min(e_tail, e_head) < 1e-6:  # one side (nearly) silent: no level to keep, a plain fade
+            r = 1.0
+        else:
+            r = float(np.dot(prev_tail, head)) / math.sqrt(e_tail * e_head)
+        g_out, g_in = self._fade_out, self._fade_in
+        if r >= 0.9:
+            return prev_tail * g_out + head * g_in
+        # (r is measured on exactly the two pieces summed here; floored at 0, so opposite-phase pieces are not boosted
+        # beyond what unrelated ones get, 3 dB mid-fade at most)
+        norm = np.sqrt(g_out * g_out + g_in * g_in + (2.0 * max(r, 0.0)) * g_out * g_in)
+        return (prev_tail * g_out + head * g_in) / norm
 
     def _convert(
         self,
