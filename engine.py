@@ -1430,7 +1430,7 @@ class ONNXVoiceStreamer:
     supporting both Direct Waveform models and full RVC v2 Generative neural pipelines.
     Includes a 6-stage Bio-Acoustic Conditioning & Phase-Locked WSOLA Streaming Engine:
       1. 80 ms Causal Historical Context Window (zero added latency, eliminates HuBERT/HiFi-GAN edge truncation)
-      2. C1-Continuous Phase-Locked WSOLA Splice Alignment (eliminates 6.25 Hz SineGen phase-reset comb notches)
+      2. Phase-Locked WSOLA Splice Alignment, constant offset (eliminates 6.25 Hz SineGen phase-reset comb notches)
       3. Schmitt-Trigger Coarse Pitch Hysteresis + irregular micro-jitter & pitch-range expansion (no fixed-rate LFOs)
       4. Linear 100 Hz HuBERT Interpolation + Pre-HuBERT Vocal-Tract Pre-Conditioning
       5. Delay-Aligned Unvoiced Sibilant & Plosive High-Band Transient Bypass (fixes 16 kHz Nyquist lisp)
@@ -1449,7 +1449,7 @@ class ONNXVoiceStreamer:
     CHUNK_FRAMES_100HZ = 18
     TOTAL_FRAMES_100HZ = CTX_FRAMES_100HZ + CHUNK_FRAMES_100HZ  # 26 frames (fixed shape for DirectML/ORT)
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
-    MAX_WSOLA_LAG = 200      # +/- 4.17 ms search range @ 48kHz (covers half-period down to 120 Hz)
+    MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
     STALE_OUTPUT_S = 0.25    # a gap this long between callback feeds means queued output is from before a pause
 
     # f0 search range and YIN thresholds (see _extract_f0)
@@ -1527,15 +1527,9 @@ class ONNXVoiceStreamer:
         self._air_bp_sos = signal.butter(2, [air_low, air_high], btype="bandpass", output="sos").astype(np.float32)
         self._air_bp_zi = np.zeros((2, 2), dtype=np.float32)
 
-        # WSOLA lag-regularization curve and C1 cosine warp curve
-        lags = np.arange(-self.MAX_WSOLA_LAG, self.MAX_WSOLA_LAG + 1, dtype=np.float32)
+        # WSOLA lag regularisation (lags -MAX_WSOLA_LAG .. 0): of two equally good matches, the nearer one wins
+        lags = np.arange(-self.MAX_WSOLA_LAG, 1, dtype=np.float32)
         self._lag_penalty = (1.0 - 0.12 * ((lags / float(self.MAX_WSOLA_LAG)) ** 2)).astype(np.float32)
-        self._warp_base = np.arange(self.CHUNK_SAMPLES, dtype=np.float32)
-        interior_len = self.CHUNK_SAMPLES - self.OVERLAP_SAMPLES
-        self._warp_relax = np.ones(self.CHUNK_SAMPLES, dtype=np.float32)
-        self._warp_relax[self.OVERLAP_SAMPLES:] = 0.5 * (
-            1.0 + np.cos(np.linspace(0.0, np.pi, interior_len, dtype=np.float32))
-        )
 
     def set_pitch(self, semitones: float, formant_semitones: float = 0.0) -> None:
         self.current_pitch_semitones = float(semitones)
@@ -1681,9 +1675,9 @@ class ONNXVoiceStreamer:
 
     def _phase_locked_splice(self, synth_full: np.ndarray, prev_tail: Optional[np.ndarray]) -> np.ndarray:
         """
-        Extracts CHUNK_SAMPLES (8640) from context-padded synth_full (12480) using sub-period
-        cross-correlation WSOLA phase locking at index CTX_SAMPLES_48K (3840) and C1-continuous
-        raised-cosine lag relaxation so sample timing never drifts.
+        Extracts CHUNK_SAMPLES (8640) from context-padded synth_full (12480), starting at index CTX_SAMPLES_48K
+        (3840) or up to MAX_WSOLA_LAG samples before it, wherever its head best matches ``prev_tail`` (WSOLA phase
+        locking by cross-correlation). Read at one constant offset, so the pitch is exactly the model's.
         """
         total_chunk = self.CHUNK_SAMPLES
         idx0 = self.CTX_SAMPLES_48K
@@ -1703,53 +1697,42 @@ class ONNXVoiceStreamer:
         if tail_energy < 1e-6:
             return synth_full[idx0 : idx0 + total_chunk].copy()
 
-        max_lag = min(self.MAX_WSOLA_LAG, idx0, len(synth_full) - (idx0 + self.OVERLAP_SAMPLES))
+        max_lag = min(self.MAX_WSOLA_LAG, idx0)
         if max_lag < 16:
             return synth_full[idx0 : idx0 + total_chunk].copy()
 
-        # Search [-max_lag, +max_lag] around idx0 for peak glottal pulse phase alignment
+        # Search the starts idx0 - max_lag .. idx0 for the one whose first 20 ms best matches the previous chunk's
+        # tail (the crossfade then sums two copies of the voice in phase). The chunk is then read from there as it is,
+        # one constant offset: no resampling. Only starts at or before idx0 exist all the way to the chunk's end.
+        # (It used to search both ways and then relax the offset back to 0 across the chunk, a time warp: a 100-sample
+        # offset relaxed over 160 ms plays the middle of the chunk 2% fast or slow. Measured on a steady tone, the
+        # pitch bent by 35 cents on average and up to 85 within every chunk, a 6.25 Hz warble on every vowel.)
         ov = self.OVERLAP_SAMPLES
         search_start = idx0 - max_lag
-        search_len = ov + 2 * max_lag
+        search_len = ov + max_lag
         search_seg = synth_full[search_start : search_start + search_len]
 
-        nfft = 2048
+        nfft = 2048  # >= ov + max_lag: the circular correlation never wraps into the lags used
         spec_ref = np.fft.rfft(prev_tail, nfft)
         spec_cand = np.fft.rfft(search_seg, nfft)
-        corr = np.fft.irfft(np.conj(spec_ref) * spec_cand, nfft)[: 2 * max_lag + 1]
+        corr = np.fft.irfft(np.conj(spec_ref) * spec_cand, nfft)[: max_lag + 1]
 
         cand_sq = np.empty(search_len + 1, dtype=np.float64)
         cand_sq[0] = 0.0
         np.cumsum(search_seg.astype(np.float64) ** 2, out=cand_sq[1:])
-        seg_energies = cand_sq[ov : ov + 2 * max_lag + 1] - cand_sq[: 2 * max_lag + 1]
-        denom = np.sqrt( np.maximum(tail_energy * seg_energies, 1e-12) )
+        seg_energies = cand_sq[ov : ov + max_lag + 1] - cand_sq[: max_lag + 1]
+        denom = np.sqrt(np.maximum(tail_energy * seg_energies, 1e-12))
         norm_corr = (corr / denom).astype(np.float32)
 
-        center_slice = slice(self.MAX_WSOLA_LAG - max_lag, self.MAX_WSOLA_LAG + max_lag + 1)
-        penalized = norm_corr * self._lag_penalty[center_slice]
+        penalized = norm_corr * self._lag_penalty[self.MAX_WSOLA_LAG - max_lag :]
         best_k = int(np.argmax(penalized))
-        best_r = float(norm_corr[best_k])
-        tau = float(best_k - max_lag)
+        tau = best_k - max_lag  # <= 0: the chunk is read up to max_lag samples early
 
-        # Parabolic sub-sample peak refinement
-        if 0 < best_k < len(penalized) - 1:
-            l_v, m_v, r_v = float(penalized[best_k - 1]), float(penalized[best_k]), float(penalized[best_k + 1])
-            d_v = l_v - 2.0 * m_v + r_v
-            if abs(d_v) > 1e-9:
-                tau += float(np.clip(0.5 * (l_v - r_v) / d_v, -0.5, 0.5))
-
-        # Only warp when periodic glottal correlation is strong (voiced speech)
-        if best_r < 0.30 or abs(tau) < 0.5:
+        # Only shift when periodic glottal correlation is strong (voiced speech)
+        if float(norm_corr[best_k]) < 0.30 or tau == 0:
             return synth_full[idx0 : idx0 + total_chunk].copy()
-
-        # Construct C1-continuous sampling positions: locked at +tau across overlap, relaxing to 0 at end
-        read_pos = idx0 + self._warp_base + tau * self._warp_relax
-        np.clip(read_pos, 0.0, float(len(synth_full) - 2), out=read_pos)
-        idx_floor = read_pos.astype(np.intp)
-        frac = (read_pos - idx_floor).astype(np.float32)
-        y0 = synth_full[idx_floor]
-        y1 = synth_full[idx_floor + 1]
-        return (y0 + frac * (y1 - y0)).astype(np.float32)
+        start = idx0 + tau
+        return synth_full[start : start + total_chunk].copy()
 
     def _apply_bio_acoustics(
         self, synth: np.ndarray, raw_chunk: np.ndarray, pitch_18: np.ndarray, chunk_rms: float

@@ -32,6 +32,42 @@ def test_onnx_context_and_phase_locked_splice(onnx_models):
     streamer.unload()
 
 
+def _rising_zero_crossings(y):
+    z = np.flatnonzero((y[:-1] < 0) & (y[1:] >= 0))
+    return z + (-y[z]) / (y[z + 1] - y[z])
+
+
+def test_phase_locked_splice_keeps_the_pitch_steady():
+    """The splice used to shift the chunk's head into phase with the previous tail and then relax that offset back to
+    zero across the chunk: a time warp, which played the middle of every chunk up to a few percent fast or slow. On a
+    steady tone the pitch bent by 22 cents on average and up to 61 within each 160 ms chunk (a 6.25 Hz warble). The
+    chunk is now read at one constant offset: every period comes out at the model's own length, and the head still
+    lines up with the tail."""
+    s = eng.ONNXVoiceStreamer(48000)
+    rng = np.random.default_rng(3)
+    n_full = s.CTX_SAMPLES_48K + s.CHUNK_SAMPLES
+    t = np.arange(n_full) / 48000.0
+    for _ in range(60):
+        f = float(rng.uniform(75, 400))
+        harmonics = [(k, float(rng.uniform(0.2, 1.0)) / k, float(rng.uniform(0, 6.28))) for k in range(1, 4)]
+        voice = lambda tt, ph: sum(a * np.sin(2 * np.pi * f * k * tt + k * ph + p) for k, a, p in harmonics)
+        synth_full = (0.2 * voice(t, float(rng.uniform(0, 6.28)))).astype(np.float32)
+        prev_tail = (0.2 * voice(t[: s.OVERLAP_SAMPLES], float(rng.uniform(0, 6.28)))).astype(np.float32)
+        y = s._phase_locked_splice(synth_full, prev_tail)
+        assert len(y) == s.CHUNK_SAMPLES and y.dtype == np.float32
+        # a contiguous piece of the model's output, starting at most MAX_WSOLA_LAG early
+        starts = [i for i in range(s.CTX_SAMPLES_48K - s.MAX_WSOLA_LAG, s.CTX_SAMPLES_48K + 1)
+                  if np.array_equal(synth_full[i : i + 64], y[:64])]
+        assert starts and np.array_equal(synth_full[starts[0] : starts[0] + s.CHUNK_SAMPLES], y)
+        fund = (0.2 * np.sin(2 * np.pi * f * t[: s.CHUNK_SAMPLES] + 0.3)).astype(np.float64)  # reference periods
+        period = np.diff(_rising_zero_crossings(fund)).mean()
+        head = y[: s.OVERLAP_SAMPLES]
+        corr = float(np.dot(prev_tail, head)) / float(np.sqrt(np.dot(prev_tail, prev_tail) * np.dot(head, head)))
+        assert corr > 0.97, (f, corr)
+        lag = s.CTX_SAMPLES_48K - starts[0]
+        assert lag <= period + 1, (f, lag, period)  # the nearest in-phase start, not one periods further back
+
+
 def test_unvoiced_sibilant_preserved_and_callback_realtime(onnx_models):
     dsp = eng.RealTimeDSPChain(sample_rate=48000)
     ok, _ = dsp.onnx_streamer.load_model(str(onnx_models["rvc_okada"]))
