@@ -263,6 +263,35 @@ def test_worker_goes_quiet_after_speech_and_fades(onnx_models):
 
 
 @pytest.mark.parametrize("seed", SEEDS)
+def test_first_word_after_a_pause_starts_at_its_level(seed):
+    """A silent chunk leaves the envelope gain at 0. The next chunk's gain used to ramp up from 0 across all of its
+    180 ms, on top of the 20 ms fade-in of its head: the first syllable after every pause came out at a fraction of
+    its level. It now starts at its own gain, like any chunk after speech."""
+    rng = np.random.default_rng(seed)
+    n = eng.ONNXVoiceStreamer.CHUNK_SAMPLES
+    f = float(rng.uniform(90, 300))
+    level = float(rng.uniform(0.05, 0.3))
+    t = np.arange(n) / 48000
+    chunk = (level * signal.sawtooth(2 * np.pi * f * t)).astype(np.float32)
+    synth = (level * np.sin(2 * np.pi * f * t)).astype(np.float32)
+    rms = float(np.sqrt(np.mean(chunk * chunk)))
+    pitch = np.full((1, 18), 60, np.int64)
+    window = slice(eng.ONNXVoiceStreamer.OVERLAP_SAMPLES, 4 * eng.ONNXVoiceStreamer.OVERLAP_SAMPLES)  # 20-80 ms in
+
+    def level_of(streamer):
+        y = streamer._apply_bio_acoustics(synth.copy(), chunk, pitch, rms)
+        return float(np.sqrt(np.mean(y[window] ** 2)))
+
+    after_pause = eng.ONNXVoiceStreamer(48000)
+    after_pause._prev_env_gain = 0.0  # what a silent chunk leaves
+    talking = eng.ONNXVoiceStreamer(48000)
+    level_of(talking)  # one chunk of speech before: its gain is settled
+    steady = level_of(talking)
+    first = level_of(after_pause)
+    assert first > 0.85 * steady, (first, steady)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
 def test_reloading_never_leaves_two_workers(onnx_models, seed):
     """The old shared stop event let a worker still inside a slow inference run on after a reload, next to the new
     one, both consuming the same SPSC ring."""

@@ -1833,7 +1833,11 @@ class ONNXVoiceStreamer:
             target_gain = float(min(1.0, max(0.0, chunk_rms / ref_rms) ** 1.35))
         else:
             target_gain = float(min(1.22, 1.0 + 0.18 * np.tanh((chunk_rms - ref_rms) / 0.08)))
-        gain_ramp = np.linspace(self._prev_env_gain, target_gain, n, dtype=np.float32)
+        # After a silent chunk (gain 0) the speech starts at its own gain: the chunk's head already fades in over the
+        # 20 ms overlap. Ramping up from 0 across the whole 180 ms chunk as well put the first syllable after every
+        # pause at a fraction of its level (a word starting with the chunk: under a quarter for its first 40 ms).
+        start_gain = self._prev_env_gain if self._prev_env_gain > 0.0 else target_gain
+        gain_ramp = np.linspace(start_gain, target_gain, n, dtype=np.float32)
         self._prev_env_gain = target_gain
         synth *= gain_ramp
 
