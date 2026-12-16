@@ -554,6 +554,25 @@ def test_profile_garbage_never_reaches_the_engine(tmp_path, seed):
     assert 0.0 <= cfg.monitor_volume <= 1.0
 
 
+def test_profile_numbers_too_large_for_a_float_are_skipped(tmp_path):
+    """A 400-digit integer is valid JSON. Every numeric setting used to raise OverflowError on it (float() of a huge
+    int), out of load_profile_into: the profile is read at every start, so the app never finished starting."""
+    huge = int("9" * 400)
+    raw = {f.name: huge for f in fields(eng.AppConfig) if f.name not in ("current_params", "hotkeys")}
+    raw["current_params"] = {k: -huge for k in eng.PARAM_RANGES}
+    raw["current_params"]["pitch_semitones"] = 4
+    path = tmp_path / "huge.json"
+    path.write_text(json.dumps(raw))
+    cfg = eng.AppConfig()
+    defaults = asdict(eng.AppConfig())
+    assert eng.load_profile_into(cfg, path) is True
+    for f in fields(eng.AppConfig):
+        if f.name not in ("current_params", "hotkeys"):
+            assert getattr(cfg, f.name) == defaults[f.name], f.name
+    assert cfg.current_params.pitch_semitones == 4.0
+    assert cfg.current_params.drive_db == eng.VoiceParameters().drive_db
+
+
 @pytest.mark.parametrize("content", [b"", b"{", b"[]", b"null", b"\xff\xfe", b'"text"', b"[" * 5000])
 def test_unreadable_profiles_change_nothing(tmp_path, content):
     path = tmp_path / "bad.json"

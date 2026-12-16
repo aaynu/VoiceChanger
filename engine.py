@@ -3880,7 +3880,15 @@ PROFILE_LIMITS: Dict[str, Tuple[float, float]] = {
 
 
 def _is_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value and abs(value) != float("inf")
+    """A finite int or float that a float can hold. JSON integers have no size limit: a hand-edited profile with a
+    400-digit number used to raise OverflowError at the first float() of it, out of load_profile_into, and the app
+    never finished starting (the profile is loaded at every start) until the file was deleted."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an int too large for a float
+        return False
 
 
 def _profile_value(name: str, current, value):

@@ -375,3 +375,25 @@ def test_library_skips_bad_entries(tmp_path):
     lib.load()
     assert lib.load_error == "" and lib.names()[0] == "Good" and "Omen" not in lib.names()
     assert len(lib.names()) == pr.MAX_CUSTOM_PRESETS
+
+
+HUGE = int("9" * 400)  # valid JSON, and a Python int, but too large for any float
+
+
+def test_numbers_too_large_for_a_float_are_rejected_not_raised(tmp_path):
+    """JSON integers have no size limit. A 400-digit number in a preset passed the number check (math.isfinite raised
+    OverflowError on it instead of saying no), and the OverflowError escaped the import and the library load: a preset
+    a friend sent could not be refused with a message, and one in the library stopped the presets loading at start."""
+    with pytest.raises(pr.PresetError):
+        pr.clean_params({"pitch_semitones": HUGE}, strict=True)
+    lenient = pr.clean_params({"pitch_semitones": HUGE, "drive_db": 3}, strict=False)
+    assert lenient.pitch_semitones == eng.VoiceParameters().pitch_semitones and lenient.drive_db == 3.0
+    exported = {"format": pr.PRESET_FORMAT, "version": 1, "name": "Big", "params": {"pitch_semitones": -HUGE}}
+    with pytest.raises(pr.PresetError):
+        pr.parse_preset_bytes(json.dumps(exported).encode("utf-8"))
+    path = tmp_path / pr.LIBRARY_FILENAME
+    entries = [{"name": "Mine", "params": {"pitch_semitones": 3, "reverb_mix": HUGE}}]
+    path.write_text(json.dumps({"format": pr.LIBRARY_FORMAT, "version": 1, "presets": entries}))
+    lib = pr.PresetLibrary(path)
+    lib.load()
+    assert lib.load_error == "" and lib.names() == ["Mine"] and lib.get("Mine").pitch_semitones == 3.0

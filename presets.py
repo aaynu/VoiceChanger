@@ -58,7 +58,12 @@ def unique_name(base: str, existing: Iterable[str]) -> str:
 
 # ------------------------------------------------------------------------------------------------ values
 def _is_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # a JSON integer too large for a float (math.isfinite converts it first)
+        return False
 
 
 def clean_params(raw: object, strict: bool = True) -> eng.VoiceParameters:
