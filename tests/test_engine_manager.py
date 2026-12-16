@@ -237,6 +237,39 @@ def test_hear_myself_fades_in_and_out(fake_sd):
     manager.stop_engine()
 
 
+@pytest.mark.parametrize("block", [128, 256, 512, 1024, 2048])
+def test_hear_myself_keeps_every_block_at_large_buffers(fake_sd, block):
+    """The headphone ring dropped to the newest audio once more than 1536 samples were queued. A profile may set a
+    1024 or 2048-sample buffer, and two unsynced streams are often a block apart: every such moment threw a whole block
+    of the voice away. With a block of jitter (two main blocks, then two headphone blocks) nothing may be lost."""
+    manager, stream, _ = started_engine(
+        fake_sd, hear_myself=True, monitor_volume=1.0, bypass_effects=True, block_size=block
+    )
+    monitor = fake_sd.streams[-1]
+    step = 1e-5
+    pos = [0]
+
+    def main_block():
+        values = (np.arange(pos[0] + 1, pos[0] + block + 1) * step).astype(np.float32)
+        pos[0] += block
+        stream.run_block(np.stack([values, values], axis=1))
+
+    heard = []
+    for i in range(40):
+        main_block()
+        if i % 4 == 1:
+            main_block()  # the main stream runs one block ahead of the headphones for a moment ...
+        heard.append(monitor.run_block()[:, 0])
+        if i % 4 == 2:
+            heard.append(monitor.run_block()[:, 0])  # ... and the headphones catch up: as many blocks out as in
+    got = np.round(np.concatenate(heard).astype(np.float64) / step)
+    live = np.flatnonzero(got > 0)
+    tail = got[live[0] + block :]  # past the monitor's first block, which fades in
+    assert tail.size > 20 * block and np.all(tail > 0), "the headphones ran dry"
+    assert np.all(np.diff(tail) == 1), "a piece of the voice was skipped"
+    manager.stop_engine()
+
+
 def test_hear_myself_volume_changes_are_ramped(fake_sd):
     """The headphones got the new volume from one block to the next: dragging the slider was a zipper of small steps,
     and a big jump a click. A change now ramps across one block."""

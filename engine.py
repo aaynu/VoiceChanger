@@ -2973,6 +2973,9 @@ class AudioEngineManager:
     """
 
     MIC_LAYOUT_SWITCH_BLOCKS = 8  # ~43 ms at 256 samples: a stereo mic's channel choice changes only when it holds
+    # Hear Myself's ring jumps to the newest audio once more than this is queued (clock drift between the two devices);
+    # never less than three blocks, or two unsynced streams one block apart (normal jitter) would trip it
+    MONITOR_MAX_LAG = 1536
 
     def __init__(self, config: AppConfig, on_status: Optional[Callable[[str], None]] = None):
         self.config = config
@@ -2980,7 +2983,8 @@ class AudioEngineManager:
         self.status_text = "STOPPED"
         self.last_error = ""
         self.dsp = RealTimeDSPChain(config.sample_rate)
-        self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=1536)
+        self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=self.MONITOR_MAX_LAG)
+        self._stream_block_size: int = int(config.block_size)  # the block size the running streams were opened with
 
         self.primary_stream = None
         self.monitor_stream = None
@@ -3325,6 +3329,7 @@ class AudioEngineManager:
 
         self.stop_engine()
         self._current_out_idx = out_idx
+        self._stream_block_size = int(self.config.block_size)
         try:
             self.dsp = RealTimeDSPChain(self.config.sample_rate)
             self.dsp.update_parameters(self.config.current_params)
@@ -3406,6 +3411,10 @@ class AudioEngineManager:
             latency = STABILITY_LATENCY_S if self.config.stability_buffer else "low"
             mon_info = sd.query_devices(mon_idx)
             mon_ch = min(2, max(1, mon_info["max_output_channels"]))
+            # With the 1024 or 2048 buffer a profile may set, 1536 samples is less than two blocks: every time the
+            # headphone stream fell one block behind the main one, a whole block of the voice was thrown away (a
+            # 21-43 ms hole, and a click, several times a second)
+            self.monitor_ring._max_lag = max(self.MONITOR_MAX_LAG, 3 * self._stream_block_size)
             self.monitor_ring.reset()
             self._monitor_gain = 0.0  # the new stream fades in (no monitor callback runs here: the old stream is closed)
             self.monitor_stream = sd.OutputStream(
