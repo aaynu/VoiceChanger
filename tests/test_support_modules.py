@@ -193,6 +193,20 @@ def test_migration_survives_a_damaged_library(isolated_home):
     assert appdata.presets_path().read_text() == "{ also damaged"  # never overwritten
 
 
+def test_migration_reads_an_installer_folder_list_written_in_ansi(isolated_home):
+    """The installer writes legacy_dirs.txt in the ANSI code page: an accented user name must not stop the migration."""
+    old = isolated_home / "home" / "Jos\u00e9e" / "Old V-COMMS"
+    old.mkdir(parents=True)
+    profile = json.dumps(asdict_config(block_size=512))
+    (old / appdata.PROFILE_FILENAME).write_text(profile)
+    listing = appdata.local_dir() / appdata.LEGACY_DIRS_FILENAME
+    listing.write_bytes((str(old) + "\r\n").encode(appdata.ANSI_ENCODING))
+    assert old in appdata._installer_dirs()
+    report = appdata.migrate_legacy()
+    assert report["profile"] == str(old / appdata.PROFILE_FILENAME) and not report["errors"]
+    assert appdata.profile_path().read_text() == profile
+
+
 def test_old_hotkeys_file_moves(isolated_home):
     appdata.local_dir().joinpath(appdata.HOTKEYS_FILENAME).write_text('{"hotkeys": {}}')
     report = appdata.migrate_legacy()
@@ -209,6 +223,16 @@ def test_scrub_hides_the_user_name(monkeypatch, seed):
     out = diagnostics.scrub(text)
     assert f"\\Users\\{name}\\" not in out and f"/{name}/" not in out
     assert out.count("%USERNAME%") >= 3
+
+
+def test_scrub_hides_short_and_bracketed_user_names(monkeypatch):
+    monkeypatch.setenv("USERNAME", "John Smith")
+    text = ("TEMP=C:\\Users\\JOHNSM~1\\AppData\\Local\\Temp, home (C:\\Users\\John Smith), "
+            "('C:/Users/John Smith', 2) and C:\\Users\\JOHNSM~12")
+    out = diagnostics.scrub(text)
+    assert "JOHNSM" not in out and "John Smith" not in out, out
+    assert out.count("%USERNAME%") == 4
+    assert diagnostics.scrub("C:\\Users\\Public\\x") == "C:\\Users\\Public\\x"  # not a user's own folder
 
 
 def test_diagnostics_text(isolated_home):
@@ -262,6 +286,70 @@ def test_logging_and_excepthook(isolated_home):
 
 
 # ------------------------------------------------------------------------------------------------ winintegration
+def test_second_copy_is_detected_from_the_saved_last_error(monkeypatch):
+    """claim_instance reads the error ctypes saved right after CreateMutexW, not a later GetLastError() call."""
+    import ctypes
+
+    class FakeKernel32:
+        class CreateMutexW:
+            restype = None
+
+            def __new__(cls, *_args):
+                saved["error"] = wi.ERROR_ALREADY_EXISTS
+                return 1234
+
+        @staticmethod
+        def GetLastError():
+            return 0  # what a later call can see once something else has reset it
+
+    saved = {"error": 0}
+    opened = []
+    monkeypatch.setattr(wi.sys, "platform", "win32")
+    monkeypatch.setattr(wi, "_mutex_handle", None)
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error=False: opened.append((name, use_last_error)) or FakeKernel32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: saved["error"], raising=False)
+    assert wi.claim_instance() is False and opened == [("kernel32", True)]
+    saved["error"] = 0
+    FakeKernel32.CreateMutexW.__new__ = lambda cls, *_a: 99
+    assert wi.claim_instance() is True and wi._mutex_handle == 99
+
+
+def test_window_icon_handles_keep_all_64_bits(monkeypatch):
+    """A 64-bit exe's module base sits above 4 GB: GetModuleHandleW and LoadImageW must return pointers, not ints."""
+    import ctypes
+
+    import val_voice_changer as vvc
+
+    calls = []
+
+    class Fn:
+        def __init__(self, name, result):
+            self.name, self.result, self.restype, self.argtypes = name, result, None, None
+
+        def __call__(self, *args):
+            calls.append((self.name, args, self.restype, self.argtypes))
+            return self.result
+
+    base, icon = 0x7FF6_1234_0000, 0x1_0000_0ABC
+    libs = {"kernel32": {"GetModuleHandleW": Fn("GetModuleHandleW", base)},
+            "user32": {"LoadImageW": Fn("LoadImageW", icon), "SendMessageW": Fn("SendMessageW", 0)}}
+
+    class Lib:
+        def __init__(self, name):
+            self.__dict__.update(libs[name])
+
+    monkeypatch.setattr(ctypes, "WinDLL", Lib, raising=False)
+    vvc.set_native_window_icons(0x1_2345_6789)
+    by_name = {}
+    for name, args, restype, argtypes in calls:
+        by_name.setdefault(name, []).append((args, restype, argtypes))
+    assert all(restype is ctypes.c_void_p for _a, restype, _t in by_name["GetModuleHandleW"] + by_name["LoadImageW"])
+    assert all(args[0] == base and argtypes[0] is ctypes.c_void_p for args, _r, argtypes in by_name["LoadImageW"])
+    sent = by_name["SendMessageW"]
+    assert [args for args, _r, _t in sent] == [(0x1_2345_6789, 0x0080, 1, icon), (0x1_2345_6789, 0x0080, 0, icon)]
+    assert all(argtypes == [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t] for _a, _r, argtypes in sent)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="on Windows these write the real Run key and open Settings")
 def test_windows_helpers_are_safe_elsewhere():
     assert wi.claim_instance() is True and wi.instance_running() is False

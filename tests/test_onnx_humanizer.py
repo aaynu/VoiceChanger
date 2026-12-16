@@ -3,6 +3,8 @@ from __future__ import annotations
 import time
 import tracemalloc
 import numpy as np
+import pytest
+
 import engine as eng
 
 
@@ -30,6 +32,122 @@ def test_onnx_context_and_phase_locked_splice(onnx_models):
         outputs.append(synth)
 
     streamer.unload()
+
+
+def _rising_zero_crossings(y):
+    z = np.flatnonzero((y[:-1] < 0) & (y[1:] >= 0))
+    return z + (-y[z]) / (y[z + 1] - y[z])
+
+
+def test_each_chunks_features_are_its_own_at_its_own_time(onnx_models):
+    """A chunk's features start 80 ms before it (the causal context), so the previous chunk's last HuBERT frame lies
+    80 ms after this chunk's first one. Blending the two "for continuity" put a quarter of the sound from 80 ms later
+    into every chunk's first frame. The generator now gets exactly HuBERT's frames, upsampled, whatever came before."""
+    s = eng.ONNXVoiceStreamer(48000)
+    # where the frames sit, from HuBERT's front end (400-sample receptive field, 320 hop) and the 160-sample padding:
+    # the previous chunk's last frame against this chunk's first, in 16 kHz samples from the previous chunk's start
+    frames = (s.CTX_SAMPLES_16K + s.CHUNK_SAMPLES_16K + 320 - 400) // 320 + 1
+    assert 2 * frames == s.TOTAL_FRAMES_100HZ
+    prev_last = -s.CTX_SAMPLES_16K + 320 * (frames - 1) + 200 - 160
+    this_first = s.HOP_SAMPLES_16K - s.CTX_SAMPLES_16K + 200 - 160
+    assert prev_last - this_first == 1280  # 80 ms apart: not neighbours
+
+    rng = np.random.default_rng(3)
+    first = rng.standard_normal((1, 13, 768)).astype(np.float32)
+    second = rng.standard_normal((1, 13, 768)).astype(np.float32)
+    s._interpolate_feats_100hz(first)
+    out = s._interpolate_feats_100hz(second)
+    assert out.shape == (1, 26, 768)
+    assert np.array_equal(out[:, 0::2], second)  # the 50 Hz frames themselves, the first one included
+    assert np.allclose(out[:, 1:-1:2], 0.5 * (second[:, :-1] + second[:, 1:]))
+    assert np.array_equal(out[:, -1], second[:, -1])
+    fresh = eng.ONNXVoiceStreamer(48000)._interpolate_feats_100hz(second)
+    assert np.array_equal(out, fresh)  # nothing carries over from the chunk before
+
+    # and through the real streaming path: the generator receives the same features however the stream got here
+    assert s.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        s._stop_worker()
+        seen = []
+        real_feed = s._rvc_feed
+
+        def spy(feats, pitch, nsff0):
+            seen.append(np.array(feats, copy=True))
+            return real_feed(feats, pitch, nsff0)
+
+        s._rvc_feed = spy
+        t = np.arange(s.CHUNK_SAMPLES) / 48000.0
+        voice = (0.2 * np.sign(np.sin(2 * np.pi * 150 * t))).astype(np.float32)
+        noise = (0.05 * rng.standard_normal(s.CHUNK_SAMPLES)).astype(np.float32)
+        s._reset_stream_state()
+        s._convert(voice)
+        s._ctx_16k[:] = 0.0
+        s._has_ctx = False
+        s._convert(noise)                # a different chunk before ...
+        s._ctx_16k[:] = 0.0
+        s._has_ctx = False
+        s._convert(voice)                # ... does not change what this one is fed
+        assert np.array_equal(seen[0], seen[2])
+    finally:
+        s.unload()
+
+
+def test_phase_locked_splice_keeps_the_pitch_steady():
+    """The splice used to shift the chunk's head into phase with the previous tail and then relax that offset back to
+    zero across the chunk: a time warp, which played the middle of every chunk up to a few percent fast or slow. On a
+    steady tone the pitch bent by 22 cents on average and up to 61 within each 160 ms chunk (a 6.25 Hz warble). The
+    chunk is now read at one constant offset: every period comes out at the model's own length, and the head still
+    lines up with the tail."""
+    s = eng.ONNXVoiceStreamer(48000)
+    rng = np.random.default_rng(3)
+    n_full = s.CTX_SAMPLES_48K + s.CHUNK_SAMPLES
+    t = np.arange(n_full) / 48000.0
+    for _ in range(60):
+        f = float(rng.uniform(75, 400))
+        harmonics = [(k, float(rng.uniform(0.2, 1.0)) / k, float(rng.uniform(0, 6.28))) for k in range(1, 4)]
+        voice = lambda tt, ph: sum(a * np.sin(2 * np.pi * f * k * tt + k * ph + p) for k, a, p in harmonics)
+        synth_full = (0.2 * voice(t, float(rng.uniform(0, 6.28)))).astype(np.float32)
+        prev_tail = (0.2 * voice(t[: s.OVERLAP_SAMPLES], float(rng.uniform(0, 6.28)))).astype(np.float32)
+        y = s._phase_locked_splice(synth_full, prev_tail)
+        assert len(y) == s.CHUNK_SAMPLES and y.dtype == np.float32
+        # a contiguous piece of the model's output, starting at most MAX_WSOLA_LAG early
+        starts = [i for i in range(s.CTX_SAMPLES_48K - s.MAX_WSOLA_LAG, s.CTX_SAMPLES_48K + 1)
+                  if np.array_equal(synth_full[i : i + 64], y[:64])]
+        assert starts and np.array_equal(synth_full[starts[0] : starts[0] + s.CHUNK_SAMPLES], y)
+        fund = (0.2 * np.sin(2 * np.pi * f * t[: s.CHUNK_SAMPLES] + 0.3)).astype(np.float64)  # reference periods
+        period = np.diff(_rising_zero_crossings(fund)).mean()
+        head = y[: s.OVERLAP_SAMPLES]
+        corr = float(np.dot(prev_tail, head)) / float(np.sqrt(np.dot(prev_tail, prev_tail) * np.dot(head, head)))
+        assert corr > 0.97, (f, corr)
+        lag = s.CTX_SAMPLES_48K - starts[0]
+        assert lag <= period + 1, (f, lag, period)  # the nearest in-phase start, not one periods further back
+
+
+def test_chunk_join_keeps_the_level_of_unrelated_sounds():
+    """Consecutive AI chunks were joined with raised-cosine gains that sum to 1: right for two in-phase copies of a
+    vowel, but two unrelated pieces (breath, an "s", the generator's noise) dipped 3 dB in the middle of every join, a
+    flutter six times a second on every fricative. The join now keeps the expected level for any correlation."""
+    s = eng.ONNXVoiceStreamer(48000)
+    ov = s.OVERLAP_SAMPLES
+    rng = np.random.default_rng(5)
+    mid = slice(ov // 2 - 120, ov // 2 + 120)
+    ratios = []
+    for _ in range(200):
+        level = float(rng.uniform(0.01, 0.3))
+        tail = (level * rng.standard_normal(ov)).astype(np.float32)
+        head = (level * rng.standard_normal(ov)).astype(np.float32)
+        joined = s._join_head(tail, head)
+        assert joined.shape == (ov,) and joined.dtype == np.float32
+        ratios.append(float(np.mean(joined[mid] ** 2)) / level**2)
+    assert 0.85 < np.mean(ratios) < 1.25, np.mean(ratios)  # the old join: 0.5 (-3 dB)
+    # in phase (a vowel after the splice): exactly the plain crossfade, which keeps the waveform
+    t = np.arange(ov) / 48000.0
+    tone = (0.2 * np.sin(2 * np.pi * 180.0 * t)).astype(np.float32)
+    assert np.allclose(s._join_head(tone, tone.copy()), tone, atol=1e-6)
+    # no previous chunk, or a silent one: a fade-in from zero, never a boost
+    assert np.allclose(s._join_head(None, tone), tone * s._fade_in)
+    quiet = s._join_head(np.zeros(ov, np.float32), tone)
+    assert np.allclose(quiet, tone * s._fade_in) and joined[0] == pytest.approx(tail[0], rel=1e-5)
 
 
 def test_unvoiced_sibilant_preserved_and_callback_realtime(onnx_models):

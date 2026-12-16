@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import threading
+import time
 from dataclasses import asdict, fields
 from pathlib import Path
 
@@ -118,6 +119,27 @@ def test_start_opens_the_right_stream(fake_sd):
     assert manager.stream_latency_ms == (10.0, 20.0) and abs(manager.stall_threshold_s - 0.025) < 1e-9
     manager.stop_engine()
     assert stream.closed and not manager.is_running and statuses[-1] == "STOPPED"
+
+
+def test_start_freezes_what_lives_so_a_collection_cannot_stall_the_audio(fake_sd):
+    """A full garbage collection holds the GIL while it walks every tracked object (35 ms with the app loaded), and the
+    callback needs the GIL for every block. Starting the engine collects once and freezes the survivors, so later
+    collections walk only what is new; what became garbage since an earlier start is still freed, not kept."""
+    import gc
+    import weakref
+
+    gc.unfreeze()
+    manager, stream, _ = started_engine(fake_sd)
+    assert gc.get_freeze_count() > 1000
+    old_dsp = weakref.ref(manager.dsp)
+    manager.stop_engine()
+    assert manager.start_engine(MIC, CABLE_IN, HEADPHONES)  # a restart builds a new DSP chain ...
+    assert old_dsp() is None  # ... and the old one (frozen at the first start) is gone, not kept by the freeze
+    assert gc.get_freeze_count() > 1000
+    gc.collect()  # nothing frozen is walked: a collection right after the start only sees new objects
+    assert len(gc.get_objects()) < gc.get_freeze_count() / 4
+    manager.stop_engine()
+    gc.unfreeze()  # leave the rest of the test run as it found it
 
 
 def test_start_shortens_the_gil_switch_interval(fake_sd):
@@ -237,6 +259,112 @@ def test_hear_myself_fades_in_and_out(fake_sd):
     manager.stop_engine()
 
 
+@pytest.mark.parametrize("block", [128, 256, 512, 1024, 2048])
+def test_hear_myself_keeps_every_block_at_large_buffers(fake_sd, block):
+    """The headphone ring dropped to the newest audio once more than 1536 samples were queued. A profile may set a
+    1024 or 2048-sample buffer, and two unsynced streams are often a block apart: every such moment threw a whole block
+    of the voice away. With a block of jitter (two main blocks, then two headphone blocks) nothing may be lost."""
+    manager, stream, _ = started_engine(
+        fake_sd, hear_myself=True, monitor_volume=1.0, bypass_effects=True, block_size=block
+    )
+    monitor = fake_sd.streams[-1]
+    step = 1e-5
+    pos = [0]
+
+    def main_block():
+        values = (np.arange(pos[0] + 1, pos[0] + block + 1) * step).astype(np.float32)
+        pos[0] += block
+        stream.run_block(np.stack([values, values], axis=1))
+
+    heard = []
+    for i in range(40):
+        main_block()
+        if i % 4 == 1:
+            main_block()  # the main stream runs one block ahead of the headphones for a moment ...
+        heard.append(monitor.run_block()[:, 0])
+        if i % 4 == 2:
+            heard.append(monitor.run_block()[:, 0])  # ... and the headphones catch up: as many blocks out as in
+    got = np.round(np.concatenate(heard).astype(np.float64) / step)
+    live = np.flatnonzero(got > 0)
+    tail = got[live[0] + block :]  # past the monitor's first block, which fades in
+    assert tail.size > 20 * block and np.all(tail > 0), "the headphones ran dry"
+    assert np.all(np.diff(tail) == 1), "a piece of the voice was skipped"
+    manager.stop_engine()
+
+
+@pytest.mark.parametrize("new_block", [128, 512, 1024, 2048])
+def test_hear_myself_switched_on_after_a_buffer_change_keeps_the_running_streams_size(fake_sd, new_block):
+    """A buffer size picked while the engine runs applies at the next start, but Hear Myself switched on meanwhile
+    opened the headphones with it: reading 2048 samples from a ring fed 256 at a time (and kept to 1536 queued), every
+    read ran dry and the player heard their voice chopped to pieces. A profile's sample rate did the same to the
+    pitch. The headphones now open like the running main stream."""
+    manager, stream, _ = started_engine(fake_sd, monitor_volume=1.0, bypass_effects=True, block_size=256)
+    manager.config.block_size = new_block       # picked on the Devices page while running
+    manager.config.sample_rate = 44100          # or a profile loaded while running
+    manager.config.hear_myself = True
+    assert manager.start_monitor(HEADPHONES)
+    monitor = fake_sd.streams[-1]
+    assert monitor.kind == "output"
+    assert monitor.kwargs["blocksize"] == 256 and monitor.kwargs["samplerate"] == 48000
+
+    step = 1e-5
+    pos = [0]
+    heard = []
+    for _ in range(60):
+        values = (np.arange(pos[0] + 1, pos[0] + 257) * step).astype(np.float32)
+        pos[0] += 256
+        stream.run_block(np.stack([values, values], axis=1))
+        heard.append(monitor.run_block()[:, 0])
+    got = np.round(np.concatenate(heard).astype(np.float64) / step)
+    live = np.flatnonzero(got > 0)
+    tail = got[live[0] + 256 :]  # past the first block, which fades in
+    assert tail.size > 50 * 256 and np.all(tail > 0), "the headphones ran dry"
+    assert np.all(np.diff(tail) == 1), "a piece of the voice was skipped"
+    manager.stop_engine()
+    # the next start takes the new settings, for both streams
+    manager.config.sample_rate = 48000
+    assert manager.start_engine(MIC, CABLE_IN, HEADPHONES)
+    assert fake_sd.streams[-2].kwargs["blocksize"] == new_block and fake_sd.streams[-1].kwargs["blocksize"] == new_block
+    manager.stop_engine()
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_hear_myself_drift_jump_is_crossfaded(fake_sd, seed):
+    """When the headphones' clock runs slower than the mic's, the ring jumps ~20 ms ahead each time too much is queued.
+    The jump landed mid-waveform: a click in the player's ears every few minutes of drift (every few seconds here).
+    It is now crossfaded from what would have come next, so the waveform never steps."""
+    rng = np.random.default_rng(seed)
+    block = int(rng.choice([128, 256, 512]))
+    manager, stream, _ = started_engine(
+        fake_sd, hear_myself=True, monitor_volume=1.0, bypass_effects=True, block_size=block
+    )
+    monitor = fake_sd.streams[-1]
+    f = float(rng.uniform(150, 400))
+    pos = [0]
+
+    def main_block():
+        t = (np.arange(pos[0], pos[0] + block) / 48000.0).astype(np.float64)
+        values = (0.5 * np.sin(2 * np.pi * f * t)).astype(np.float32)
+        pos[0] += block
+        stream.run_block(np.stack([values, values], axis=1))
+
+    heard, jumps = [], 0
+    extra_every = int(rng.integers(3, 6))
+    for i in range(240):
+        main_block()
+        if i % extra_every == 0:
+            main_block()  # the mic's clock is faster: an extra block now and then
+        jumps += manager.monitor_ring.available_read() > manager.monitor_ring._max_lag
+        heard.append(monitor.run_block()[:, 0].copy())
+    got = np.concatenate(heard).astype(np.float64)
+    live = np.flatnonzero(np.abs(got) > 0)
+    got = got[live[0] + block :]  # past the monitor's fade-in
+    natural = 2 * np.pi * f / 48000.0 * 0.5  # the largest step of the sine itself
+    assert jumps >= 3
+    assert np.abs(np.diff(got)).max() < natural + 0.03, np.abs(np.diff(got)).max()
+    manager.stop_engine()
+
+
 def test_hear_myself_volume_changes_are_ramped(fake_sd):
     """The headphones got the new volume from one block to the next: dragging the slider was a zipper of small steps,
     and a big jump a click. A change now ramps across one block."""
@@ -313,9 +441,11 @@ def test_ai_model_only_loads_when_the_ai_voice_is_on(fake_sd, onnx_models):
     manager.config.enable_onnx = True
     assert manager.start_engine(MIC, CABLE_IN, None)
     assert manager.dsp.onnx_streamer.active and manager.onnx_message.startswith("RVC Loaded")
-    # the round trip on the Live page includes the AI voice's buffering (two hops queued + one chunk) and conversion
+    # the round trip on the Live page includes the AI voice's buffering (one chunk + the pre-roll) and conversion
     manager.dsp.onnx_streamer.convert_ms = 42.0
-    assert manager.read_telemetry()["ai_delay_ms"] == pytest.approx(340.0 + 42.0)
+    preroll_ms = manager.dsp.onnx_streamer._out_ring.preroll / 48.0
+    assert 60.0 <= preroll_ms <= 160.0
+    assert manager.read_telemetry()["ai_delay_ms"] == pytest.approx(180.0 + preroll_ms + 42.0)
     manager.config.enable_onnx = False  # switched back to the presets: no AI delay in the estimate
     assert manager.read_telemetry()["ai_delay_ms"] == 0.0
     manager.config.enable_onnx = True
@@ -324,6 +454,250 @@ def test_ai_model_only_loads_when_the_ai_voice_is_on(fake_sd, onnx_models):
     assert not manager.dsp.onnx_streamer.active and manager.onnx_message.startswith("NEED_HUBERT")
     out = fake_sd.streams[-1].run_block(np.stack([tone(256)] * 2, axis=1))
     assert not out.any()  # AI voice on without a model: silence, never the raw microphone
+    manager.stop_engine()
+
+
+
+def test_restart_with_the_ai_voice_on_keeps_its_model_loaded(fake_sd, onnx_models, monkeypatch):
+    """A device switch restarts the streams. With the AI voice on, the restart loaded the model all over again: seconds
+    of silence (HuBERT alone is ~360 MB) on every switch, and twice the load when the AI voice was switched on while
+    stopped and then started. The loaded model now carries over; a different model, the AI voice off, or Stop still
+    load (or free) it as before."""
+    loads = []
+    real_load = eng.ONNXVoiceStreamer.load_model
+
+    def counting_load(self, path):
+        loads.append(path)
+        return real_load(self, path)
+
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "load_model", counting_load)
+    okada = str(onnx_models["rvc_okada"])
+    manager = eng.AudioEngineManager(eng.AppConfig(onnx_model_path=okada, enable_onnx=False))
+    # switched on while stopped (the bridge loads it then), then Start: one load, not two
+    ok, _msg = manager.dsp.onnx_streamer.load_model(okada)
+    assert ok
+    manager.config.enable_onnx = True
+    streamer = manager.dsp.onnx_streamer
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert loads == [okada] and manager.dsp.onnx_streamer is streamer and streamer.active
+    assert manager.onnx_message.startswith("RVC Loaded")
+    worker = streamer._worker_thread
+    assert worker is not None and worker.is_alive()
+
+    # a device switch while it runs: no load, a fresh worker and fresh rings for the new stream, and the voice converts
+    stream = fake_sd.streams[-1]
+    for _ in range(40):
+        stream.run_block(np.stack([tone(256)] * 2, axis=1))
+    assert manager.start_engine(MIC, SPEAKERS, None)
+    assert loads == [okada] and manager.dsp.onnx_streamer is streamer and streamer.active
+    assert manager.onnx_message.startswith("RVC Loaded")
+    assert not worker.is_alive() and streamer._worker_thread is not None and streamer._worker_thread.is_alive()
+    assert streamer._in_ring.available_read() == 0 and streamer._out_ring.available_read() == 0
+    stream = fake_sd.streams[-1]
+    heard = []
+    t = np.arange(256) / 48000.0
+    deadline = time.perf_counter() + 10.0
+    while time.perf_counter() < deadline:
+        block = (0.4 * (((150.0 * (t + len(heard) * 256 / 48000.0)) % 1.0) - 0.5)).astype(np.float32)  # a 150 Hz voice
+        heard.append(stream.run_block(np.stack([block] * 2, axis=1)).copy())
+        if len(heard) > 60 and np.abs(np.concatenate(heard[-20:])).max() > 1e-4:
+            break
+        time.sleep(256 / 48000.0)
+    assert np.abs(np.concatenate(heard[-20:])).max() > 1e-4, "the AI voice never came back after the device switch"
+
+    # another model is loaded, not the old one kept
+    manager.config.onnx_model_path = str(onnx_models["rvc_no_hubert"])
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert loads[-1] == str(onnx_models["rvc_no_hubert"]) and not manager.dsp.onnx_streamer.active
+    assert not streamer.active and streamer.session is None  # the old one was freed
+
+    # the AI voice off: a restart frees the model instead of keeping it
+    manager.config.onnx_model_path = okada
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert manager.dsp.onnx_streamer.active
+    loaded = manager.dsp.onnx_streamer
+    manager.config.enable_onnx = False
+    n = len(loads)
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert len(loads) == n and not loaded.active and not manager.dsp.onnx_streamer.active
+
+    # Stop frees it, so the next start loads it again
+    manager.config.enable_onnx = True
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    loaded = manager.dsp.onnx_streamer
+    manager.stop_engine()
+    assert not loaded.active and loaded.session is None and loaded._worker_thread is None
+    n = len(loads)
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert len(loads) == n + 1 and manager.dsp.onnx_streamer.active
+    manager.stop_engine()
+
+
+
+def test_telemetry_counts_the_pitch_shifters_own_delay(fake_sd):
+    """The round trip on the Live page counted the buffers, the DSP time and the driver: ~17 ms for every preset. A
+    pitched preset's voice runs another 15-20 ms behind (the shifter's read head sweeps 5-30 ms back), so the readout
+    was half the real delay. The telemetry now reports that delay, averaged; 0 when no shift goes out."""
+    manager, stream, _ = started_engine(fake_sd)
+    n = 256
+    t = np.arange(48000 * 3) / 48000.0
+    voice = (0.2 * np.sign(np.sin(2 * np.pi * 140.0 * t)) + 0.05 * np.sin(2 * np.pi * 420.0 * t)).astype(np.float32)
+
+    def run(seconds):
+        delays, reported = [], []
+        for i in range(int(seconds * 48000) // n):
+            block = voice[(i * n) % (len(voice) - n):][:n]
+            stream.run_block(np.stack([block] * 2, axis=1))
+            delays.append(manager.dsp.human_shifter.delay_a / 48.0)
+            if i % 6 == 0:  # the bridge reads ~30 times a second
+                reported.append(manager.read_telemetry()["fx_delay_ms"])
+        return np.array(delays), np.array(reported)
+
+    for name, pitch in (("Deep Shadow (Omen)", -4.2), ("Female Natural (Clear)", 5.5)):
+        manager.config.current_params = eng.preset_parameters(name)
+        manager.dsp.update_parameters(manager.config.current_params)
+        assert manager.config.current_params.pitch_semitones == pitch
+        delays, reported = run(3.0)
+        true_mean = float(delays[len(delays) // 3 :].mean())
+        assert 8.0 < true_mean < 30.0
+        settled = reported[len(reported) // 3 :]
+        assert abs(float(settled.mean()) - true_mean) < 3.0, (name, settled.mean(), true_mean)
+        assert settled.min() > 4.0 and settled.max() < 32.0
+
+    manager.config.current_params = eng.preset_parameters("Tactical Comms (Radio)")  # pitch 0: no shift goes out
+    manager.dsp.update_parameters(manager.config.current_params)
+    _, reported = run(0.5)
+    assert reported[-1] == 0.0
+
+    manager.config.current_params = eng.preset_parameters("Deep Shadow (Omen)")
+    manager.dsp.update_parameters(manager.config.current_params)
+    _, reported = run(1.0)
+    assert reported[-1] > 4.0
+    manager.config.bypass_effects = True  # the dry voice goes out
+    _, reported = run(0.2)
+    assert reported[-1] == 0.0
+    manager.config.bypass_effects = False
+    manager.config.enable_onnx = True  # the AI voice goes out (its delay is reported apart)
+    assert manager.read_telemetry()["fx_delay_ms"] == 0.0
+    manager.config.enable_onnx = False
+    manager.stop_engine()
+    assert manager.read_telemetry()["fx_delay_ms"] == 0.0
+
+
+def test_switching_ai_models_while_it_plays_keeps_the_voice_until_the_new_one_is_ready(fake_sd, onnx_models, monkeypatch):
+    """Picking another AI model while the AI voice played unloaded the current one first: silence for the whole load
+    (seconds), and a model that then failed left no AI voice at all. The new one now loads beside the playing one and
+    takes over once ready; one that fails changes nothing."""
+    okada, webui = str(onnx_models["rvc_okada"]), str(onnx_models["rvc_webui"])
+    manager = eng.AudioEngineManager(eng.AppConfig(onnx_model_path=okada, enable_onnx=True))
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    stream = fake_sd.streams[-1]
+    old = manager.dsp.onnx_streamer
+    t = np.arange(256) / 48000.0
+    blocks = [0]
+
+    def run_block():
+        block = (0.4 * (((150.0 * (t + blocks[0] * 256 / 48000.0)) % 1.0) - 0.5)).astype(np.float32)
+        blocks[0] += 1
+        return stream.run_block(np.stack([block] * 2, axis=1))[:, 0].copy()
+
+    during = []
+    real_load = eng.ONNXVoiceStreamer.load_model
+
+    def load_while_playing(self, path):
+        for _ in range(5):  # the callback keeps running on the current model while the new one loads
+            during.append(manager.dsp.onnx_streamer is old and old.active)
+            run_block()
+        return real_load(self, path)
+
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "load_model", load_while_playing)
+    ok, msg = manager.load_ai_model(webui)
+    assert ok and msg.startswith("RVC Loaded")
+    assert during and all(during)
+    new = manager.dsp.onnx_streamer
+    assert new is not old and new.active and new.loaded_path == webui
+    assert not old.active and old.session is None and old._worker_thread is None  # the old one's memory is freed
+    params = manager.config.current_params  # the callback sets the pitch every block: the new one starts with it
+    assert new.current_pitch_semitones == params.pitch_semitones
+    assert new.current_formant_semitones == params.formant_semitones
+    heard = []
+    deadline = time.perf_counter() + 10.0
+    while time.perf_counter() < deadline:
+        heard.append(run_block())
+        if len(heard) > 60 and np.abs(np.concatenate(heard[-20:])).max() > 1e-4:
+            break
+        time.sleep(256 / 48000.0)
+    assert np.abs(np.concatenate(heard[-20:])).max() > 1e-4, "the new model never took over"
+
+    # a model that fails to load changes nothing: the playing one goes on
+    ok, msg = manager.load_ai_model(str(onnx_models["rvc_no_hubert"]))
+    assert not ok and msg.startswith("NEED_HUBERT")
+    assert manager.dsp.onnx_streamer is new and new.active and new.loaded_path == webui
+
+    # nothing playing it (the AI voice off): loaded in place, as before
+    manager.config.enable_onnx = False
+    ok, _msg = manager.load_ai_model(okada)
+    assert ok and manager.dsp.onnx_streamer is new and new.loaded_path == okada
+    manager.stop_engine()
+
+
+def test_switching_ai_models_fades_the_old_voice_out_instead_of_cutting_it(fake_sd, onnx_models):
+    """The new model was swapped in from the loading thread between two blocks: the AI voice stopped mid-waveform
+    (the new model starts from silence), a click. The callback now takes it over at the end of a block of the old
+    model, which fades out to silence over that block."""
+    okada, webui = str(onnx_models["rvc_okada"]), str(onnx_models["rvc_webui"])
+    manager = eng.AudioEngineManager(eng.AppConfig(onnx_model_path=okada, enable_onnx=True))
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    stream = fake_sd.streams[-1]
+    old = manager.dsp.onnx_streamer
+    t = np.arange(256) / 48000.0
+    blocks = [0]
+
+    def run_block():
+        block = (0.4 * (((150.0 * (t + blocks[0] * 256 / 48000.0)) % 1.0) - 0.5)).astype(np.float32)
+        blocks[0] += 1
+        return stream.run_block(np.stack([block] * 2, axis=1))[:, 0].copy()
+
+    heard = []
+    deadline = time.perf_counter() + 10.0
+    while time.perf_counter() < deadline:  # until the AI voice plays at full level
+        heard.append(run_block())
+        if len(heard) > 80 and np.abs(heard[-1]).max() > 0.05:
+            break
+        time.sleep(256 / 48000.0)
+    last = heard[-1]
+    assert np.abs(last).max() > 0.05, "the AI voice never played"
+
+    new = eng.ONNXVoiceStreamer(48000)
+    assert new.load_model(webui)[0]
+    manager.dsp.switch_ai_streamer(new)
+    assert manager.dsp.onnx_streamer is old  # nothing changes until the callback takes it
+    swap = run_block()
+    assert manager.dsp.onnx_streamer is new and manager.dsp._next_streamer is None
+    assert abs(float(swap[0]) - float(last[-1])) < 0.1  # the old voice carries on into the block ...
+    assert abs(float(swap[-1])) < 0.03  # ... and fades out over it: no step into the new model's silent start
+    after = run_block()
+    assert abs(float(after[0]) - float(swap[-1])) < 0.01 and np.abs(after).max() < 0.03
+    old.unload()
+
+    # through load_ai_model, with the callback running on another thread: it takes the model over at a block edge
+    stop = threading.Event()
+    out = []
+
+    def callback_thread():
+        while not stop.is_set():
+            out.append(run_block())
+            time.sleep(256 / 48000.0)
+
+    runner = threading.Thread(target=callback_thread)
+    runner.start()
+    try:
+        ok, _msg = manager.load_ai_model(okada)
+    finally:
+        stop.set()
+        runner.join()
+    assert ok and manager.dsp.onnx_streamer is not new and manager.dsp.onnx_streamer.loaded_path == okada
+    assert not new.active and manager.dsp._next_streamer is None
     manager.stop_engine()
 
 
@@ -552,6 +926,25 @@ def test_profile_garbage_never_reaches_the_engine(tmp_path, seed):
             assert type(value) is type(default), (f.name, value)
     assert 32 <= cfg.block_size <= eng.MAX_BLOCK_SIZE and 16000 <= cfg.sample_rate <= 96000
     assert 0.0 <= cfg.monitor_volume <= 1.0
+
+
+def test_profile_numbers_too_large_for_a_float_are_skipped(tmp_path):
+    """A 400-digit integer is valid JSON. Every numeric setting used to raise OverflowError on it (float() of a huge
+    int), out of load_profile_into: the profile is read at every start, so the app never finished starting."""
+    huge = int("9" * 400)
+    raw = {f.name: huge for f in fields(eng.AppConfig) if f.name not in ("current_params", "hotkeys")}
+    raw["current_params"] = {k: -huge for k in eng.PARAM_RANGES}
+    raw["current_params"]["pitch_semitones"] = 4
+    path = tmp_path / "huge.json"
+    path.write_text(json.dumps(raw))
+    cfg = eng.AppConfig()
+    defaults = asdict(eng.AppConfig())
+    assert eng.load_profile_into(cfg, path) is True
+    for f in fields(eng.AppConfig):
+        if f.name not in ("current_params", "hotkeys"):
+            assert getattr(cfg, f.name) == defaults[f.name], f.name
+    assert cfg.current_params.pitch_semitones == 4.0
+    assert cfg.current_params.drive_db == eng.VoiceParameters().drive_db
 
 
 @pytest.mark.parametrize("content", [b"", b"{", b"[]", b"null", b"\xff\xfe", b'"text"', b"[" * 5000])

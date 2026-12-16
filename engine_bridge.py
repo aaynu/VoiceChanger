@@ -145,12 +145,14 @@ class EngineBridge(QObject):
         self._hk_watchdog: Optional[QTimer] = None
         self._audio_watchdog: Optional[QTimer] = None
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
+        self._monitor_strikes = 0  # the same for the Hear Myself stream
         self._inputs: List = []
         self._outputs: List = []
         self._selected: Dict[str, Optional[int]] = {r: None for r in DEVICE_ROLES}
         self._pending: Dict[str, float] = {}
         self._path_test_running = False
         self._running_block_size = self.config.block_size
+        self._offered_block_sizes = tuple(BLOCK_SIZES)  # what the Devices page's buffer box lists (see _devices_payload)
         self._profile_path = appdata.profile_path()  # %APPDATA%\V-COMMS; presets sit next to it
         self._profile_autoloaded = False
         self._library = pr.PresetLibrary(self._profile_path.with_name(pr.LIBRARY_FILENAME))  # next to the profile
@@ -379,31 +381,41 @@ class EngineBridge(QObject):
         return d
 
     def _devices_payload(self) -> dict:
+        # A profile may set any buffer size from 32 to 2048 samples. Offered only 128 / 256 / 512, the Devices page fell
+        # back to showing 256 for a profile's 1024 (the engine then started at 1024, unlike what the box said). Its own
+        # size is offered too, and picking it again is accepted.
+        self._offered_block_sizes = tuple(sorted(set(BLOCK_SIZES) | {int(self.config.block_size)}))
         return {
             "inputs": list(self._inputs),
             "outputs": list(self._outputs),
             "selected": dict(self._selected),
             "block_size": self.config.block_size,
-            "block_sizes": list(BLOCK_SIZES),
+            "block_sizes": list(self._offered_block_sizes),
         }
 
     def _block_size(self) -> int:
         """The buffer size the audio streams actually use (a change in the UI only applies at the next start)."""
         return self._running_block_size if self.engine and self.engine.is_running else self.config.block_size
 
+    def _sample_rate(self) -> int:
+        """The rate the audio streams actually run at. A profile loaded while they run sets the next start's rate: the
+        Live page showed that one (and timed every block by it, so the load and the round trip were off) right away."""
+        return self.engine.stream_rate if self.engine and self.engine.is_running else self.config.sample_rate
+
     def _engine_payload(self) -> dict:
         cfg = self.config
         running = bool(self.engine and self.engine.is_running)
         error = (self.engine.last_error if self.engine else "") or ""
         block = self._block_size()
+        rate = self._sample_rate()
         return {
             "state": "running" if running else ("error" if error else "stopped"),
             "running": running,
             "text": self.engine.status_text if self.engine else "STOPPED",
             "error": error,
             "block_size": block,
-            "sample_rate": cfg.sample_rate,
-            "block_ms": block / cfg.sample_rate * 1000.0,
+            "sample_rate": rate,
+            "block_ms": block / rate * 1000.0,
             "driver_latency_ms": list(self.engine.stream_latency_ms) if running else [0.0, 0.0],
         }
 
@@ -475,21 +487,29 @@ class EngineBridge(QObject):
         if self.engine and self.engine.is_running:
             if role == "monitor":
                 if self.config.hear_myself:
-                    self.engine.start_monitor(device_index)
+                    # through the same checks as switching Hear Myself on: picking the cable, or headphones that
+                    # will not open, closed the old headphone stream and left the player hearing nothing, unexplained
+                    self.engine.stop_monitor()
+                    self._check_monitor()
             else:
                 in_idx, out_idx = self._selected["input"], self._selected["output"]
                 if in_idx is not None and out_idx is not None:
                     self._sync_device_names()
                     ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
+                    # the restart opens the streams with the buffer size picked since the last start: show that one
+                    # (the Live page kept the old size and delay), and check Hear Myself like Start does (moving the
+                    # cable onto the headphones closes the headphone stream)
+                    self._running_block_size = self.config.block_size
                     self.engine_state_changed.emit(self._engine_payload())
                     if not ok:
                         self._notify("error", "Couldn't switch audio device", self.engine.last_error or self.engine.status_text)
                     else:
+                        self._check_monitor()
                         self._check_ai_model()
 
     @pyqtSlot(int)
     def set_block_size(self, samples: int) -> None:
-        if samples in BLOCK_SIZES:
+        if samples in BLOCK_SIZES or samples in self._offered_block_sizes:
             self.config.block_size = int(samples)
 
     @pyqtSlot()
@@ -544,6 +564,7 @@ class EngineBridge(QObject):
         any error: the window kept saying Live, the tray stayed quiet, and nothing reached the game. Checked once a
         second; the engine is stopped and the player told, so Start can bring it back once the device is there."""
         engine = self.engine
+        self._check_monitor_alive()
         silent = engine.callback_silence_s() if engine is not None else 0.0  # 0 while stopped
         if silent < AUDIO_LOST_AFTER_S:
             self._audio_strikes = 0
@@ -561,6 +582,31 @@ class EngineBridge(QObject):
             "Your audio device stopped",
             "The microphone or the virtual cable stopped responding (unplugged, or in use by another app). "
             "Check it, then start the audio engine again.",
+        )
+
+    def _check_monitor_alive(self) -> None:
+        """The headphones of Hear Myself unplugged (or taken by another app): their stream stops calling back like the
+        main one does, without an error, while the main stream carries on. The switch kept saying on and the player
+        heard nothing, with no reason given. Two silent checks in a row close that stream, switch Hear Myself off (so
+        switching it on again reopens the headphones) and say why."""
+        engine = self.engine
+        silent = engine.monitor_silence_s() if engine is not None and engine.is_running else 0.0
+        if silent < AUDIO_LOST_AFTER_S:
+            self._monitor_strikes = 0
+            return
+        self._monitor_strikes += 1
+        if self._monitor_strikes < 2:
+            return
+        self._monitor_strikes = 0
+        applog.get_logger().warning("The Hear Myself stream stopped calling back (%.1f s); Hear Myself switched off", silent)
+        engine.stop_monitor()
+        self.config.hear_myself = False
+        self.flags_changed.emit(self._flags_payload())
+        self._notify(
+            "warning",
+            "Your headphones stopped",
+            "Hear Myself was switched off because the headphones stopped responding (unplugged, or in use by another "
+            "app). Your voice still reaches the game. Switch Hear Myself on again once they are back.",
         )
 
     @pyqtSlot(bool)
@@ -587,11 +633,12 @@ class EngineBridge(QObject):
             )
             self._callback_errors_logged = errors
         block_size = self._block_size()
-        block_ms = block_size / cfg.sample_rate * 1000.0
+        block_ms = block_size / self._sample_rate() * 1000.0
         peak = t["peak_dsp_ms"] or t["dsp_ms"]
         driver_ms = sum(self.engine.stream_latency_ms) if self.engine.is_running else 0.0
         driver_ms = driver_ms if driver_ms > 0.0 else 6.0  # until the driver reports its buffering, assume a typical 6 ms
         ai_ms = float(t.get("ai_delay_ms", 0.0))  # the AI voice's buffering and conversion (0 with a preset)
+        fx_ms = float(t.get("fx_delay_ms", 0.0))  # a pitched preset's shifter delay (0 at pitch 0, bypassed, or AI)
         self.status_updated.emit(
             {
                 "running": self.engine.is_running,
@@ -602,9 +649,10 @@ class EngineBridge(QObject):
                 "block_ms": block_ms,
                 "block_size": block_size,
                 "load": peak / block_ms if block_ms else 0.0,
-                "roundtrip_ms": block_ms * 2.0 + t["dsp_ms"] + driver_ms + ai_ms,
+                "roundtrip_ms": block_ms * 2.0 + t["dsp_ms"] + driver_ms + fx_ms + ai_ms,
                 "driver_ms": driver_ms,
                 "ai_delay_ms": ai_ms,
+                "fx_delay_ms": fx_ms,
                 # "dropouts" on screen: the driver's flags, real stalls, and blocks muted because the DSP raised
                 "xruns": int(t["xruns"]) + int(t["stalls"]) + errors,
                 "tag": "MUTED" if cfg.mic_muted else ("BYPASS" if cfg.bypass_effects else ((f"AI: {Path(cfg.onnx_model_path).stem}" if cfg.onnx_model_path else "AI Voice Model") if cfg.enable_onnx else cfg.active_preset)),
@@ -822,7 +870,7 @@ class EngineBridge(QObject):
 
     def _write_export(self, name: str, params: eng.VoiceParameters, path: str) -> None:
         try:
-            Path(path).write_text(pr.export_text(name, params), encoding="utf-8")
+            pr.write_export(Path(path), name, params)
         except OSError as exc:
             self._notify("error", "Couldn't export the preset", f"{Path(path).name} could not be written ({exc.strerror or exc}).")
             return
@@ -899,6 +947,9 @@ class EngineBridge(QObject):
                 problems.append(f"{self._profile_path.name} could not be rewritten ({exc.strerror or exc})")
 
         self._publish_everything()
+        # Hear Myself is off by default: close the headphone stream once its fade-out has played, as the switch does
+        # (it stayed open, playing silence, until the engine was stopped)
+        QTimer.singleShot(MONITOR_FADE_OUT_MS, self._stop_monitor_if_off)
         if problems:
             self._notify("warning", "Reset, with a problem", "; ".join(problems) + ".")
             return
@@ -1171,8 +1222,18 @@ class EngineBridge(QObject):
             self._hotkey_commit(persist=True)
         self._publish_everything()
         self.profile_changed.emit({"path": str(Path(path).resolve()), "autoloaded": False})
-        self._notify("success", "Profile loaded", Path(path).name)
+        # The device boxes and the buffer size show the profile's now, but running streams keep theirs until a restart
+        # (as after a reset): say so, rather than show devices that are not the ones in use
+        later = " Its devices and buffer size apply when you restart the audio engine." if self.engine.is_running else ""
+        self._notify("success", "Profile loaded", f"{Path(path).name}.{later}" if later else Path(path).name)
         self._sync_ai_model_with_config()
+        # A profile that switches Hear Myself on or off while the engine runs does what the switch does: on opens the
+        # headphone stream (or says why it cannot; the voice went into the monitor buffer with nothing to play it),
+        # off closes it once its fade-out has played
+        if self.config.hear_myself:
+            self._check_monitor()
+        else:
+            QTimer.singleShot(MONITOR_FADE_OUT_MS, self._stop_monitor_if_off)
 
     def _sync_ai_model_with_config(self) -> None:
         """A loaded profile can switch the AI voice on, or name another model. Without loading it here the callback
@@ -1193,12 +1254,13 @@ class EngineBridge(QObject):
     def load_onnx_model(self, path: str) -> None:
         if not path:
             return
-        self.config.onnx_model_path = path
-        ok, message = self.engine.dsp.onnx_streamer.load_model(path)
-        if ok:
-            self.config.enable_onnx = True
+        ok, message = self.engine.load_ai_model(path)  # beside the playing one, when the AI voice is playing
+        kept = not ok and self.engine.dsp.onnx_streamer.active  # it failed, and the AI voice goes on with its model
+        if kept:
+            message = f"{message} The current voice model keeps playing."
         else:
-            self.config.enable_onnx = False
+            self.config.onnx_model_path = path
+            self.config.enable_onnx = ok
         self.flags_changed.emit(self._flags_payload())
         self.onnx_changed.emit(self._onnx_payload(message))
         self._tick()
@@ -1220,7 +1282,7 @@ class EngineBridge(QObject):
             "input": self._label_for("input"),
             "output": self._label_for("output"),
             "monitor": self._label_for("monitor"),
-            "sample_rate": cfg.sample_rate,
+            "sample_rate": self._sample_rate(),
             "block_size": self._block_size(),
             "preset": cfg.active_preset,
             "flags": self._flags_payload(),

@@ -138,6 +138,13 @@ def test_round_trip_readout_names_the_ai_voice_delay(window):
     live._stats_at = 0.0
     live.update_status({**base, "roundtrip_ms": 417.0, "ai_delay_ms": 400.0})
     assert live.roundtripStat._value == "~417 ms" and live.roundtripStat._detail.endswith("+ 400 ms AI voice")
+    # a pitched preset's own delay is named too (it doubled the real round trip, unshown)
+    live._stats_at = 0.0
+    live.update_status({**base, "roundtrip_ms": 35.0, "ai_delay_ms": 0.0, "fx_delay_ms": 18.0})
+    assert live.roundtripStat._value == "~35.0 ms" and live.roundtripStat._detail.endswith("+ 18 ms pitch shift")
+    live._stats_at = 0.0
+    live.update_status({**base, "roundtrip_ms": 17.0, "ai_delay_ms": 0.0, "fx_delay_ms": 0.0})
+    assert "pitch shift" not in live.roundtripStat._detail
 
 
 def test_ai_switch_dims_presets_without_a_permanent_effect(window):
@@ -217,6 +224,16 @@ def test_device_boxes(window, seed):
     assert pump(lambda: window.bridge.config.block_size == (128, 256, 512)[seed % 3])
     dv.gainSlider.setValue((seed % 21) * 5)
     assert pump(lambda: abs(window.bridge.config.monitor_volume - (seed % 21) * 5 / 100) < 1e-9)
+
+
+def test_buffer_box_shows_a_profiles_own_size(window):
+    """For a profile's 1024-sample buffer the box fell back to showing 256 while the engine used 1024."""
+    dv = window.devicesView
+    data = window.bridge._devices_payload()
+    dv.apply_devices({**data, "block_size": 1024, "block_sizes": [128, 256, 512, 1024]})
+    assert dv.blockCombo.currentData() == 1024 and dv.blockCombo.currentText().startswith("1024 samples")
+    dv.apply_devices({**data, "block_size": 512, "block_sizes": [128, 256, 512]})
+    assert dv.blockCombo.currentData() == 512 and dv.blockCombo.count() == 3
 
 
 def test_path_test_results_render(window, fake_sd):

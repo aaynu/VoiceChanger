@@ -146,6 +146,21 @@ def test_load_failures_are_reported(onnx_models, tmp_path):
     assert streamer.session is None and streamer.hubert_session is None and not streamer.is_rvc
 
 
+@pytest.mark.parametrize("rate", [16000, 22050, 32000, 44100, 96000])
+def test_rvc_model_is_refused_at_another_engine_rate(onnx_models, rate):
+    """The RVC pipeline's sizes are 48 kHz sample counts and it decimates 3:1 to 16 kHz: at 44.1 kHz (a hand-edited
+    profile) HuBERT heard the voice 8% slow and the AI voice came out at the wrong pitch, unexplained. It is refused,
+    with the reason, and nothing stays loaded."""
+    streamer = eng.ONNXVoiceStreamer(rate)
+    ok, msg = streamer.load_model(str(onnx_models["rvc_okada"]))
+    assert not ok and "48 kHz" in msg and str(rate) in msg
+    assert not streamer.active and streamer.session is None and streamer.hubert_session is None
+    assert not streamer.is_rvc and streamer._worker_thread is None
+    x = np.full(256, 0.3, np.float32)
+    streamer.process_into(x)
+    assert np.all(x == np.float32(0.3))  # not running (the DSP chain mutes the AI path while no model is loaded)
+
+
 @pytest.mark.parametrize("model", ["rvc_okada", "rvc_webui", "rvc_fp16"])
 def test_rvc_exports_convert_at_the_right_pitch(onnx_models, model):
     """Three export conventions (nsff0/sid, pitchf/ds/rnd, fp16 features): each converts, at the input pitch."""
@@ -178,6 +193,36 @@ def test_direct_model_runs_in_the_callback(onnx_models):
         expected = x * 0.5
         streamer.process_into(x)
         assert np.allclose(x, expected, atol=1e-6)  # the model halves its input; the newest 256 samples come back
+    streamer.unload()
+
+
+def test_a_model_that_cannot_convert_a_block_is_refused_at_load(onnx_models, tmp_path):
+    """Any ONNX file with one or two inputs loaded as a "Direct Model" and only failed later, on every block: HuBERT
+    picked by mistake as the voice said "Direct Model Loaded" and the AI voice stayed silent. A test block now goes
+    through it first, and a model that fails or returns something other than one waveform is refused with the reason."""
+    from onnx import TensorProto, helper
+
+    import onnx_models as om
+
+    streamer = eng.ONNXVoiceStreamer(48000)
+    ok, msg = streamer.load_model(str(onnx_models["hubert"]))  # wants [1, 1, N]: the callback's window cannot run
+    assert not ok and "not a voice model" in msg and "test block" in msg
+    assert not streamer.active and streamer.session is None and streamer.loaded_path == ""
+
+    features = helper.make_graph(  # runs, but returns frames of features, not a waveform
+        [helper.make_node("Reshape", ["audio", "shape"], ["out"])],
+        "features_stub",
+        [helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 4096])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 16, 256])],
+        [helper.make_tensor("shape", TensorProto.INT64, [3], [1, 16, 256])],
+    )
+    path = om._save(features, tmp_path / "features.onnx")
+    ok, msg = streamer.load_model(str(path))
+    assert not ok and "not one waveform" in msg and "(1, 16, 256)" in msg
+    assert not streamer.active and streamer.session is None
+
+    ok, msg = streamer.load_model(str(onnx_models["direct"]))  # a real waveform model still loads
+    assert ok and msg.startswith("Direct") and streamer.active
     streamer.unload()
 
 
@@ -242,10 +287,46 @@ def test_worker_streams_converted_voice_and_never_leaks_the_raw_one(onnx_models,
         want = f * 2 ** (semis / 12)
         assert abs(streamed_freq(out, first[0]) - want) / want < 0.02
         assert streamer.error_count == 0, streamer.last_error
-        assert streamer.convert_ms > 0.0 and streamer.delay_ms() == pytest.approx(340.0 + streamer.convert_ms)
+        preroll_ms = streamer._out_ring.preroll * 1000.0 / 48000
+        assert eng.ONNXVoiceStreamer.PREROLL_MIN_MS <= preroll_ms <= eng.ONNXVoiceStreamer.PREROLL_MAX_MS
+        assert streamer.convert_ms > 0.0 and streamer.delay_ms() == pytest.approx(180.0 + preroll_ms + streamer.convert_ms)
     finally:
         streamer.unload()
     assert streamer.delay_ms() == 0.0 and streamer.convert_ms == 0.0
+
+
+def test_ai_voice_starts_a_pre_roll_after_the_first_hop_not_a_whole_hop_later(onnx_models):
+    """The output used to wait until two hops were queued: 340 ms behind the mic plus the conversion, with any model.
+    It now starts a pre-roll (60-160 ms, sized from the conversion times) after the first hop: about 100 ms sooner
+    with a fast model."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        assert streamer._out_ring.preroll == int(eng.ONNXVoiceStreamer.PREROLL_MIN_MS * 48)  # the stand-in is fast
+        n = 48000
+        raw = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(n) / 48000)).astype(np.float32)
+        out = _stream(streamer, raw)
+        onset = int(np.flatnonzero(out)[0])
+        chunk, hop = eng.ONNXVoiceStreamer.CHUNK_SAMPLES, eng.ONNXVoiceStreamer.HOP_SAMPLES
+        assert onset >= chunk + streamer._out_ring.preroll - 256
+        assert onset < chunk + hop - 2400, onset  # at least 50 ms sooner than the old 340 ms
+        assert np.abs(out[-4800:]).max() > 0.05  # and it keeps flowing
+    finally:
+        streamer.unload()
+
+
+def test_slow_conversions_widen_the_pre_roll():
+    streamer = eng.ONNXVoiceStreamer(48000)
+    lo, hi = eng.ONNXVoiceStreamer.PREROLL_MIN_MS, eng.ONNXVoiceStreamer.PREROLL_MAX_MS
+    streamer._update_preroll(5.0)
+    assert streamer._out_ring.preroll == int(lo * 48)
+    streamer._update_preroll(80.0)
+    assert streamer._out_ring.preroll == int((1.3 * 80.0 + 15.0) * 48)
+    streamer._update_preroll(400.0)
+    assert streamer._out_ring.preroll == int(hi * 48)  # never more than the old fixed margin
+    for _ in range(400):
+        streamer._update_preroll(5.0)  # a spike long ago is forgotten
+    assert streamer._out_ring.preroll == int(lo * 48)
 
 
 def test_worker_goes_quiet_after_speech_and_fades(onnx_models):
@@ -260,6 +341,35 @@ def test_worker_goes_quiet_after_speech_and_fades(onnx_models):
             assert np.abs(out[-4800:]).max() < 1e-6       # then silence
     finally:
         streamer.unload()
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_first_word_after_a_pause_starts_at_its_level(seed):
+    """A silent chunk leaves the envelope gain at 0. The next chunk's gain used to ramp up from 0 across all of its
+    180 ms, on top of the 20 ms fade-in of its head: the first syllable after every pause came out at a fraction of
+    its level. It now starts at its own gain, like any chunk after speech."""
+    rng = np.random.default_rng(seed)
+    n = eng.ONNXVoiceStreamer.CHUNK_SAMPLES
+    f = float(rng.uniform(90, 300))
+    level = float(rng.uniform(0.05, 0.3))
+    t = np.arange(n) / 48000
+    chunk = (level * signal.sawtooth(2 * np.pi * f * t)).astype(np.float32)
+    synth = (level * np.sin(2 * np.pi * f * t)).astype(np.float32)
+    rms = float(np.sqrt(np.mean(chunk * chunk)))
+    pitch = np.full((1, 18), 60, np.int64)
+    window = slice(eng.ONNXVoiceStreamer.OVERLAP_SAMPLES, 4 * eng.ONNXVoiceStreamer.OVERLAP_SAMPLES)  # 20-80 ms in
+
+    def level_of(streamer):
+        y = streamer._apply_bio_acoustics(synth.copy(), chunk, pitch, rms)
+        return float(np.sqrt(np.mean(y[window] ** 2)))
+
+    after_pause = eng.ONNXVoiceStreamer(48000)
+    after_pause._prev_env_gain = 0.0  # what a silent chunk leaves
+    talking = eng.ONNXVoiceStreamer(48000)
+    level_of(talking)  # one chunk of speech before: its gain is settled
+    steady = level_of(talking)
+    first = level_of(after_pause)
+    assert first > 0.85 * steady, (first, steady)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -290,6 +400,42 @@ def test_reloading_never_leaves_two_workers(onnx_models, seed):
         streamer.unload()
     time.sleep(0.05)
     assert streamer._worker_thread is None
+
+
+def test_load_resets_the_rings_before_the_callback_is_let_in(onnx_models, monkeypatch):
+    """The callback writes the input ring and reads the output ring whenever the streamer is active. Loading a model
+    used to switch it active first and reset both rings after, under a callback that could be halfway through a read:
+    its stale cursor then left the output ring "emptier than empty" and the AI voice silent for minutes."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    seen = []
+    real_reset = eng.WaitFreeSpscRingBuffer.reset
+
+    def recording_reset(ring):
+        if ring is streamer._in_ring or ring is streamer._out_ring:
+            seen.append(streamer.active)
+        real_reset(ring)
+
+    monkeypatch.setattr(eng.WaitFreeSpscRingBuffer, "reset", recording_reset)
+    try:
+        for model in ("rvc_okada", "rvc_webui", "rvc_okada"):  # a first load, then switching models while "running"
+            assert streamer.load_model(str(onnx_models[model]))[0]
+            assert streamer.active
+        assert seen and not any(seen), seen
+    finally:
+        streamer.unload()
+
+
+def test_worker_recovers_when_its_input_cursor_raced_a_reset(onnx_models):
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        streamer._in_ring._read_pos = streamer._in_ring._write_pos + 3_000_000  # ~1 minute ahead of the writer
+        speech = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(48000) / 48000)).astype(np.float32)
+        out = _stream(streamer, speech)
+        assert np.abs(out[-4800:]).max() > 0.05, "the worker is still waiting for the writer to catch up"
+        assert streamer.error_count == 0, streamer.last_error
+    finally:
+        streamer.unload()
 
 
 def test_worker_records_errors_instead_of_hiding_them(onnx_models):
