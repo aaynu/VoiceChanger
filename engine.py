@@ -1548,6 +1548,7 @@ class ONNXVoiceStreamer:
         self.error_count = 0
         self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
         self.loaded_path = ""  # the model file currently loaded ("" when none)
+        self.load_message = ""  # what the load of that model said ("RVC Loaded on ...")
         # After a pause the callback publishes where the new audio starts (then bumps the generation); the worker skips
         # the input written before it and drops any chunk it was converting from it
         self._resume_write_pos: int = 0
@@ -2319,14 +2320,16 @@ class ONNXVoiceStreamer:
                 self.active = True
                 self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
-                return True, f"RVC Loaded on {prov_str}"
+                self.load_message = f"RVC Loaded on {prov_str}"
+                return True, self.load_message
             else:
                 self.is_rvc = False
                 self.input_name = inputs[0].name
                 self.active = True
                 self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
-                return True, f"Direct Model Loaded on {prov_str}"
+                self.load_message = f"Direct Model Loaded on {prov_str}"
+                return True, self.load_message
         except Exception as exc:
             # e.g. HuBERT fails to open after the generator did: leave nothing half loaded (is_rvc set, a session
             # held, the old worker's rings) that a status read or the next load would trip over
@@ -2342,6 +2345,14 @@ class ONNXVoiceStreamer:
             return 0.0
         return (self.CHUNK_SAMPLES + self._out_ring.preroll) * 1000.0 / self.sr + self.convert_ms
 
+    def restart_stream(self) -> str:
+        """The loaded model goes on in a new audio stream (the engine restarted): the rings and the stream state start
+        fresh and the worker is restarted, as after a load, without loading anything. Only while no callback feeds
+        this streamer. Returns what the load of the model said."""
+        if self.active and self.is_rvc:
+            self._start_worker()
+        return self.load_message
+
     def unload(self) -> None:
         """Forgets the model (and frees its memory). Stops the background worker thread."""
         self.active = False
@@ -2349,6 +2360,7 @@ class ONNXVoiceStreamer:
         self._convert_peak_ms = 0.0
         self._stop_worker()
         self.loaded_path = ""
+        self.load_message = ""
         self.session = None
         self.hubert_session = None
         self.is_rvc = False
@@ -3455,7 +3467,11 @@ class AudioEngineManager:
             self._set_status("ERROR: sounddevice library not installed.")
             return False
 
-        self.stop_engine()
+        # The AI voice's model, when the one loaded is the one the AI voice uses, is kept for the new streams: loading it
+        # again held every device switch with the AI voice on (and the first start after switching it on while
+        # stopped, which had just loaded it) for seconds of silence: HuBERT alone is ~360 MB, plus two test chunks.
+        kept_ai = self._loaded_ai_to_keep()
+        self.stop_engine(keep_ai_model=kept_ai is not None)
         self._current_out_idx = out_idx
         self._stream_block_size = int(self.config.block_size)
         try:
@@ -3464,7 +3480,10 @@ class AudioEngineManager:
             # The AI model (and HuBERT, ~360 MB) is only loaded when the AI voice is on; switching it on later loads it
             # then (EngineBridge.set_flag). Loading it on every start costs seconds and memory for a voice not in use.
             self.onnx_message = ""
-            if self.config.enable_onnx and self.config.onnx_model_path:
+            if kept_ai is not None:
+                self.dsp.onnx_streamer = kept_ai
+                self.onnx_message = kept_ai.restart_stream()
+            elif self.config.enable_onnx and self.config.onnx_model_path:
                 _ok, self.onnx_message = self.dsp.onnx_streamer.load_model(self.config.onnx_model_path)
 
             in_info = sd.query_devices(in_idx)
@@ -3574,7 +3593,21 @@ class AudioEngineManager:
         self.monitor_ring.reset()
         self._monitor_gain = 0.0
 
-    def stop_engine(self) -> None:
+    def _loaded_ai_to_keep(self) -> Optional["ONNXVoiceStreamer"]:
+        """The loaded AI model, when a restart would load that same one again (AI voice on, same file, same rate)."""
+        cfg = self.config
+        streamer = self.dsp.onnx_streamer if self.dsp else None
+        if (
+            streamer is not None
+            and streamer.active
+            and cfg.enable_onnx
+            and streamer.loaded_path == cfg.onnx_model_path
+            and streamer.sr == cfg.sample_rate
+        ):
+            return streamer
+        return None
+
+    def stop_engine(self, keep_ai_model: bool = False) -> None:
         self.is_running = False
         self.stop_monitor()
         if self.primary_stream is not None:
@@ -3584,7 +3617,7 @@ class AudioEngineManager:
             except Exception:
                 pass
             self.primary_stream = None
-        if self.dsp and self.dsp.onnx_streamer:
+        if self.dsp and self.dsp.onnx_streamer and not keep_ai_model:
             self.dsp.onnx_streamer.unload()
         self.latest_in_db = -80.0
         self.latest_out_db = -80.0

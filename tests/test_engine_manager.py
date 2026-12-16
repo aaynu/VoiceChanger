@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import threading
+import time
 from dataclasses import asdict, fields
 from pathlib import Path
 
@@ -417,6 +418,82 @@ def test_ai_model_only_loads_when_the_ai_voice_is_on(fake_sd, onnx_models):
     assert not manager.dsp.onnx_streamer.active and manager.onnx_message.startswith("NEED_HUBERT")
     out = fake_sd.streams[-1].run_block(np.stack([tone(256)] * 2, axis=1))
     assert not out.any()  # AI voice on without a model: silence, never the raw microphone
+    manager.stop_engine()
+
+
+
+def test_restart_with_the_ai_voice_on_keeps_its_model_loaded(fake_sd, onnx_models, monkeypatch):
+    """A device switch restarts the streams. With the AI voice on, the restart loaded the model all over again: seconds
+    of silence (HuBERT alone is ~360 MB) on every switch, and twice the load when the AI voice was switched on while
+    stopped and then started. The loaded model now carries over; a different model, the AI voice off, or Stop still
+    load (or free) it as before."""
+    loads = []
+    real_load = eng.ONNXVoiceStreamer.load_model
+
+    def counting_load(self, path):
+        loads.append(path)
+        return real_load(self, path)
+
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "load_model", counting_load)
+    okada = str(onnx_models["rvc_okada"])
+    manager = eng.AudioEngineManager(eng.AppConfig(onnx_model_path=okada, enable_onnx=False))
+    # switched on while stopped (the bridge loads it then), then Start: one load, not two
+    ok, _msg = manager.dsp.onnx_streamer.load_model(okada)
+    assert ok
+    manager.config.enable_onnx = True
+    streamer = manager.dsp.onnx_streamer
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert loads == [okada] and manager.dsp.onnx_streamer is streamer and streamer.active
+    assert manager.onnx_message.startswith("RVC Loaded")
+    worker = streamer._worker_thread
+    assert worker is not None and worker.is_alive()
+
+    # a device switch while it runs: no load, a fresh worker and fresh rings for the new stream, and the voice converts
+    stream = fake_sd.streams[-1]
+    for _ in range(40):
+        stream.run_block(np.stack([tone(256)] * 2, axis=1))
+    assert manager.start_engine(MIC, SPEAKERS, None)
+    assert loads == [okada] and manager.dsp.onnx_streamer is streamer and streamer.active
+    assert manager.onnx_message.startswith("RVC Loaded")
+    assert not worker.is_alive() and streamer._worker_thread is not None and streamer._worker_thread.is_alive()
+    assert streamer._in_ring.available_read() == 0 and streamer._out_ring.available_read() == 0
+    stream = fake_sd.streams[-1]
+    heard = []
+    t = np.arange(256) / 48000.0
+    deadline = time.perf_counter() + 10.0
+    while time.perf_counter() < deadline:
+        block = (0.4 * (((150.0 * (t + len(heard) * 256 / 48000.0)) % 1.0) - 0.5)).astype(np.float32)  # a 150 Hz voice
+        heard.append(stream.run_block(np.stack([block] * 2, axis=1)).copy())
+        if len(heard) > 60 and np.abs(np.concatenate(heard[-20:])).max() > 1e-4:
+            break
+        time.sleep(256 / 48000.0)
+    assert np.abs(np.concatenate(heard[-20:])).max() > 1e-4, "the AI voice never came back after the device switch"
+
+    # another model is loaded, not the old one kept
+    manager.config.onnx_model_path = str(onnx_models["rvc_no_hubert"])
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert loads[-1] == str(onnx_models["rvc_no_hubert"]) and not manager.dsp.onnx_streamer.active
+    assert not streamer.active and streamer.session is None  # the old one was freed
+
+    # the AI voice off: a restart frees the model instead of keeping it
+    manager.config.onnx_model_path = okada
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert manager.dsp.onnx_streamer.active
+    loaded = manager.dsp.onnx_streamer
+    manager.config.enable_onnx = False
+    n = len(loads)
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert len(loads) == n and not loaded.active and not manager.dsp.onnx_streamer.active
+
+    # Stop frees it, so the next start loads it again
+    manager.config.enable_onnx = True
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    loaded = manager.dsp.onnx_streamer
+    manager.stop_engine()
+    assert not loaded.active and loaded.session is None and loaded._worker_thread is None
+    n = len(loads)
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert len(loads) == n + 1 and manager.dsp.onnx_streamer.active
     manager.stop_engine()
 
 
