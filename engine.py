@@ -3313,6 +3313,21 @@ class AudioEngineManager:
 
         return inputs, outputs
 
+    @staticmethod
+    def default_devices() -> Tuple[Optional[int], Optional[int]]:
+        """Windows' default recording and playback devices, as the host API the device lists come from (WASAPI)
+        reports them: device ids, or None for one that is not set or cannot be read."""
+        if not SOUNDDEVICE_AVAILABLE:
+            return None, None
+        try:
+            api = next((a for a in sd.query_hostapis() if "WASAPI" in str(a.get("name", "")).upper()), None)
+            if api is None:
+                return None, None
+            ids = (api.get("default_input_device", -1), api.get("default_output_device", -1))
+        except Exception:
+            return None, None
+        return tuple(i if isinstance(i, int) and not isinstance(i, bool) and i >= 0 else None for i in ids)
+
     def _layout_mix(self, layout: int, ch0: np.ndarray, ch1: np.ndarray, frames: int) -> np.ndarray:
         """The mono signal a stereo mic layout gives: one channel (a view), or the average (in a scratch buffer)."""
         if layout == 1:
@@ -4283,20 +4298,35 @@ def _find_device(saved: str, entries: List[Tuple[int, str]]) -> Optional[int]:
     return next((i for i, (_, label) in enumerate(entries) if saved in label), None)
 
 
+def _default_position(device_id: Optional[int], entries: List[Tuple[int, str]]) -> Optional[int]:
+    """Position of Windows' default device in a list, unless it is missing or a virtual cable."""
+    if device_id is None:
+        return None
+    return next((i for i, (idx, label) in enumerate(entries) if idx == device_id and "CABLE" not in label.upper()), None)
+
+
 def pick_device_targets(
     config: AppConfig,
     inputs: List[Tuple[int, str]],
     outputs: List[Tuple[int, str]],
+    default_input: Optional[int] = None,
+    default_output: Optional[int] = None,
 ) -> Tuple[int, int, int]:
     """
     Which entries (positions in ``inputs`` / ``outputs``, not device ids) to preselect for mic, cable and monitor.
-    A saved device name wins; otherwise (nothing saved, or the saved device is unplugged) the mic is the first input
-    that is not a virtual cable, the cable is the first "CABLE Input" (outputs are listed WASAPI-first, so that is the
-    WASAPI endpoint) and the monitor is the first output that is neither the cable output nor another virtual cable.
-    Windows often lists "CABLE Output" as the very first recording device; taking it as the mic would feed the engine
-    its own output (a feedback loop straight into the game's voice chat).
+    A saved device name wins. Otherwise (nothing saved, or the saved device is unplugged) the mic is Windows' default
+    recording device (``default_input``, a device id) and the monitor its default playback device, the ones the player
+    set in Sound settings and talks into or listens on; the cable is the first "CABLE Input" (outputs are listed
+    WASAPI-first, so that is the WASAPI endpoint). Without a usable default, the mic is the first input that is not a
+    virtual cable and the monitor the first output that is neither the cable output nor another virtual cable: the
+    order Windows lists devices in says nothing about which one is in use (a webcam's mic was picked over the headset
+    the player had set as the default). Windows often lists "CABLE Output" as the very first recording device, and some
+    players make it the default; taking it as the mic would feed the engine its own output (a feedback loop straight
+    into the game's voice chat).
     """
     in_target = _find_device(config.input_device_name, inputs)
+    if in_target is None:
+        in_target = _default_position(default_input, inputs)
     if in_target is None:
         in_target = next((i for i, (_, label) in enumerate(inputs) if "CABLE" not in label.upper()), 0)
 
@@ -4306,6 +4336,10 @@ def pick_device_targets(
         out_target = cable_idx if cable_idx is not None else 0
 
     mon_target = _find_device(config.monitor_device_name, outputs)
+    if mon_target is None:
+        default_mon = _default_position(default_output, outputs)
+        if default_mon is not None and default_mon != out_target:
+            mon_target = default_mon
     if mon_target is None:
         others = [i for i in range(len(outputs)) if i != out_target]
         physical = [i for i in others if "CABLE" not in outputs[i][1].upper()]

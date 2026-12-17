@@ -547,6 +547,27 @@ def test_the_devices_picked_are_kept_for_the_next_run(isolated_home, fake_sd, qa
         b.close()
 
 
+def test_the_first_launch_starts_on_windows_default_mic_and_headphones(isolated_home, fake_sd, qapp):
+    """The Devices page and the first-run setup showed the first devices Windows lists, not the ones it uses: a
+    webcam's mic could be picked over the headset the player set as the default in Sound settings."""
+    fake_sd.hostapis[0]["default_input_device"] = 5  # the headset's mic
+    fake_sd.hostapis[0]["default_output_device"] = 4  # and its headphones
+    assert eng.AudioEngineManager.default_devices() == (5, 4)
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"] == {"input": 5, "output": 2, "monitor": 4}
+    finally:
+        b.close()
+    fake_sd.hostapis[0]["default_input_device"] = -1  # none set
+    fake_sd.hostapis[0]["default_output_device"] = 2  # the cable: never the headphones
+    assert eng.AudioEngineManager.default_devices() == (None, 2)
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"] == {"input": 0, "output": 2, "monitor": 1}
+    finally:
+        b.close()
+
+
 def test_a_kept_device_that_is_unplugged_comes_back_by_itself(isolated_home, fake_sd, qapp):
     """While the headset is unplugged the app falls back to the first microphone; running on that one must not make it
     the kept choice, or the headset would have to be picked again once it is back."""

@@ -526,7 +526,8 @@ class EngineBridge(QObject):
                 except Exception:
                     pass
         self._inputs, self._outputs = eng.AudioEngineManager.list_audio_devices()
-        in_t, out_t, mon_t = eng.pick_device_targets(self.config, self._inputs, self._outputs)
+        default_in, default_out = eng.AudioEngineManager.default_devices()  # what Windows' Sound settings name
+        in_t, out_t, mon_t = eng.pick_device_targets(self.config, self._inputs, self._outputs, default_in, default_out)
         self._selected["input"] = self._inputs[in_t][0] if self._inputs else None
         self._selected["output"] = self._outputs[out_t][0] if self._outputs else None
         self._selected["monitor"] = self._outputs[mon_t][0] if self._outputs else None

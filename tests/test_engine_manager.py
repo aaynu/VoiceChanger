@@ -85,6 +85,37 @@ def test_pick_device_targets(seed):
 
 
 @pytest.mark.parametrize("seed", SEEDS)
+def test_windows_default_devices_are_picked_when_nothing_is_saved(seed):
+    """With nothing saved, the first mic listed was taken: the order Windows lists devices in says nothing about which
+    one is in use, so a webcam's mic could be picked over the headset the player set as the default in Sound settings.
+    Windows' default recording and playback devices come first now, unless they are a virtual cable."""
+    rng = np.random.default_rng(seed)
+    ins = [LABELS_IN[i] for i in rng.permutation(len(LABELS_IN))]
+    outs = [LABELS_OUT[i] for i in rng.permutation(len(LABELS_OUT))]
+    pos_in = {idx: i for i, (idx, _) in enumerate(ins)}
+    pos_out = {idx: i for i, (idx, _) in enumerate(outs)}
+    cable = pos_out[2]
+    default_in = int(rng.choice([idx for idx, _ in LABELS_IN]))
+    i, o, m = eng.pick_device_targets(eng.AppConfig(), ins, outs, default_in, 4)
+    assert (i, o, m) == (pos_in[default_in], cable, pos_out[4])
+    # a saved choice still wins over the default
+    cfg = eng.AppConfig(input_device_name="Microphone (Realtek Audio) [Windows WASAPI]",
+                        monitor_device_name="Speakers (Realtek Audio) [Windows WASAPI]")
+    assert eng.pick_device_targets(cfg, ins, outs, 8, 4)[::2] == (pos_in[0], pos_out[1])
+    # a default that is a virtual cable, or not in the list, or not set, falls back to the first real device
+    cable_out = (28, "CABLE Output (VB-Audio Virtual Cable) [Windows WASAPI]")
+    with_cable = [cable_out] + ins
+    for d_in, d_out in ((28, 2), (28, 9), (99, 99), (None, None)):
+        i, o, m = eng.pick_device_targets(eng.AppConfig(), with_cable, outs, d_in, d_out)
+        assert i == 1 and "CABLE" not in with_cable[i][1]
+        assert o == cable and "CABLE" not in outs[m][1]
+    # the default playback device that is already the output stays the output only
+    cfg = eng.AppConfig(output_device_name="Headphones (USB Headset) [Windows WASAPI]")
+    i, o, m = eng.pick_device_targets(cfg, ins, outs, None, 4)
+    assert o == pos_out[4] and m != o
+
+
+@pytest.mark.parametrize("seed", SEEDS)
 def test_default_mic_is_never_the_cable(seed):
     # Windows lists VB-CABLE's "CABLE Output" first on many PCs (measured on a real one). With nothing saved, or the
     # saved mic unplugged, it must not become the mic: the engine would read back what it writes to CABLE Input.
