@@ -24,7 +24,7 @@ from qfluentwidgets import (
 from styles import GAP, GAP_SM
 from .widgets import Card, ElidedComboBox, GroupCard, PageBase, muted, set_switch
 
-STAGE_TITLES = {"Mic": "Microphone", "DSP": "Effects timing", "Cable": "Virtual cable"}
+STAGE_TITLES = {"Mic": "Microphone", "DSP": "Voice effects", "Cable": "Virtual cable"}
 STEP_ICONS = {
     "pass": InfoBarIcon.SUCCESS,
     "fail": InfoBarIcon.ERROR,

@@ -740,6 +740,48 @@ def test_audio_path_test_failures(fake_sd):
     assert not passed and "could not find" in lines[-1]
 
 
+def spoken_take(peak, n=96000, sr=48000):
+    """Syllables of a voice-like pulse train (120 pulses a second, a decaying burst each, 250 ms on and 100 ms off),
+    scaled to ``peak``: its blocks sit 12-16 dB under its peaks, as speech does (a steady tone sits 3 dB under)."""
+    pulse = np.exp(-np.arange(400) / 40.0) * np.sin(2 * np.pi * 900 * np.arange(400) / sr)
+    voice = np.tile(pulse, n // 400 + 1)[:n] * ((np.arange(n) % int(0.35 * sr)) < int(0.25 * sr))
+    return (voice / np.abs(voice).max() * peak).astype(np.float32)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_audio_path_test_fails_when_the_noise_gate_cuts_the_voice(fake_sd, seed):
+    """A quiet microphone passed the mic check (its peaks above -50 dBFS) while every preset's noise gate stayed shut on
+    every word: the game heard digital silence and the test said PASS at all three steps."""
+    rng = np.random.default_rng(seed)
+    params = eng.preset_parameters(list(eng.TACTICAL_PRESETS)[seed % 8])
+    fake_sd.playrec_fn = lambda sent: sent * 0.9
+    fake_sd.rec_result = spoken_take(10 ** (float(rng.uniform(-48.0, -45.0)) / 20))
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, params)
+    assert not passed and lines[0].startswith("[PASS] Mic"), lines  # loud enough for the mic check ...
+    assert lines[1].startswith("[FAIL] DSP: Nothing you said got through the noise gate"), lines  # ... not the gate
+    assert f"the gate opens at {params.gate_threshold_db:.0f} dB" in lines[1] and "Voice page" in lines[1]
+    assert lines[2].startswith("[PASS] Cable")  # the cable itself is fine
+    # the same take louder (a normal microphone) passes, and a lower threshold lets the quiet one through too
+    fake_sd.rec_result = spoken_take(10 ** (float(rng.uniform(-30.0, -6.0)) / 20))
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, params)
+    assert passed and lines[1].startswith("[PASS] DSP"), lines
+    fake_sd.rec_result = spoken_take(10 ** (-46.0 / 20))
+    params.gate_threshold_db = -70.0
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, params)
+    assert passed and lines[1].startswith("[PASS] DSP"), lines
+
+
+def test_audio_path_test_says_how_much_of_the_voice_the_gate_let_through(fake_sd):
+    """Syllables said at different levels: the gate shuts on most of them, and the test says how much got through."""
+    take = spoken_take(10 ** (-46.0 / 20))
+    take[: 48000 // 4] *= 10 ** (6.0 / 20)  # the first of six syllables is said louder, loud enough for the gate
+    fake_sd.rec_result = take
+    fake_sd.playrec_fn = lambda sent: sent * 0.9
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.preset_parameters("Deep Shadow (Omen)"))
+    assert not passed and lines[1].startswith("[FAIL] DSP: Only "), lines
+    assert "% of what you said got through the noise gate" in lines[1]
+
+
 # ------------------------------------------------------------------------------------------------ hotkey listener
 class FakeUser32:
     """RegisterHotKey / UnregisterHotKey as Windows does them: one owner per combination."""

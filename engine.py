@@ -3818,11 +3818,27 @@ def run_audio_path_test(
     n_blocks = len(mic) // block_size
     processed = np.zeros(n_blocks * block_size, dtype=np.float32)
     timings_ms: List[float] = []
+    gate_open = np.zeros(n_blocks, dtype=bool)  # whether the noise gate let each block through
     for i in range(n_blocks):
         block = mic[i * block_size : (i + 1) * block_size]
         t0 = time.perf_counter()
         processed[i * block_size : (i + 1) * block_size] = dsp.process_block(block)
         timings_ms.append((time.perf_counter() - t0) * 1000.0)
+        gate_open[i] = dsp._gate_open
+
+    # How much of the voice gets past the noise gate. The mic check passes from a -50 dBFS peak, but the gate judges a
+    # block by its level, which for speech sits 12-20 dB under its peaks: a quiet microphone (a voice peaking at -44
+    # dBFS) kept every preset's gate (-52 / -54 dB) shut on every word, the game heard digital silence, and the test
+    # said PASS at every step. The loud part of the take (its blocks within 10 dB of the loudest) is what was said.
+    gate_db = float(params.gate_threshold_db)
+    let_through = 1.0
+    loudest_db = -80.0
+    if n_blocks and mic_peak_db >= -50.0:
+        levels = np.sqrt(np.mean(np.square(mic[: n_blocks * block_size].reshape(n_blocks, block_size)), axis=1))
+        loudest = float(levels.max())
+        loudest_db = to_db(loudest)
+        said = levels >= loudest * 10.0 ** (-10.0 / 20.0)
+        let_through = float(np.mean(gate_open[said]))
 
     deadline_ms = (block_size / sample_rate) * 1000.0
     p99 = float(np.percentile(timings_ms, 99))
@@ -3834,6 +3850,18 @@ def run_audio_path_test(
         lines.append(
             f"[FAIL] DSP: slowest blocks take {p99:.2f} ms, over the {deadline_ms:.2f} ms budget. "
             "Expect crackling; try a larger buffer size."
+        )
+    elif let_through < 0.5:
+        passed = False
+        cut = (
+            "Nothing you said got through the noise gate"
+            if let_through == 0.0
+            else f"Only {let_through * 100:.0f}% of what you said got through the noise gate"
+        )
+        lines.append(
+            f"[FAIL] DSP: {cut}: your microphone's level reached {loudest_db:.0f} dB at most, and the gate opens at "
+            f"{gate_db:.0f} dB, so the game hears silence. Speak during the test; if you did, raise the microphone's "
+            "volume in Windows Sound settings, or lower the noise gate threshold on the Voice page."
         )
     else:
         lines.append(f"[PASS] DSP: slowest blocks take {p99:.2f} ms of a {deadline_ms:.2f} ms budget.")
