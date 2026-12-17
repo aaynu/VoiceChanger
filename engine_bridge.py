@@ -1414,7 +1414,7 @@ class EngineBridge(QObject):
             try:
                 passed, lines = eng.run_audio_path_test(in_idx, out_idx, params, sample_rate, block_size)
             except Exception as exc:
-                passed, lines = False, [f"[FAIL] Audio error: {exc}"]
+                passed, lines = False, [f"[FAIL] Audio error: {eng.describe_audio_error(exc)}"]
             self._path_test_done.emit({"passed": passed, "lines": lines})
 
         threading.Thread(target=worker, daemon=True, name="vcomms-path-test").start()

@@ -84,6 +84,24 @@ def test_pick_device_targets(seed):
     assert eng.pick_device_targets(eng.AppConfig(), ins[:1], outs[:1]) == (0, 0, 0)
 
 
+def test_audio_errors_are_explained_in_plain_words(fake_sd):
+    """"Couldn't start the audio engine" showed PortAudio's own text, which says neither why nor what to do."""
+    busy = "Error opening Stream: Device unavailable [PaErrorCode -9985]"
+    in_use = ("Error opening Stream: Unanticipated host error [PaErrorCode -9999]: 'AUDCLNT_E_DEVICE_IN_USE' "
+              "[Windows WASAPI error -2004287478]")
+    for raw, start in ((busy, "The device is busy"), (in_use, "Another program is using this device"),
+                       ("Error querying device 7 [PaErrorCode -9996]", "That device is no longer there"),
+                       ("Error opening Stream: Invalid sample rate [PaErrorCode -9997]", "The device does not support")):
+        text = eng.describe_audio_error(RuntimeError(raw))
+        assert text.startswith(start) and text.endswith(f"({raw})")  # PortAudio's text stays, for a problem report
+    assert eng.describe_audio_error(RuntimeError("Something new")) == "Something new"
+    assert eng.describe_audio_error(RuntimeError()) == "RuntimeError"
+    fake_sd.fail_open = busy
+    manager = eng.AudioEngineManager(eng.AppConfig())
+    assert manager.start_engine(MIC, CABLE_IN, None) is False
+    assert manager.last_error.startswith("The device is busy") and busy in manager.last_error
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_windows_default_devices_are_picked_when_nothing_is_saved(seed):
     """With nothing saved, the first mic listed was taken: the order Windows lists devices in says nothing about which

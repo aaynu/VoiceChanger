@@ -3639,7 +3639,7 @@ class AudioEngineManager:
             return True
         except Exception as exc:
             self.stop_engine()
-            self.last_error = str(exc)
+            self.last_error = describe_audio_error(exc)
             self._set_status(f"Audio Stream Error: {exc}")
             return False
 
@@ -3746,6 +3746,34 @@ class AudioEngineManager:
         self.latest_in_db = -80.0
         self.latest_out_db = -80.0
         self._set_status("STOPPED")
+
+
+# What PortAudio's errors mean for the player. "Couldn't start the audio engine" used to show only PortAudio's own
+# text ("Error opening Stream: Device unavailable [PaErrorCode -9985]"), which says neither why nor what to do. Matched
+# on the WASAPI error a host error names first, then on the error code sounddevice puts in the message.
+AUDIO_ERROR_HINTS: Tuple[Tuple[str, str], ...] = (
+    ("AUDCLNT_E_DEVICE_IN_USE",
+     "Another program is using this device on its own (exclusive mode). Close it, or turn off \"Allow applications to "
+     "take exclusive control\" in the device's properties in Windows Sound settings."),
+    ("AUDCLNT_E_DEVICE_INVALIDATED", "The device was unplugged or turned off. Plug it back in, then press Rescan devices."),
+    ("AUDCLNT_E_SERVICE_NOT_RUNNING", "The Windows Audio service is not running. Restart the PC."),
+    ("AUDCLNT_E_UNSUPPORTED_FORMAT", "The device does not accept this audio format. Pick its [Windows WASAPI] entry."),
+    ("PaErrorCode -9985",
+     "The device is busy: another program is using it on its own (exclusive mode), or it was just unplugged. Close that "
+     "program, or turn off \"Allow applications to take exclusive control\" in the device's properties in Windows "
+     "Sound settings."),
+    ("PaErrorCode -9996", "That device is no longer there. Press Rescan devices on the Devices page and pick it again."),
+    ("PaErrorCode -9997", "The device does not support this sample rate. Pick its [Windows WASAPI] entry, which converts it."),
+    ("PaErrorCode -9998", "The device does not offer that many channels. Pick its [Windows WASAPI] entry."),
+    ("PaErrorCode -9993", "The microphone and the cable must both be [Windows WASAPI] entries."),
+)
+
+
+def describe_audio_error(exc) -> str:
+    """An audio error in the player's words, with PortAudio's own text in brackets (for a problem report)."""
+    raw = str(exc).strip() or type(exc).__name__
+    hint = next((text for key, text in AUDIO_ERROR_HINTS if key in raw), "")
+    return f"{hint} ({raw})" if hint else raw
 
 
 def wasapi_shared_settings(dev_idx: int):
