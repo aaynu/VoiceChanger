@@ -690,6 +690,98 @@ def test_an_engine_that_cannot_start_again_at_launch_says_why_once(isolated_home
         b.close()
 
 
+def test_the_voice_picked_and_tuned_is_kept_for_the_next_run(isolated_home, fake_sd, qapp):
+    """Every launch went back to the first built-in preset: a player who uses another voice, or tuned its sliders,
+    sounded like Omen until they noticed, and with the engine starting by itself that is the first thing heard."""
+    other = "Female Cute (Airy)"
+    b = Bridge()
+    try:
+        assert b.last("preset_changed") == eng.AppConfig().active_preset != other
+        b.call("apply_preset", other)
+        b.call("set_param", "pitch_semitones", 5.5)
+        b.call("set_param", "reverb_mix", 0.2)
+        assert pump(lambda: b.obj.config.current_params.reverb_mix == 0.2)
+    finally:
+        b.close()  # within the save delay: the moves still waiting are kept on the way out
+    b = Bridge()
+    try:
+        assert b.last("preset_changed") == other
+        params = b.last("params_changed")
+        assert params["pitch_semitones"] == 5.5 and params["reverb_mix"] == 0.2
+        untouched = {k: v for k, v in vars(eng.TACTICAL_PRESETS[other]).items() if k not in ("name", "pitch_semitones", "reverb_mix")}
+        assert {k: params[k] for k in untouched} == untouched
+        assert b.obj.engine.dsp._snapshot.params == b.obj.config.current_params  # what the engine plays
+        b.call("reset_to_preset")  # back to the preset's own sliders
+        assert pump(lambda: b.obj.config.current_params == eng.TACTICAL_PRESETS[other])
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("preset_changed") == other
+        assert b.obj.config.current_params == eng.TACTICAL_PRESETS[other]
+    finally:
+        b.close()
+
+
+def test_a_saved_preset_is_the_voice_at_the_next_launch_until_it_is_deleted(isolated_home, fake_sd, qapp, monkeypatch):
+    """The player's own preset comes back too, and a slider moved is on disk once it settles, without waiting for a
+    clean quit (a crash or a forced shutdown keeps it)."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "VOICE_SAVE_DELAY_MS", 50)
+    b = Bridge()
+    try:
+        b.call("apply_preset", "Tactical Comms (Radio)")
+        b.call("set_param", "drive_db", 3.0)
+        b.call("save_preset", "My radio")
+        b.wait("notify", where=lambda n: n["title"] == "Preset saved")
+        b.call("set_param", "output_gain_db", -2.5)
+        ini = appdata.settings_path()
+        assert pump(lambda: ini.is_file() and 'output_gain_db\\": -2.5' in ini.read_text(encoding="utf-8"), timeout=3)
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("preset_changed") == "My radio"
+        assert b.last("params_changed")["drive_db"] == 3.0 and b.last("params_changed")["output_gain_db"] == -2.5
+        b.call("delete_preset", "My radio")  # the voice falls back to the first built-in one
+        b.wait("notify", where=lambda n: n["title"] == "Preset deleted")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        first = next(iter(eng.TACTICAL_PRESETS))
+        assert b.last("preset_changed") == first and b.obj.config.current_params == eng.TACTICAL_PRESETS[first]
+    finally:
+        b.close()
+
+
+def test_a_damaged_kept_voice_is_ignored(isolated_home, fake_sd, qapp):
+    settings = appdata.qsettings()
+    default = eng.AppConfig().active_preset
+    for preset, params in (("Female Cute (Airy)", "{ broken"), ("Female Cute (Airy)", "[1, 2]"), ("", '{"pitch_semitones": 3}'),
+                           ("Female Cute (Airy)", "[" * 100000 + "]" * 100000)):
+        settings.setValue("voice/preset", preset)
+        settings.setValue("voice/params", params)
+        settings.sync()
+        b = Bridge()
+        try:
+            assert b.last("preset_changed") == default and b.notes("error") == []
+            assert b.obj.config.current_params == eng.TACTICAL_PRESETS[default]
+        finally:
+            b.close()
+    settings.setValue("voice/preset", "Female Cute (Airy)")  # numbers out of range are clamped like a profile's
+    settings.setValue("voice/params", '{"pitch_semitones": 99, "reverb_mix": "loud", "drive_db": 1e400}')
+    settings.sync()
+    b = Bridge()
+    try:
+        params = b.last("params_changed")
+        assert params["pitch_semitones"] == 12.0 and params["reverb_mix"] == eng.VoiceParameters().reverb_mix
+        assert params["drive_db"] == eng.VoiceParameters().drive_db
+    finally:
+        b.close()
+
+
 def test_damaged_kept_settings_are_ignored(isolated_home, fake_sd, qapp):
     """settings.ini is plain text anyone can edit: a value that is not one keeps the default, as in a profile."""
     settings = appdata.qsettings()

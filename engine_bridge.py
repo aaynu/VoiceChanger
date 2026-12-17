@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import json
 import math
 import re
 import shutil
@@ -38,6 +39,7 @@ import reporting
 TELEMETRY_INTERVAL_MS = 33      # ~30 Hz meters and latency readout
 LITE_TELEMETRY_INTERVAL_MS = 100  # Lite mode: 10 Hz is plenty for the numbers and bars, and a third of the painting
 PARAM_FLUSH_INTERVAL_MS = 25    # slider drags are coalesced to at most ~40 snapshot rebuilds per second
+VOICE_SAVE_DELAY_MS = 1000      # slider moves are kept for the next run once they settle, not at every flush
 MONITOR_FADE_OUT_MS = 150      # Hear Myself off: the monitor stream stays open this long, so its fade-out is heard
 AUDIO_WATCHDOG_INTERVAL_MS = 1000  # how often a running engine is checked for a stream that stopped calling back
 AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one every ~5 ms): the device is gone
@@ -90,6 +92,11 @@ REMEMBERED = (
     ("ai/model_path", "onnx_model_path", str),
 )
 
+
+# The voice as the player left it: the preset picked and every slider moved since, kept together (a preset name
+# without its sliders, or sliders without the preset they started from, is not restored).
+VOICE_PRESET_KEY = "voice/preset"
+VOICE_PARAMS_KEY = "voice/params"
 
 # Whether the player left the audio engine running: the next launch starts it again (see _resume_engine). Only Start
 # and Stop change it; quitting, signing out and a device that stops responding leave it as it was.
@@ -204,6 +211,8 @@ class EngineBridge(QObject):
         self._telemetry_timer: Optional[QTimer] = None
         self._callback_errors_logged = 0  # muted-block count already written to the log
         self._settings = None  # settings.ini (made on the bridge thread): what is remembered between runs
+        self._voice_restored = False  # the voice came from settings.ini (it wins over the startup profile's)
+        self._voice_timer: Optional[QTimer] = None
 
     # ======================================================================================================
     # lifecycle (call from the GUI thread)
@@ -241,9 +250,13 @@ class EngineBridge(QObject):
         self._telemetry_timer = QTimer(self)
         self._telemetry_timer.setInterval(TELEMETRY_INTERVAL_MS)
         self._telemetry_timer.timeout.connect(self._tick)
+        self._voice_timer = QTimer(self)
+        self._voice_timer.setSingleShot(True)
+        self._voice_timer.setInterval(VOICE_SAVE_DELAY_MS)
+        self._voice_timer.timeout.connect(self._remember_voice)
         self._apply_lite()
 
-        if self._profile_autoloaded:
+        if self._profile_autoloaded or self._voice_restored:
             self.engine.dsp.update_parameters(cfg.current_params)
         elif cfg.active_preset in eng.TACTICAL_PRESETS:
             cfg.current_params = eng.preset_parameters(cfg.active_preset)
@@ -280,7 +293,9 @@ class EngineBridge(QObject):
 
     @pyqtSlot()
     def _shutdown(self) -> None:
-        for timer in (self._flush_timer, self._telemetry_timer, self._hk_watchdog, self._audio_watchdog):
+        if self._pending or (self._voice_timer is not None and self._voice_timer.isActive()):
+            self._remember_voice()  # the last slider moves, still waiting for their flush or for the save delay
+        for timer in (self._flush_timer, self._telemetry_timer, self._hk_watchdog, self._audio_watchdog, self._voice_timer):
             if timer is not None:
                 timer.stop()
         if self._hotkeys is not None:
@@ -318,6 +333,32 @@ class EngineBridge(QObject):
             value = _remembered_value(settings.value(key), kind)
             if value is not None:
                 setattr(cfg, name, eng._profile_value(name, getattr(cfg, name), value))
+        preset = _remembered_value(settings.value(VOICE_PRESET_KEY), str)
+        params = _remembered_value(settings.value(VOICE_PARAMS_KEY), str)
+        if preset and params:
+            try:
+                raw = json.loads(params)
+            except (ValueError, RecursionError):
+                raw = None
+            if isinstance(raw, dict) and raw:
+                cfg.active_preset = preset
+                cfg.current_params = eng._profile_params(raw)  # every number checked and clamped like a profile's
+                cfg.current_params.name = preset
+                self._voice_restored = True
+
+    def _remember_voice(self) -> None:
+        """Keeps the voice as it sounds now for the next run: the preset, and every slider moved since it was picked.
+        Every launch went back to the first built-in preset: a player who uses another voice (or tuned the sliders)
+        sounded like Omen until they noticed, and with the engine starting by itself that is the first thing heard."""
+        if self._voice_timer is not None:
+            self._voice_timer.stop()
+        if self._settings is None:
+            return
+        params = asdict(self.config.current_params)
+        params.pop("name", None)
+        params.update(self._pending)  # a slider move not flushed yet
+        self._settings.setValue(VOICE_PRESET_KEY, self.config.active_preset)
+        self._settings.setValue(VOICE_PARAMS_KEY, json.dumps(params, sort_keys=True))
 
     def _remember(self, *names: str) -> None:
         """Keeps these settings for the next run (Qt writes settings.ini shortly after, and at shutdown)."""
@@ -329,6 +370,7 @@ class EngineBridge(QObject):
 
     def _remember_all(self) -> None:
         self._remember(*(name for _key, name, _kind in REMEMBERED))
+        self._remember_voice()
 
     # ======================================================================================================
     # payloads
@@ -766,6 +808,7 @@ class EngineBridge(QObject):
         cfg.active_preset = name
         cfg.current_params = params
         self.engine.dsp.update_parameters(cfg.current_params)
+        self._remember_voice()
         self.preset_changed.emit(name)
         self.params_changed.emit(self._params_payload())
 
@@ -797,6 +840,8 @@ class EngineBridge(QObject):
         self._pending.clear()
         self.config.current_params = eng.VoiceParameters(**d)
         self.engine.dsp.update_parameters(self.config.current_params)
+        if self._voice_timer is not None:
+            self._voice_timer.start()  # kept for the next run once the slider settles
 
     @pyqtSlot(str, bool)
     def set_flag(self, name: str, value: bool) -> None:
@@ -931,6 +976,7 @@ class EngineBridge(QObject):
             return
         self.engine.dsp.prepare_parameters(self._library.items[saved])
         self.config.active_preset = saved
+        self._remember_voice()
         self.presets_changed.emit(self._presets_payload())
         self.preset_changed.emit(saved)
         self._notify("success", "Preset saved", f"{saved} is on the Live page.")
@@ -944,6 +990,7 @@ class EngineBridge(QObject):
             return
         if self.config.active_preset == old:
             self.config.active_preset = renamed
+            self._remember_voice()
         self.presets_changed.emit(self._presets_payload())
         self.preset_changed.emit(self.config.active_preset)
         self._notify("success", "Preset renamed", f"{old} is now {renamed}.")
