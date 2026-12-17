@@ -253,6 +253,9 @@ def test_diagnostics_text(isolated_home):
     assert "Audio callback errors: 4 blocks muted, first: ValueError: boom" in text
     assert "hello from the test" in text
     assert "not started" in diagnostics.build_diagnostics({})
+    waiting = diagnostics.build_diagnostics({"engine_state": "waiting", "recover_tries": 1, "start_error": "OSError: x"})
+    assert "Audio engine: waiting for its devices to come back, 1 try so far (no DSP timing yet)" in waiting
+    assert "Last start error: OSError: x" in waiting
 
 
 def test_logging_and_excepthook(isolated_home):

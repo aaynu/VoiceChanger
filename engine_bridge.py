@@ -1519,7 +1519,13 @@ class EngineBridge(QObject):
 
     def _diagnostics_snapshot(self, qt_versions: str) -> dict:
         cfg = self.config
+        payload = self._engine_payload()
         return {
+            # the report said "stopped" (or "not started") while V-COMMS was waiting for an unplugged device, and never
+            # why the last start failed: the one thing a "no audio" report needs
+            "engine_state": payload["state"],
+            "recover_tries": self._recover_tries if self._recovering else 0,
+            "start_error": payload["error"] if not payload["running"] else "",
             "input": self._label_for("input"),
             "output": self._label_for("output"),
             "monitor": self._label_for("monitor"),

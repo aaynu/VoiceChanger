@@ -382,6 +382,43 @@ def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home
         b.close()
 
 
+def test_a_problem_report_says_the_engine_waits_for_its_device_and_why_a_start_failed(isolated_home, fake_sd, qapp,
+                                                                                       watched_by_hand):
+    """A report sent while V-COMMS waited for an unplugged device said "Audio engine: stopped", and none said why the
+    last start failed: the first thing to know about a "no audio" report."""
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        _lose_the_device(b, fake_sd)
+        fake_sd.devices[5]["max_input_channels"] = 0  # still unplugged
+        for _ in range(2):
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+        b.call("prepare_report", "Qt")
+        diag = b.wait("report_ready")["diagnostics"]
+        assert "Audio engine: waiting for its devices to come back, 2 tries so far" in diag, diag
+        assert "Last start error" not in diag
+        fake_sd.fail_open = "Error opening InputStream: Device unavailable [PaErrorCode -9985]"
+        b.call("toggle_engine")  # a start by hand ends the wait, and fails
+        b.wait("notify", where=lambda n: n["title"] == "Couldn't start the audio engine")
+        b.call("prepare_report", "Qt")
+        diag = b.wait("report_ready", count=2)["diagnostics"]
+        assert "Audio engine: stopped after a failed start" in diag, diag
+        assert "Last start error: " in diag and "PaErrorCode -9985" in diag
+        fake_sd.fail_open = ""
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        b.call("prepare_report", "Qt")
+        diag = b.wait("report_ready", count=3)["diagnostics"]
+        assert "Audio engine: running" in diag and "Last start error" not in diag
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+
+
 def test_the_ai_voice_model_stays_loaded_while_waiting_for_the_device(isolated_home, fake_sd, qapp, watched_by_hand,
                                                                     onnx_models, monkeypatch):
     """Starting again must not load the AI voice's model again: seconds of silence (HuBERT alone is ~360 MB)."""
