@@ -168,6 +168,10 @@ def test_rvc_exports_convert_at_the_right_pitch(onnx_models, model):
     ok, msg = streamer.load_model(str(onnx_models[model]))
     assert ok, msg
     assert streamer.is_rvc and streamer.active and msg.startswith("RVC Loaded")
+    # This test runs the worker's _convert itself, so the worker goes first: it starts before the model is marked
+    # active, and its first pass can reset the stream state 20 ms later, in the middle of a chunk converted here
+    # (the noise cache went to None between two lines: TypeError, once in a full run)
+    streamer._stop_worker()
     try:
         rng = np.random.default_rng(0)
         for _ in range(ITERATIONS):
