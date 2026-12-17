@@ -448,6 +448,48 @@ def test_a_headset_that_connects_after_launch_is_waited_for(isolated_home, fake_
         b.close()
 
 
+def test_a_device_picked_while_waiting_is_tried_at_once_and_a_reset_ends_the_wait(isolated_home, fake_sd, qapp,
+                                                                                 watched_by_hand, monkeypatch):
+    """While the engine waits for an unplugged headset, the player picking another mic is tried at the next check,
+    not after the 30 s between tries; a reset goes back to the first-launch state: stopped, and not resumed at the
+    next launch."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_RETRY_S", (60.0,))
+    for reset in (False, True):
+        b = Bridge()
+        try:
+            b.call("select_device", "input", 5)  # the headset's mic
+            b.call("toggle_engine")
+            b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+            fake_sd.devices[5]["max_input_channels"] = 0  # unplugged
+            _lose_the_device(b, fake_sd)
+            if reset:
+                b.call("reset_all", False)
+                b.wait("notify", where=lambda n: n["title"] == "Settings reset")
+                assert b.last("engine_state_changed")["state"] == "stopped"
+                b.obj._recover_at = 0.0  # even when a try is due
+                b.call("_check_audio_alive")
+                pump(timeout=0.05)
+                assert not b.obj.engine.is_running
+            else:
+                b.call("select_device", "input", 0)  # the built-in mic, while the headset is away
+                b.call("_check_audio_alive")
+                b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+                assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (0, 2)
+                b.call("toggle_engine")
+                b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+        finally:
+            b.close()
+            fake_sd.devices[5]["max_input_channels"] = 1
+    b = Bridge()  # the launch after the reset
+    try:
+        pump(timeout=0.3)
+        assert not b.obj.engine.is_running and b.last("engine_state_changed")["state"] == "stopped"
+    finally:
+        b.close()
+
+
 def test_a_start_by_hand_while_waiting_for_the_device_ends_the_wait(isolated_home, fake_sd, qapp, watched_by_hand):
     b = Bridge()
     try:

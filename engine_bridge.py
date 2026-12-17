@@ -652,6 +652,8 @@ class EngineBridge(QObject):
         self._selected[role] = device_index
         setattr(self.config, f"{role}_device_name", self._label_for(role))
         self._remember(f"{role}_device_name")
+        if self._recovering:
+            self._recover_at = 0.0  # waiting for the old device: try the one just picked at the next check, not in 30 s
         if self.engine and self.engine.is_running:
             if role == "monitor":
                 if self.config.hear_myself:
@@ -688,6 +690,8 @@ class EngineBridge(QObject):
             return
         self._scan_devices(refresh=True)
         self.devices_changed.emit(self._devices_payload())
+        if self._recovering:
+            self._recover_at = 0.0  # the player plugged something in: try at the next check
         self._notify(
             "info",
             "Devices rescanned",
@@ -1146,6 +1150,9 @@ class EngineBridge(QObject):
         cfg = self.config
         running = bool(self.engine.is_running)
         self._pending.clear()
+        if not running:  # back to the first-launch state: a stopped engine, not one about to start by itself
+            self._recovering = False
+            self._remember_engine(False)
         defaults = eng.AppConfig()
         for f in dataclasses.fields(defaults):          # in place: the audio engine holds this same object
             if f.name != "current_params":
