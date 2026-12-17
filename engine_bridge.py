@@ -86,6 +86,8 @@ REMEMBERED = (
     ("monitor/volume", "monitor_volume", float),
     ("performance/lite_mode", "lite_mode", bool),
     ("performance/stability_buffer", "stability_buffer", bool),
+    # the AI voice model picked last, offered again (the AI voice itself starts off: loading it takes seconds)
+    ("ai/model_path", "onnx_model_path", str),
 )
 
 
@@ -1330,6 +1332,7 @@ class EngineBridge(QObject):
         else:
             self.config.onnx_model_path = path
             self.config.enable_onnx = ok
+            self._remember("onnx_model_path")  # one switch turns it on at the next launch, no browsing for it again
         self.flags_changed.emit(self._flags_payload())
         self.onnx_changed.emit(self._onnx_payload(message))
         self._tick()

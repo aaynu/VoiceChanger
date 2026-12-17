@@ -736,6 +736,34 @@ def test_ai_model_paths(bridge, onnx_models):
     assert "AI model: loaded (RVC)" in diag
 
 
+def test_the_ai_voice_model_picked_is_offered_again_at_the_next_launch(isolated_home, fake_sd, qapp, onnx_models):
+    """The model had to be browsed for again at every launch: the AI page said "No model selected." The last one is
+    kept now, so the AI voice switch alone turns it back on; the switch itself starts off (loading takes seconds)."""
+    model = str(onnx_models["rvc_okada"])
+    b = Bridge()
+    try:
+        b.call("load_onnx_model", model)
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        onnx = b.last("onnx_changed")
+        assert onnx["path"] == model and onnx["enabled"] is False and not b.obj.engine.dsp.onnx_streamer.active
+        b.call("set_flag", "enable_onnx", True)
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        assert b.obj.engine.dsp.onnx_streamer.loaded_path == model and b.notes("warning") == []
+        b.call("reset_all", False)  # and a reset forgets it
+        b.wait("notify", where=lambda n: n["title"] == "Settings reset")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("onnx_changed")["path"] == ""
+    finally:
+        b.close()
+
+
 def test_ai_voice_that_cannot_load_at_start_is_explained(bridge, onnx_models):
     """New: the AI voice is on in the profile but its model fails at engine start. The output is silent on purpose,
     and now the player is told why (or offered the HuBERT download) instead of talking into nothing."""
