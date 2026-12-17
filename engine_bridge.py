@@ -318,13 +318,39 @@ class EngineBridge(QObject):
         """The audio engine was running when V-COMMS last closed (quit, sign-out or shutdown): start it again. Start with
         Windows only had the hotkeys ready ("before you open VALORANT"), and the tray has no Start: the game heard
         silence from the cable until the window was opened and Start pressed. The flag is cleared on disk before the
-        start, so a start that takes the whole process down is not tried again at every launch."""
+        start, so a start that takes the whole process down is not tried again at every launch.
+
+        A Bluetooth or USB headset often connects a few seconds after Windows signs in, after V-COMMS has started: its
+        mic is not there yet, and starting on another one (or failing) would leave the player without their voice.
+        The engine waits for the player's devices then, as after a device that dropped out (_recover_audio)."""
         if self.engine is None or self.engine.is_running or self._path_test_running:
+            return
+        missing = self._missing_devices()
+        if missing:
+            applog.get_logger().info("Waiting for %s to start the audio engine", " and ".join(missing))
+            self._wait_for_devices()
+            name = re.sub(r"\s*\[[^\]]*\]$", "", missing[0])
+            self._notify("warning", "Waiting for your audio device",
+                         f"{name} isn't connected yet. V-COMMS starts the audio engine as soon as it is.")
             return
         self._remember_engine(False)
         self._settings.sync()
         applog.get_logger().info("Starting the audio engine: it was running when V-COMMS last closed")
         self.toggle_engine()
+
+    def _missing_devices(self) -> list:
+        """The microphone and cable the player chose that are not in the device lists (a name left empty means the
+        default one, which is never missing)."""
+        cfg = self.config
+        return [name for name, entries in ((cfg.input_device_name, self._inputs), (cfg.output_device_name, self._outputs))
+                if name and eng._find_device(name, entries) is None]
+
+    def _wait_for_devices(self) -> None:
+        """Starts waiting for the devices: the watchdog tries to start the engine at the times in AUDIO_RETRY_S."""
+        self._recovering = True
+        self._recover_tries = 0
+        self._recover_at = time.monotonic() + AUDIO_RETRY_S[0]
+        self.engine_state_changed.emit(self._engine_payload())
 
     def _remember_engine(self, running: bool) -> None:
         if self._settings is not None:
@@ -725,10 +751,7 @@ class EngineBridge(QObject):
         self._audio_strikes = 0
         applog.get_logger().warning("The audio stream stopped calling back (%.1f s); engine stopped", silent)
         engine.stop_engine(keep_ai_model=True)  # starting again must not reload the AI voice's model for seconds
-        self._recovering = True
-        self._recover_tries = 0
-        self._recover_at = time.monotonic() + AUDIO_RETRY_S[0]
-        self.engine_state_changed.emit(self._engine_payload())
+        self._wait_for_devices()
         self._notify(
             "error",
             "Your audio device stopped",
@@ -750,14 +773,17 @@ class EngineBridge(QObject):
         self._recover_tries += 1
         self._recover_at = time.monotonic() + AUDIO_RETRY_S[min(self._recover_tries, len(AUDIO_RETRY_S) - 1)]
         cfg = self.config
-        wanted = (cfg.input_device_name, cfg.output_device_name)
         before = (self._inputs, self._outputs, dict(self._selected))
         self._scan_devices(refresh=True)
-        if (self._label_for("input"), self._label_for("output")) != wanted:
+        if self._missing_devices() or self._selected["input"] is None or self._selected["output"] is None:
             if (self._inputs, self._outputs, self._selected) != before:
                 self.devices_changed.emit(self._devices_payload())  # what is plugged in now (Start uses these)
             return
+        self._sync_device_names()
+        self._remember_engine(False)  # as at launch: a start that takes the process down is not tried at every launch
+        self._settings.sync()
         ok = engine.start_engine(self._selected["input"], self._selected["output"], self._selected["monitor"])
+        self._remember_engine(True)  # running, or still meant to: the next launch starts it (or waits) again
         self._running_block_size = cfg.block_size
         if ok:
             self._recovering = False
@@ -767,9 +793,9 @@ class EngineBridge(QObject):
             applog.get_logger().info("Audio engine still cannot start (try %d): %s", self._recover_tries,
                                      engine.last_error or engine.status_text)
             return
-        applog.get_logger().info("Audio engine started again after its devices came back (try %d)", self._recover_tries)
-        mic = re.sub(r"\s*\[[^\]]*\]$", "", wanted[0]) or "your microphone"  # without its " [Windows WASAPI]"
-        self._notify("success", "Your voice is back", f"The audio engine started again on {mic}.")
+        applog.get_logger().info("Audio engine started after its devices came back (try %d)", self._recover_tries)
+        mic = re.sub(r"\s*\[[^\]]*\]$", "", self._label_for("input")) or "your microphone"  # no " [Windows WASAPI]"
+        self._notify("success", "Your voice is back", f"The audio engine started on {mic}.")
         self._check_monitor()
         self._check_ai_model()
 

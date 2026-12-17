@@ -371,7 +371,7 @@ def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home
         fake_sd.devices[5]["max_input_channels"] = 1  # plugged back in
         b.call("_check_audio_alive")
         note = b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
-        assert note["text"] == "The audio engine started again on Headset Microphone (USB Headset)."
+        assert note["text"] == "The audio engine started on Headset Microphone (USB Headset)."
         assert b.obj.engine.is_running
         assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (5, 2)
         assert b.last("devices_changed")["selected"]["input"] == 5
@@ -401,6 +401,49 @@ def test_the_ai_voice_model_stays_loaded_while_waiting_for_the_device(isolated_h
         assert b.obj.engine.dsp.onnx_streamer is streamer and streamer.active and loads == []
         b.call("toggle_engine")
         b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_a_headset_that_connects_after_launch_is_waited_for(isolated_home, fake_sd, qapp, watched_by_hand):
+    """A Bluetooth or USB headset often connects a few seconds after Windows signs in, after V-COMMS has started with
+    Windows: the engine left running on its mic waits for it, instead of failing to start or starting on another mic.
+    Quitting while it waits keeps it meant to run: the next launch waits again."""
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)  # the headset's mic
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    finally:
+        b.close()  # signed out with the engine running
+    fake_sd.devices[5]["max_input_channels"] = 0  # not connected yet at the next sign-in
+    streams = len(fake_sd.streams)
+    for _launch in range(2):
+        b = Bridge()
+        try:
+            note = b.wait("notify", where=lambda n: n["title"] == "Waiting for your audio device")
+            assert note["level"] == "warning"  # a tray balloon while the window is hidden
+            assert note["text"].startswith("Headset Microphone (USB Headset) isn't connected yet")
+            assert b.last("engine_state_changed")["state"] == "waiting"
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+            assert not b.obj.engine.is_running and len(fake_sd.streams) == streams
+        finally:
+            b.close()
+    b = Bridge()
+    try:
+        b.wait("notify", where=lambda n: n["title"] == "Waiting for your audio device")
+        fake_sd.devices[5]["max_input_channels"] = 1  # connected
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (5, 2)
+        assert b.last("engine_state_changed")["state"] == "running"
+    finally:
+        b.close()  # quit while running
+    b = Bridge()
+    try:
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert b.notes("warning") == []
     finally:
         b.close()
 
