@@ -61,7 +61,7 @@ def test_rules():
     assert hk.rule_warning(hk.Combo(hk.MOD_CONTROL, ord("1")))
     assert hk.rule_warning(hk.Combo(hk.MOD_CONTROL | hk.MOD_ALT, ord("W"))) is None
     for a in hk.ACTIONS:
-        assert hk.rule_error(hk.parse(a.default)) is None
+        assert a.default == "" or hk.rule_error(hk.parse(a.default)) is None  # every default follows the rules
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -88,8 +88,9 @@ def test_normalize_bindings_always_gives_a_clean_set(seed):
 def test_validate_combo(seed):
     rnd = random.Random(seed)
     current = hk.default_bindings()
-    action = rnd.choice(hk.ACTIONS).id
-    other = rnd.choice([a for a in hk.ACTIONS if a.id != action])
+    bound = [a for a in hk.ACTIONS if a.default]  # (the AI voice's starts Not set)
+    action = rnd.choice(bound).id
+    other = rnd.choice([a for a in bound if a.id != action])
     with pytest.raises(hk.HotkeyError) as err:
         hk.validate_combo(current, action, hk.parse(other.default), lambda i: f"<{i}>")
     assert err.value.kind == "duplicate" and err.value.other == other.id and f"<{other.id}>" in err.value.message
@@ -117,6 +118,10 @@ def test_hotkey_store(isolated_home, seed):
     assert hk.load_store() is None
     path.write_text("﻿" + json.dumps({"version": 1, "hotkeys": {"mute": "Ctrl+M"}}), encoding="utf-8")
     assert hk.load_store()["mute"] == "Ctrl+M"
+    # a file saved before the AI voice had a hotkey: it is Not set, and nothing else moves
+    old = {a.id: a.default for a in hk.ACTIONS if a.id != "ai_voice"}
+    path.write_text(json.dumps({"version": 1, "hotkeys": old}), encoding="utf-8")
+    assert hk.load_store() == {**old, "ai_voice": ""}
 
 
 def test_combo_text_and_names():

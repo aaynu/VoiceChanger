@@ -53,6 +53,8 @@ ACTIONS: Tuple[Action, ...] = (
     Action("preset_4", 104, "Preset 4", "Ctrl+Alt+F4"),
     Action("bypass", 105, "Bypass toggle", "Ctrl+Alt+F9"),
     Action("mute", 106, "Hardware mute toggle", "Ctrl+Alt+F10"),
+    # Not set until the player picks one: any default could already belong to another program or to the game
+    Action("ai_voice", 107, "AI voice toggle", ""),
 )
 ACTION_BY_ID: Dict[str, Action] = {a.id: a for a in ACTIONS}
 ACTION_BY_HK_ID: Dict[int, Action] = {a.hk_id: a for a in ACTIONS}

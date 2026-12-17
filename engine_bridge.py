@@ -73,6 +73,8 @@ FEMALE_PRESETS = tuple(name for name in eng.TACTICAL_PRESETS if name.startswith(
 SWITCH_HOTKEYS = {
     "bypass": ("Bypass toggle", "Instant passthrough to your raw natural voice.", "SPEED_OFF"),
     "mute": ("Hardware mute toggle", "Zero-fills the output buffer instantly.", "MUTE"),
+    # The AI voice could only be switched in the window: leaving a fullscreen match to try it, or to go back to a preset
+    "ai_voice": ("AI voice toggle", "Switches your AI voice model on or off. Not set until you pick one.", "ROBOT"),
 }
 
 
@@ -1201,6 +1203,8 @@ class EngineBridge(QObject):
             self.set_flag("bypass_effects", not self.config.bypass_effects)
         elif hk_id == listener.HK_MUTE:
             self.set_flag("mic_muted", not self.config.mic_muted)
+        elif hk_id == listener.HK_AI_VOICE:
+            self.set_flag("enable_onnx", not self.config.enable_onnx)  # loads the last model picked if it must
 
     def _hotkeys_payload(self) -> dict:
         cfg = self.config

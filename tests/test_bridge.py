@@ -1163,6 +1163,28 @@ def test_hotkey_presses_switch_presets_and_toggles(bridge):
     assert pump(lambda: not bridge.obj.config.mic_muted)
 
 
+def test_the_ai_voice_has_a_hotkey_of_its_own(bridge, onnx_models):
+    """The AI voice could only be switched in the window: trying it, or going back to a preset, meant leaving a
+    fullscreen match. Its hotkey is not set until the player picks one (any default could belong to the game)."""
+    assert bridge.obj.config.hotkeys["ai_voice"] == "" and hk.default_bindings()["ai_voice"] == ""
+    rows = {r["id"]: r for r in bridge.last("catalog_ready")["hotkeys"]}
+    assert rows["ai_voice"]["action"] == "AI voice toggle" and rows["ai_voice"]["icon"] == "ROBOT"
+    assert rows["ai_voice"]["default_text"] == "Not set"
+    listener = eng.Win32HotkeyListener
+    bridge.obj._hotkey_pressed.emit(listener.HK_AI_VOICE)  # no model picked yet: says so
+    bridge.wait("notify", where=lambda n: n["title"] == "No Model Selected")
+    bridge.call("load_onnx_model", str(onnx_models["rvc_okada"]))
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    bridge.obj._hotkey_pressed.emit(listener.HK_AI_VOICE)
+    assert pump(lambda: not bridge.obj.config.enable_onnx)
+    assert bridge.wait("flags_changed", where=lambda f: not f["enable_onnx"])
+    bridge.obj._hotkey_pressed.emit(listener.HK_AI_VOICE)
+    assert pump(lambda: bridge.obj.config.enable_onnx and bridge.obj.engine.dsp.onnx_streamer.active)
+    bridge.call("change_hotkey", "ai_voice", hk.MOD_CONTROL | hk.MOD_ALT, 0x7A)  # Ctrl + Alt + F11
+    assert pump(lambda: bridge.obj.config.hotkeys["ai_voice"] == "Ctrl+Alt+F11")
+    assert hk.to_table(bridge.obj.config.hotkeys)[listener.HK_AI_VOICE] == (hk.MOD_CONTROL | hk.MOD_ALT, 0x7A)
+
+
 def test_problem_report(bridge):
     bridge.call("prepare_report", "Qt 6 | PyQt 6")
     ready = bridge.wait("report_ready")

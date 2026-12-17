@@ -257,6 +257,11 @@ class LiveView(PageBase):
                 row.contentLabel.setText(f"{keys}  ·  {caption}" if keys else caption)
                 switch = self.muteSwitch if action == "mute" else self.bypassSwitch
                 switch.setToolTip(f"Hotkey: {keys}" if keys else "No hotkey is set. Choose one in Settings > Global hotkeys.")
+            item = by_id.get("ai_voice")
+            keys = item["text"] if item and item["bound"] else ""
+            self.onnxSwitch.setToolTip(
+                f"Hotkey: {keys}" if keys else "No hotkey is set. You can choose one in Settings > Global hotkeys."
+            )
             for key, action in self._tile_actions.items():
                 item = by_id.get(action)
                 tile = self._tiles.get(key)

@@ -3974,6 +3974,7 @@ class Win32HotkeyListener(threading.Thread):
     HK_PRESET_4 = 104  # Ctrl + Alt + F4
     HK_BYPASS   = 105  # Ctrl + Alt + F9
     HK_MUTE     = 106  # Ctrl + Alt + F10
+    HK_AI_VOICE = 107  # not set by default
 
     @staticmethod
     def default_table() -> Dict[int, Optional[Tuple[int, int]]]:

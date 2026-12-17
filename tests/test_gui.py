@@ -336,6 +336,17 @@ def test_hotkey_editor(window, seed):
     assert not editor.active and editor.button.text() == "Change"
 
 
+def test_the_ai_voice_hotkey_has_a_row_and_shows_on_the_live_page(window):
+    sv, lv = window.settingsView, window.liveView
+    row, editor, detail = sv._hotkey_rows["ai_voice"]
+    assert row.titleLabel.text() == "AI voice toggle" and "Not set until you pick one" in detail
+    assert editor.chip._text == "Not set"
+    assert pump(lambda: "No hotkey is set" in lv.onnxSwitch.toolTip())
+    window.bridge.hotkeys_changed.emit({**window.bridge._hotkeys_payload(), "items": [
+        {"id": "ai_voice", "text": "Ctrl + Alt + F11", "bound": True, "registered": True, "conflict": ""}]})
+    assert pump(lambda: lv.onnxSwitch.toolTip() == "Hotkey: Ctrl + Alt + F11")
+
+
 def test_appearance_controls(window):
     sv = window.settingsView
     for i, key_name in enumerate(("light", "dark", "auto")):
