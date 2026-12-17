@@ -510,6 +510,137 @@ def test_startup_profile_is_autoloaded(isolated_home, fake_sd, qapp):
         b.close()
 
 
+HEADSET_MIC_LABEL = "Headset Microphone (USB Headset) [Windows WASAPI]"
+
+
+def test_the_devices_picked_are_kept_for_the_next_run(isolated_home, fake_sd, qapp):
+    """Nothing kept the Devices page's choices between runs unless a profile was saved over the startup one: every
+    launch (Start with Windows too) went back to the first microphone Windows lists, the default buffer size and Hear
+    Myself off, so a USB headset's mic had to be picked again each time, and the voice went out on the built-in mic
+    until it was."""
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"] == {"input": 0, "output": 2, "monitor": 1}
+        b.call("select_device", "input", 5)  # the headset's mic
+        b.call("select_device", "monitor", 4)  # and its headphones for Hear Myself
+        b.call("set_block_size", 512)
+        b.call("set_flag", "hear_myself", True)
+        b.call("set_monitor_volume", 0.4)
+        assert pump(lambda: b.obj.config.monitor_volume == pytest.approx(0.4))
+    finally:
+        b.close()
+    b = Bridge()  # the next launch
+    try:
+        devices = b.last("devices_changed")
+        assert devices["selected"] == {"input": 5, "output": 2, "monitor": 4}
+        assert devices["block_size"] == 512
+        flags = b.last("flags_changed")
+        assert flags["hear_myself"] is True and flags["monitor_volume"] == pytest.approx(0.4)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        duplex = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        assert duplex.kwargs["device"] == (5, 2) and duplex.kwargs["blocksize"] == 512
+        assert pump(lambda: b.obj.engine.monitor_stream is not None)  # Hear Myself on the headphones
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_a_kept_device_that_is_unplugged_comes_back_by_itself(isolated_home, fake_sd, qapp):
+    """While the headset is unplugged the app falls back to the first microphone; running on that one must not make it
+    the kept choice, or the headset would have to be picked again once it is back."""
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)
+        assert pump(lambda: b.obj.config.input_device_name == HEADSET_MIC_LABEL)
+    finally:
+        b.close()
+    fake_sd.devices[5]["max_input_channels"] = 0  # unplugged
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"]["input"] == 0
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (0, 2)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+    fake_sd.devices[5]["max_input_channels"] = 1  # plugged back in
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"]["input"] == 5
+    finally:
+        b.close()
+
+
+def test_damaged_kept_settings_are_ignored(isolated_home, fake_sd, qapp):
+    """settings.ini is plain text anyone can edit: a value that is not one keeps the default, as in a profile."""
+    settings = appdata.qsettings()
+    for key, value in (("devices/input", ["Headset", "Microphone"]), ("devices/block_size", "abc"),
+                       ("monitor/volume", "nan"), ("monitor/hear_myself", "maybe")):
+        settings.setValue(key, value)
+    settings.sync()
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"]["input"] == 0 and b.last("devices_changed")["block_size"] == 256
+        flags = b.last("flags_changed")
+        assert flags["hear_myself"] is False and flags["monitor_volume"] == eng.AppConfig().monitor_volume
+        assert b.notes("error") == []
+    finally:
+        b.close()
+    settings.setValue("devices/block_size", "999999")  # out of range
+    settings.setValue("monitor/volume", "2.5")  # clamped like a profile's
+    settings.setValue("monitor/hear_myself", "true")
+    settings.sync()
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["block_size"] == 256
+        assert b.last("flags_changed")["monitor_volume"] == 1.0 and b.last("flags_changed")["hear_myself"] is True
+    finally:
+        b.close()
+
+
+def test_reset_and_profiles_set_what_the_next_run_starts_with(isolated_home, fake_sd, qapp):
+    """The last choice wins over the startup profile (a snapshot from whenever it was saved); loading a profile makes
+    its settings the last choice, and a reset brings the next run back to the defaults too."""
+    appdata.roaming_dir().mkdir(parents=True, exist_ok=True)
+    eng.save_profile(eng.AppConfig(block_size=128, input_device_name=HEADSET_MIC_LABEL), appdata.profile_path())
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"]["input"] == 5 and b.last("devices_changed")["block_size"] == 128
+        b.call("select_device", "input", 0)
+        b.call("set_block_size", 512)
+        assert pump(lambda: b.obj.config.block_size == 512)
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("profile_changed")["autoloaded"] is True
+        assert b.last("devices_changed")["selected"]["input"] == 0 and b.last("devices_changed")["block_size"] == 512
+        path = isolated_home / "cwd" / "streaming.json"
+        eng.save_profile(eng.AppConfig(block_size=1024, input_device_name=HEADSET_MIC_LABEL, hear_myself=True), path)
+        b.call("load_profile", str(path))
+        b.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"]["input"] == 5 and b.last("devices_changed")["block_size"] == 1024
+        assert b.last("flags_changed")["hear_myself"] is True
+        b.call("reset_all", False)
+        b.wait("notify", where=lambda n: n["title"] == "Settings reset")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"] == {"input": 0, "output": 2, "monitor": 1}
+        assert b.last("devices_changed")["block_size"] == 256 and b.last("flags_changed")["hear_myself"] is False
+    finally:
+        b.close()
+
+
 def test_a_model_that_fails_while_the_ai_voice_plays_keeps_the_current_one(bridge, onnx_models):
     """Picking a model that cannot load while the AI voice played left the player with no AI voice (switched off and
     the old model gone). The current model now keeps playing and the message says so; with nothing playing, the

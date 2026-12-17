@@ -69,6 +69,38 @@ SWITCH_HOTKEYS = {
 }
 
 
+# What the app keeps between runs by itself, in settings.ini (key, AppConfig field, type): the Devices page's choices.
+# Nothing kept them unless the player saved a JSON profile over the startup one, so every launch (Start with Windows
+# included) went back to the first microphone Windows lists, the default buffer and Hear Myself off: a USB headset's mic
+# had to be picked again every time, and the voice went out on the laptop's built-in mic until it was. The last choice
+# wins over the startup profile's (that is a snapshot from whenever it was saved); loading a profile applies its own.
+# Only a device the player picked is kept: one the app fell back to while theirs was unplugged is not, so the headset
+# is picked again by itself once it is back.
+REMEMBERED = (
+    ("devices/input", "input_device_name", str),
+    ("devices/output", "output_device_name", str),
+    ("devices/monitor", "monitor_device_name", str),
+    ("devices/block_size", "block_size", int),
+    ("monitor/hear_myself", "hear_myself", bool),
+    ("monitor/volume", "monitor_volume", float),
+)
+
+
+def _remembered_value(raw, kind):
+    """A value read back from settings.ini (where everything is text) as ``kind``, or None when it is not one."""
+    if isinstance(raw, kind) and not (kind is int and isinstance(raw, bool)):
+        return raw
+    if not isinstance(raw, str):  # (a hand-edited value with a comma in it reads back as a list)
+        return None
+    text = raw.strip()
+    if kind is bool:
+        return {"true": True, "false": False}.get(text.lower())
+    try:
+        return kind(text)
+    except (ValueError, OverflowError):
+        return None
+
+
 def _split_preset_name(name: str):
     """'Deep Shadow (Omen)' -> ('Deep Shadow', 'Omen')."""
     m = re.match(r"^(.*?)\s*\((.*)\)\s*$", name)
@@ -161,6 +193,7 @@ class EngineBridge(QObject):
         self._flush_timer: Optional[QTimer] = None
         self._telemetry_timer: Optional[QTimer] = None
         self._callback_errors_logged = 0  # muted-block count already written to the log
+        self._settings = None  # settings.ini (made on the bridge thread): what is remembered between runs
 
     # ======================================================================================================
     # lifecycle (call from the GUI thread)
@@ -184,6 +217,8 @@ class EngineBridge(QObject):
         if saved is not None:
             cfg.hotkeys = saved  # the player's last choice in Settings wins over the hotkeys inside the startup profile
         self._hk_baseline = dict(cfg.hotkeys)
+        self._settings = appdata.qsettings()
+        self._restore_remembered()
         self.engine = eng.AudioEngineManager(cfg)
         self._library.load()
         # so a preset hotkey (or a click on a saved preset) never has to design filters mid-game
@@ -240,7 +275,32 @@ class EngineBridge(QObject):
             self._hotkeys.stop()
         if self.engine is not None:
             self.engine.stop_engine()
+        if self._settings is not None:
+            self._settings.sync()
         QThread.currentThread().quit()
+
+    def _restore_remembered(self) -> None:
+        """The settings kept from the last run (see REMEMBERED), each checked like a profile's value: a damaged or
+        hand-edited settings.ini can only fall back to what is set already."""
+        settings = self._settings
+        cfg = self.config
+        for key, name, kind in REMEMBERED:
+            if not settings.contains(key):
+                continue
+            value = _remembered_value(settings.value(key), kind)
+            if value is not None:
+                setattr(cfg, name, eng._profile_value(name, getattr(cfg, name), value))
+
+    def _remember(self, *names: str) -> None:
+        """Keeps these settings for the next run (Qt writes settings.ini shortly after, and at shutdown)."""
+        if self._settings is None:
+            return
+        for key, name, _kind in REMEMBERED:
+            if name in names:
+                self._settings.setValue(key, getattr(self.config, name))
+
+    def _remember_all(self) -> None:
+        self._remember(*(name for _key, name, _kind in REMEMBERED))
 
     # ======================================================================================================
     # payloads
@@ -484,6 +544,7 @@ class EngineBridge(QObject):
             return
         self._selected[role] = device_index
         setattr(self.config, f"{role}_device_name", self._label_for(role))
+        self._remember(f"{role}_device_name")
         if self.engine and self.engine.is_running:
             if role == "monitor":
                 if self.config.hear_myself:
@@ -511,6 +572,7 @@ class EngineBridge(QObject):
     def set_block_size(self, samples: int) -> None:
         if samples in BLOCK_SIZES or samples in self._offered_block_sizes:
             self.config.block_size = int(samples)
+            self._remember("block_size")
 
     @pyqtSlot()
     def rescan_devices(self) -> None:
@@ -730,6 +792,8 @@ class EngineBridge(QObject):
                 self.onnx_changed.emit(self._onnx_payload(msg))
                 return
         setattr(self.config, name, bool(value))
+        if name == "hear_myself":
+            self._remember(name)
         if name == "lite_mode":
             self._apply_lite()
         elif name == "enable_onnx":
@@ -801,6 +865,7 @@ class EngineBridge(QObject):
         volume = float(volume)
         if math.isfinite(volume):  # min/max let NaN through, and it would reach the headphones as the monitor gain
             self.config.monitor_volume = min(max(volume, 0.0), 1.0)
+            self._remember("monitor_volume")
 
     # ======================================================================================================
     # the player's own presets (a JSON library next to the profile) and preset files
@@ -937,6 +1002,7 @@ class EngineBridge(QObject):
             except OSError as exc:
                 problems.append(f"{pr.LIBRARY_FILENAME} could not be updated ({exc.strerror or exc})")
         self._scan_devices(refresh=not running)
+        self._remember_all()                            # the next run starts from the defaults too
         self._apply_lite()
         self._hk_conflicts.clear()                      # the defaults came back with the loop above
         self._hotkey_commit(persist=True, restored=True)
@@ -1215,6 +1281,7 @@ class EngineBridge(QObject):
             return
         self._pending.clear()
         self._scan_devices()
+        self._remember_all()                            # what the profile set is the player's latest choice
         self._apply_lite()
         self.engine.dsp.update_parameters(self.config.current_params)
         if self.config.hotkeys != hotkeys_before:       # the profile carries its own hotkeys
