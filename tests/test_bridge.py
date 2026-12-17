@@ -575,6 +575,42 @@ def test_a_kept_device_that_is_unplugged_comes_back_by_itself(isolated_home, fak
         b.close()
 
 
+def test_the_performance_switches_are_kept_for_the_next_run(isolated_home, fake_sd, qapp):
+    """Lite mode and the Stability buffer sit on the Settings page next to the theme and Mica, which were kept between
+    runs; both went back to off at every launch, so an older PC ran without them until the player noticed."""
+    from engine_bridge import LITE_TELEMETRY_INTERVAL_MS, TELEMETRY_INTERVAL_MS
+
+    b = Bridge()
+    try:
+        b.call("set_flag", "lite_mode", True)
+        b.call("set_flag", "stability_buffer", True)
+        b.call("set_flag", "mic_muted", True)  # not kept: a launch that starts muted would look broken
+        assert pump(lambda: b.obj.config.stability_buffer and b.obj.config.mic_muted)
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        flags = b.last("flags_changed")
+        assert flags["lite_mode"] is True and flags["stability_buffer"] is True and flags["mic_muted"] is False
+        assert b.obj._telemetry_timer.interval() == LITE_TELEMETRY_INTERVAL_MS
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["latency"] == eng.STABILITY_LATENCY_S
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+        b.call("set_flag", "lite_mode", False)
+        b.call("set_flag", "stability_buffer", False)
+        assert pump(lambda: not b.obj.config.stability_buffer)
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("flags_changed")["lite_mode"] is False and b.last("flags_changed")["stability_buffer"] is False
+        assert b.obj._telemetry_timer.interval() == TELEMETRY_INTERVAL_MS
+    finally:
+        b.close()
+
+
 def test_damaged_kept_settings_are_ignored(isolated_home, fake_sd, qapp):
     """settings.ini is plain text anyone can edit: a value that is not one keeps the default, as in a profile."""
     settings = appdata.qsettings()

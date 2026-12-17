@@ -349,6 +349,23 @@ def test_appearance_controls(window):
     assert all(t.backgroundColorAni.duration() == 0 for t in window.liveView._tiles.values())
 
 
+def test_lite_mode_is_still_on_at_the_next_launch(isolated_home, fake_sd, qapp):
+    """The theme and Mica were kept between runs and Lite mode, on the same page, was not: an older PC got the full
+    fades and Mica back at every launch until the player switched it on again."""
+    w = build_window()
+    try:
+        w.settingsView.liteSwitch.setChecked(True)
+        assert pump(lambda: w._lite and w.bridge.config.lite_mode)
+    finally:
+        close_window(w)
+    w = build_window()
+    try:
+        assert pump(lambda: w._lite) and w.settingsView.liteSwitch.isChecked()
+        assert all(t.backgroundColorAni.duration() == 0 for t in w.liveView._tiles.values())
+    finally:
+        close_window(w)
+
+
 def test_ai_note_is_current(window):
     text = window.settingsView.aiNote.text()
     assert "RVC v2" in text and "will not work" not in text

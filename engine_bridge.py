@@ -69,13 +69,14 @@ SWITCH_HOTKEYS = {
 }
 
 
-# What the app keeps between runs by itself, in settings.ini (key, AppConfig field, type): the Devices page's choices.
-# Nothing kept them unless the player saved a JSON profile over the startup one, so every launch (Start with Windows
-# included) went back to the first microphone Windows lists, the default buffer and Hear Myself off: a USB headset's mic
-# had to be picked again every time, and the voice went out on the laptop's built-in mic until it was. The last choice
-# wins over the startup profile's (that is a snapshot from whenever it was saved); loading a profile applies its own.
-# Only a device the player picked is kept: one the app fell back to while theirs was unplugged is not, so the headset
-# is picked again by itself once it is back.
+# What the app keeps between runs by itself, in settings.ini (key, AppConfig field, type): the Devices page's choices
+# and the Performance switches. Nothing kept them unless the player saved a JSON profile over the startup one, so every
+# launch (Start with Windows included) went back to the first microphone Windows lists, the default buffer, Hear Myself
+# off and Lite mode off: a USB headset's mic had to be picked again every time, and the voice went out on the laptop's
+# built-in mic until it was; an older PC ran without Lite mode or the Stability buffer until the player noticed, while
+# the theme and Mica on the same Settings page were kept. The last choice wins over the startup profile's (that is a
+# snapshot from whenever it was saved); loading a profile applies its own. Only a device the player picked is kept: one
+# the app fell back to while theirs was unplugged is not, so the headset is picked again by itself once it is back.
 REMEMBERED = (
     ("devices/input", "input_device_name", str),
     ("devices/output", "output_device_name", str),
@@ -83,6 +84,8 @@ REMEMBERED = (
     ("devices/block_size", "block_size", int),
     ("monitor/hear_myself", "hear_myself", bool),
     ("monitor/volume", "monitor_volume", float),
+    ("performance/lite_mode", "lite_mode", bool),
+    ("performance/stability_buffer", "stability_buffer", bool),
 )
 
 
@@ -792,8 +795,7 @@ class EngineBridge(QObject):
                 self.onnx_changed.emit(self._onnx_payload(msg))
                 return
         setattr(self.config, name, bool(value))
-        if name == "hear_myself":
-            self._remember(name)
+        self._remember(name)  # (the ones kept between runs: see REMEMBERED)
         if name == "lite_mode":
             self._apply_lite()
         elif name == "enable_onnx":
