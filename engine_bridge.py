@@ -109,6 +109,10 @@ VOICE_PARAMS_KEY = "voice/params"
 # and Stop change it; quitting, signing out and a device that stops responding leave it as it was.
 ENGINE_RUNNING_KEY = "engine/running"
 
+# Whether the player left the AI voice on: the next launch switches it on again once its model has loaded (see
+# _resume_ai_voice). Not restored into the config directly: the AI voice without its model is silence.
+AI_VOICE_KEY = "ai/enabled"
+
 
 def _remembered_value(raw, kind):
     """A value read back from settings.ini (where everything is text) as ``kind``, or None when it is not one."""
@@ -202,6 +206,7 @@ class EngineBridge(QObject):
         self._audio_watchdog: Optional[QTimer] = None
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
         self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
+        self._ai_voice_kept = False  # the AI voice was on when V-COMMS last closed (see _resume_ai_voice)
         self._recover_tries = 0
         self._recover_at = 0.0  # time.monotonic() of the next try
         self._monitor_strikes = 0  # the same for the Hear Myself stream
@@ -291,6 +296,8 @@ class EngineBridge(QObject):
         self.ready.emit()
         if _remembered_value(self._settings.value(ENGINE_RUNNING_KEY), bool):
             QTimer.singleShot(0, self._resume_engine)  # once the window has everything it needs to show it
+        if self._ai_voice_kept:
+            QTimer.singleShot(0, self._resume_ai_voice)  # after the engine: its preset voice plays while the model loads
         if self._library.load_error:
             self._set_damaged_library_aside()
         if self._hk_file_unreadable:
@@ -340,6 +347,22 @@ class EngineBridge(QObject):
         applog.get_logger().info("Starting the audio engine: it was running when V-COMMS last closed")
         self.toggle_engine()
 
+    @pyqtSlot()
+    def _resume_ai_voice(self) -> None:
+        """The AI voice was on when V-COMMS last closed: switch it on again, the way its switch does (the model loads
+        first, while the preset voice keeps playing). Every launch went back to a preset voice: with the engine starting
+        by itself, that was the voice the game heard until the player noticed. The flag is cleared on disk before the
+        load, so a model that takes the whole process down is not loaded again at every launch; a model that fails to
+        load says why once, and the next launch starts with the AI voice off."""
+        self._ai_voice_kept = False
+        cfg = self.config
+        if self.engine is None or cfg.enable_onnx or not cfg.onnx_model_path or not eng.ONNX_AVAILABLE:
+            return
+        self._settings.setValue(AI_VOICE_KEY, False)
+        self._settings.sync()
+        applog.get_logger().info("Switching the AI voice on: it was on when V-COMMS last closed")
+        self.set_flag("enable_onnx", True)  # kept as on again once the model has loaded
+
     def _missing_devices(self) -> list:
         """The microphone and cable the player chose that are not in the device lists (a name left empty means the
         default one, which is never missing)."""
@@ -369,6 +392,11 @@ class EngineBridge(QObject):
             value = _remembered_value(settings.value(key), kind)
             if value is not None:
                 setattr(cfg, name, eng._profile_value(name, getattr(cfg, name), value))
+        if settings.contains(AI_VOICE_KEY):
+            # the player's last choice wins over the startup profile's, like the devices: on again once the model has
+            # loaded (_resume_ai_voice), never on without it (the profile's switch loaded it only at the engine start)
+            self._ai_voice_kept = bool(_remembered_value(settings.value(AI_VOICE_KEY), bool)) and bool(cfg.onnx_model_path)
+            cfg.enable_onnx = False
         preset = _remembered_value(settings.value(VOICE_PRESET_KEY), str)
         params = _remembered_value(settings.value(VOICE_PARAMS_KEY), str)
         if preset and params:
@@ -403,9 +431,11 @@ class EngineBridge(QObject):
         for key, name, _kind in REMEMBERED:
             if name in names:
                 self._settings.setValue(key, getattr(self.config, name))
+        if "enable_onnx" in names:
+            self._settings.setValue(AI_VOICE_KEY, bool(self.config.enable_onnx))
 
     def _remember_all(self) -> None:
-        self._remember(*(name for _key, name, _kind in REMEMBERED))
+        self._remember(*(name for _key, name, _kind in REMEMBERED), "enable_onnx")
         self._remember_voice()
 
     # ======================================================================================================
@@ -1486,6 +1516,7 @@ class EngineBridge(QObject):
             self.load_onnx_model(cfg.onnx_model_path)  # reports success, a failure, or the HuBERT download
             return
         cfg.enable_onnx = False
+        self._remember("enable_onnx")
         self._notify("warning", "No Model Selected", "The profile turns the AI voice on but names no model.")
         self.flags_changed.emit(self._flags_payload())
         self.onnx_changed.emit(self._onnx_payload("No model selected."))
@@ -1501,7 +1532,7 @@ class EngineBridge(QObject):
         else:
             self.config.onnx_model_path = path
             self.config.enable_onnx = ok
-            self._remember("onnx_model_path")  # one switch turns it on at the next launch, no browsing for it again
+            self._remember("onnx_model_path", "enable_onnx")  # offered (or on) again at the next launch, no browsing
         self.flags_changed.emit(self._flags_payload())
         self.onnx_changed.emit(self._onnx_payload(message))
         self._tick()

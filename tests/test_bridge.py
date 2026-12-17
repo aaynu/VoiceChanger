@@ -1132,12 +1132,14 @@ def test_ai_model_paths(bridge, onnx_models):
 
 def test_the_ai_voice_model_picked_is_offered_again_at_the_next_launch(isolated_home, fake_sd, qapp, onnx_models):
     """The model had to be browsed for again at every launch: the AI page said "No model selected." The last one is
-    kept now, so the AI voice switch alone turns it back on; the switch itself starts off (loading takes seconds)."""
+    kept now, so the AI voice switch alone turns it back on (the switch itself starts as the player left it)."""
     model = str(onnx_models["rvc_okada"])
     b = Bridge()
     try:
         b.call("load_onnx_model", model)
         b.wait("onnx_changed", where=lambda v: v["enabled"])
+        b.call("set_flag", "enable_onnx", False)
+        b.wait("onnx_changed", where=lambda v: not v["enabled"])
     finally:
         b.close()
     b = Bridge()
@@ -1154,6 +1156,102 @@ def test_the_ai_voice_model_picked_is_offered_again_at_the_next_launch(isolated_
     b = Bridge()
     try:
         assert b.last("onnx_changed")["path"] == ""
+    finally:
+        b.close()
+
+
+def test_the_ai_voice_left_on_is_on_again_at_the_next_launch(isolated_home, fake_sd, qapp, onnx_models, monkeypatch):
+    """Every launch went back to a preset voice, even with the engine starting by itself: the game heard a preset
+    until the player noticed. The AI voice left on is switched on again (its model loads first, while the engine
+    already plays the preset voice); left off, it stays off. The flag is off on disk while the model loads, so a model
+    that takes the process down is not loaded again at every launch."""
+    from engine_bridge import AI_VOICE_KEY, _remembered_value
+
+    model = str(onnx_models["rvc_okada"])
+    b = Bridge()
+    try:
+        b.call("load_onnx_model", model)
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    finally:
+        b.close()
+    seen = []
+    load = eng.ONNXVoiceStreamer.load_model
+
+    def watched_load(streamer, path):
+        seen.append(_remembered_value(appdata.qsettings().value(AI_VOICE_KEY), bool))
+        return load(streamer, path)
+
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "load_model", watched_load)
+    b = Bridge()
+    try:
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")  # the engine started again too
+        streamer = b.obj.engine.dsp.onnx_streamer
+        assert streamer.active and streamer.loaded_path == model and b.obj.config.enable_onnx
+        assert seen == [False] and b.notes("error") == []
+        assert b.last("flags_changed")["enable_onnx"] is True
+        b.call("set_flag", "enable_onnx", False)
+        b.wait("onnx_changed", where=lambda v: not v["enabled"])
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        pump(timeout=0.3)
+        assert not b.obj.config.enable_onnx and not b.obj.engine.dsp.onnx_streamer.active and len(seen) == 1
+        assert b.last("onnx_changed")["path"] == model
+    finally:
+        b.close()
+
+
+def test_an_ai_voice_whose_model_is_gone_says_so_once(isolated_home, fake_sd, qapp, onnx_models, tmp_path):
+    """The AI voice was on, and its model was moved or deleted since: the launch says so (the preset voice plays), and
+    the next launch does not try again."""
+    model = tmp_path / "moved.onnx"
+    model.write_bytes(Path(onnx_models["direct"]).read_bytes())
+    b = Bridge()
+    try:
+        b.call("load_onnx_model", str(model))
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+    finally:
+        b.close()
+    model.unlink()
+    b = Bridge()
+    try:
+        b.wait("notify", where=lambda n: n["title"] == "Model Load Failed")
+        assert not b.obj.config.enable_onnx and b.last("onnx_changed")["enabled"] is False
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        pump(timeout=0.3)
+        assert b.notes("error") == [] and not b.obj.config.enable_onnx
+    finally:
+        b.close()
+
+
+def test_a_kept_ai_voice_choice_wins_over_the_startup_profile(isolated_home, fake_sd, qapp, onnx_models):
+    """Like the devices and hotkeys: the startup profile switches the AI voice on, the player switched it off last
+    time, and it stays off."""
+    model = str(onnx_models["direct"])
+    appdata.profile_path().parent.mkdir(parents=True, exist_ok=True)
+    eng.save_profile(eng.AppConfig(enable_onnx=True, onnx_model_path=model), appdata.profile_path())
+    b = Bridge()
+    try:
+        assert b.obj._profile_autoloaded and b.obj.config.enable_onnx  # no choice kept yet: the profile's
+        b.call("set_flag", "enable_onnx", False)
+        b.wait("flags_changed", where=lambda v: v["enable_onnx"] is False)
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.obj._profile_autoloaded and not b.obj.config.enable_onnx
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert not b.obj.engine.dsp.onnx_streamer.active
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
     finally:
         b.close()
 
