@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
@@ -90,6 +91,17 @@ def muted(label: CaptionLabel) -> CaptionLabel:
 def icon_by_name(name: str, default=FluentIcon.MICROPHONE):
     """A FluentIcon looked up by member name (the bridge sends names, not UI objects)."""
     return getattr(FluentIcon, name, default)
+
+
+def model_folder(path: str) -> str:
+    """Where the voice-model picker opens: the folder of the model picked last, while it is still there. Otherwise ""
+    lets Windows open the folder last used in this picker (an explicit folder, such as Documents, overrode that, and
+    a player who keeps models elsewhere browsed there again every time)."""
+    folder = Path(path).parent if path else None
+    try:
+        return str(folder) if folder is not None and str(folder) not in ("", ".") and folder.is_dir() else ""
+    except OSError:
+        return ""
 
 
 def set_switch(switch: SwitchButton, checked: bool) -> None:

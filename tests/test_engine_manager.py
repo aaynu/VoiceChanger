@@ -84,6 +84,55 @@ def test_pick_device_targets(seed):
     assert eng.pick_device_targets(eng.AppConfig(), ins[:1], outs[:1]) == (0, 0, 0)
 
 
+def test_audio_errors_are_explained_in_plain_words(fake_sd):
+    """"Couldn't start the audio engine" showed PortAudio's own text, which says neither why nor what to do."""
+    busy = "Error opening Stream: Device unavailable [PaErrorCode -9985]"
+    in_use = ("Error opening Stream: Unanticipated host error [PaErrorCode -9999]: 'AUDCLNT_E_DEVICE_IN_USE' "
+              "[Windows WASAPI error -2004287478]")
+    for raw, start in ((busy, "The device is busy"), (in_use, "Another program is using this device"),
+                       ("Error querying device 7 [PaErrorCode -9996]", "That device is no longer there"),
+                       ("Error opening Stream: Invalid sample rate [PaErrorCode -9997]", "The device does not support")):
+        text = eng.describe_audio_error(RuntimeError(raw))
+        assert text.startswith(start) and text.endswith(f"({raw})")  # PortAudio's text stays, for a problem report
+    assert eng.describe_audio_error(RuntimeError("Something new")) == "Something new"
+    assert eng.describe_audio_error(RuntimeError()) == "RuntimeError"
+    fake_sd.fail_open = busy
+    manager = eng.AudioEngineManager(eng.AppConfig())
+    assert manager.start_engine(MIC, CABLE_IN, None) is False
+    assert manager.last_error.startswith("The device is busy") and busy in manager.last_error
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_windows_default_devices_are_picked_when_nothing_is_saved(seed):
+    """With nothing saved, the first mic listed was taken: the order Windows lists devices in says nothing about which
+    one is in use, so a webcam's mic could be picked over the headset the player set as the default in Sound settings.
+    Windows' default recording and playback devices come first now, unless they are a virtual cable."""
+    rng = np.random.default_rng(seed)
+    ins = [LABELS_IN[i] for i in rng.permutation(len(LABELS_IN))]
+    outs = [LABELS_OUT[i] for i in rng.permutation(len(LABELS_OUT))]
+    pos_in = {idx: i for i, (idx, _) in enumerate(ins)}
+    pos_out = {idx: i for i, (idx, _) in enumerate(outs)}
+    cable = pos_out[2]
+    default_in = int(rng.choice([idx for idx, _ in LABELS_IN]))
+    i, o, m = eng.pick_device_targets(eng.AppConfig(), ins, outs, default_in, 4)
+    assert (i, o, m) == (pos_in[default_in], cable, pos_out[4])
+    # a saved choice still wins over the default
+    cfg = eng.AppConfig(input_device_name="Microphone (Realtek Audio) [Windows WASAPI]",
+                        monitor_device_name="Speakers (Realtek Audio) [Windows WASAPI]")
+    assert eng.pick_device_targets(cfg, ins, outs, 8, 4)[::2] == (pos_in[0], pos_out[1])
+    # a default that is a virtual cable, or not in the list, or not set, falls back to the first real device
+    cable_out = (28, "CABLE Output (VB-Audio Virtual Cable) [Windows WASAPI]")
+    with_cable = [cable_out] + ins
+    for d_in, d_out in ((28, 2), (28, 9), (99, 99), (None, None)):
+        i, o, m = eng.pick_device_targets(eng.AppConfig(), with_cable, outs, d_in, d_out)
+        assert i == 1 and "CABLE" not in with_cable[i][1]
+        assert o == cable and "CABLE" not in outs[m][1]
+    # the default playback device that is already the output stays the output only
+    cfg = eng.AppConfig(output_device_name="Headphones (USB Headset) [Windows WASAPI]")
+    i, o, m = eng.pick_device_targets(cfg, ins, outs, None, 4)
+    assert o == pos_out[4] and m != o
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_default_mic_is_never_the_cable(seed):
     # Windows lists VB-CABLE's "CABLE Output" first on many PCs (measured on a real one). With nothing saved, or the
@@ -738,6 +787,48 @@ def test_audio_path_test_failures(fake_sd):
     fake_sd.devices[CABLE_OUT]["max_input_channels"] = 0
     passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
     assert not passed and "could not find" in lines[-1]
+
+
+def spoken_take(peak, n=96000, sr=48000):
+    """Syllables of a voice-like pulse train (120 pulses a second, a decaying burst each, 250 ms on and 100 ms off),
+    scaled to ``peak``: its blocks sit 12-16 dB under its peaks, as speech does (a steady tone sits 3 dB under)."""
+    pulse = np.exp(-np.arange(400) / 40.0) * np.sin(2 * np.pi * 900 * np.arange(400) / sr)
+    voice = np.tile(pulse, n // 400 + 1)[:n] * ((np.arange(n) % int(0.35 * sr)) < int(0.25 * sr))
+    return (voice / np.abs(voice).max() * peak).astype(np.float32)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_audio_path_test_fails_when_the_noise_gate_cuts_the_voice(fake_sd, seed):
+    """A quiet microphone passed the mic check (its peaks above -50 dBFS) while every preset's noise gate stayed shut on
+    every word: the game heard digital silence and the test said PASS at all three steps."""
+    rng = np.random.default_rng(seed)
+    params = eng.preset_parameters(list(eng.TACTICAL_PRESETS)[seed % 8])
+    fake_sd.playrec_fn = lambda sent: sent * 0.9
+    fake_sd.rec_result = spoken_take(10 ** (float(rng.uniform(-48.0, -45.0)) / 20))
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, params)
+    assert not passed and lines[0].startswith("[PASS] Mic"), lines  # loud enough for the mic check ...
+    assert lines[1].startswith("[FAIL] DSP: Nothing you said got through the noise gate"), lines  # ... not the gate
+    assert f"the gate opens at {params.gate_threshold_db:.0f} dB" in lines[1] and "Voice page" in lines[1]
+    assert lines[2].startswith("[PASS] Cable")  # the cable itself is fine
+    # the same take louder (a normal microphone) passes, and a lower threshold lets the quiet one through too
+    fake_sd.rec_result = spoken_take(10 ** (float(rng.uniform(-30.0, -6.0)) / 20))
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, params)
+    assert passed and lines[1].startswith("[PASS] DSP"), lines
+    fake_sd.rec_result = spoken_take(10 ** (-46.0 / 20))
+    params.gate_threshold_db = -70.0
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, params)
+    assert passed and lines[1].startswith("[PASS] DSP"), lines
+
+
+def test_audio_path_test_says_how_much_of_the_voice_the_gate_let_through(fake_sd):
+    """Syllables said at different levels: the gate shuts on most of them, and the test says how much got through."""
+    take = spoken_take(10 ** (-46.0 / 20))
+    take[: 48000 // 4] *= 10 ** (6.0 / 20)  # the first of six syllables is said louder, loud enough for the gate
+    fake_sd.rec_result = take
+    fake_sd.playrec_fn = lambda sent: sent * 0.9
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.preset_parameters("Deep Shadow (Omen)"))
+    assert not passed and lines[1].startswith("[FAIL] DSP: Only "), lines
+    assert "% of what you said got through the noise gate" in lines[1]
 
 
 # ------------------------------------------------------------------------------------------------ hotkey listener

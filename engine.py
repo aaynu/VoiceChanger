@@ -3313,6 +3313,21 @@ class AudioEngineManager:
 
         return inputs, outputs
 
+    @staticmethod
+    def default_devices() -> Tuple[Optional[int], Optional[int]]:
+        """Windows' default recording and playback devices, as the host API the device lists come from (WASAPI)
+        reports them: device ids, or None for one that is not set or cannot be read."""
+        if not SOUNDDEVICE_AVAILABLE:
+            return None, None
+        try:
+            api = next((a for a in sd.query_hostapis() if "WASAPI" in str(a.get("name", "")).upper()), None)
+            if api is None:
+                return None, None
+            ids = (api.get("default_input_device", -1), api.get("default_output_device", -1))
+        except Exception:
+            return None, None
+        return tuple(i if isinstance(i, int) and not isinstance(i, bool) and i >= 0 else None for i in ids)
+
     def _layout_mix(self, layout: int, ch0: np.ndarray, ch1: np.ndarray, frames: int) -> np.ndarray:
         """The mono signal a stereo mic layout gives: one channel (a view), or the average (in a scratch buffer)."""
         if layout == 1:
@@ -3624,7 +3639,7 @@ class AudioEngineManager:
             return True
         except Exception as exc:
             self.stop_engine()
-            self.last_error = str(exc)
+            self.last_error = describe_audio_error(exc)
             self._set_status(f"Audio Stream Error: {exc}")
             return False
 
@@ -3733,6 +3748,34 @@ class AudioEngineManager:
         self._set_status("STOPPED")
 
 
+# What PortAudio's errors mean for the player. "Couldn't start the audio engine" used to show only PortAudio's own
+# text ("Error opening Stream: Device unavailable [PaErrorCode -9985]"), which says neither why nor what to do. Matched
+# on the WASAPI error a host error names first, then on the error code sounddevice puts in the message.
+AUDIO_ERROR_HINTS: Tuple[Tuple[str, str], ...] = (
+    ("AUDCLNT_E_DEVICE_IN_USE",
+     "Another program is using this device on its own (exclusive mode). Close it, or turn off \"Allow applications to "
+     "take exclusive control\" in the device's properties in Windows Sound settings."),
+    ("AUDCLNT_E_DEVICE_INVALIDATED", "The device was unplugged or turned off. Plug it back in, then press Rescan devices."),
+    ("AUDCLNT_E_SERVICE_NOT_RUNNING", "The Windows Audio service is not running. Restart the PC."),
+    ("AUDCLNT_E_UNSUPPORTED_FORMAT", "The device does not accept this audio format. Pick its [Windows WASAPI] entry."),
+    ("PaErrorCode -9985",
+     "The device is busy: another program is using it on its own (exclusive mode), or it was just unplugged. Close that "
+     "program, or turn off \"Allow applications to take exclusive control\" in the device's properties in Windows "
+     "Sound settings."),
+    ("PaErrorCode -9996", "That device is no longer there. Press Rescan devices on the Devices page and pick it again."),
+    ("PaErrorCode -9997", "The device does not support this sample rate. Pick its [Windows WASAPI] entry, which converts it."),
+    ("PaErrorCode -9998", "The device does not offer that many channels. Pick its [Windows WASAPI] entry."),
+    ("PaErrorCode -9993", "The microphone and the cable must both be [Windows WASAPI] entries."),
+)
+
+
+def describe_audio_error(exc) -> str:
+    """An audio error in the player's words, with PortAudio's own text in brackets (for a problem report)."""
+    raw = str(exc).strip() or type(exc).__name__
+    hint = next((text for key, text in AUDIO_ERROR_HINTS if key in raw), "")
+    return f"{hint} ({raw})" if hint else raw
+
+
 def wasapi_shared_settings(dev_idx: int):
     """WasapiSettings(shared, auto_convert) for a WASAPI device, None for any other host API."""
     if not hasattr(sd, "WasapiSettings"):
@@ -3818,11 +3861,27 @@ def run_audio_path_test(
     n_blocks = len(mic) // block_size
     processed = np.zeros(n_blocks * block_size, dtype=np.float32)
     timings_ms: List[float] = []
+    gate_open = np.zeros(n_blocks, dtype=bool)  # whether the noise gate let each block through
     for i in range(n_blocks):
         block = mic[i * block_size : (i + 1) * block_size]
         t0 = time.perf_counter()
         processed[i * block_size : (i + 1) * block_size] = dsp.process_block(block)
         timings_ms.append((time.perf_counter() - t0) * 1000.0)
+        gate_open[i] = dsp._gate_open
+
+    # How much of the voice gets past the noise gate. The mic check passes from a -50 dBFS peak, but the gate judges a
+    # block by its level, which for speech sits 12-20 dB under its peaks: a quiet microphone (a voice peaking at -44
+    # dBFS) kept every preset's gate (-52 / -54 dB) shut on every word, the game heard digital silence, and the test
+    # said PASS at every step. The loud part of the take (its blocks within 10 dB of the loudest) is what was said.
+    gate_db = float(params.gate_threshold_db)
+    let_through = 1.0
+    loudest_db = -80.0
+    if n_blocks and mic_peak_db >= -50.0:
+        levels = np.sqrt(np.mean(np.square(mic[: n_blocks * block_size].reshape(n_blocks, block_size)), axis=1))
+        loudest = float(levels.max())
+        loudest_db = to_db(loudest)
+        said = levels >= loudest * 10.0 ** (-10.0 / 20.0)
+        let_through = float(np.mean(gate_open[said]))
 
     deadline_ms = (block_size / sample_rate) * 1000.0
     p99 = float(np.percentile(timings_ms, 99))
@@ -3834,6 +3893,18 @@ def run_audio_path_test(
         lines.append(
             f"[FAIL] DSP: slowest blocks take {p99:.2f} ms, over the {deadline_ms:.2f} ms budget. "
             "Expect crackling; try a larger buffer size."
+        )
+    elif let_through < 0.5:
+        passed = False
+        cut = (
+            "Nothing you said got through the noise gate"
+            if let_through == 0.0
+            else f"Only {let_through * 100:.0f}% of what you said got through the noise gate"
+        )
+        lines.append(
+            f"[FAIL] DSP: {cut}: your microphone's level reached {loudest_db:.0f} dB at most, and the gate opens at "
+            f"{gate_db:.0f} dB, so the game hears silence. Speak during the test; if you did, raise the microphone's "
+            "volume in Windows Sound settings, or lower the noise gate threshold on the Voice page."
         )
     else:
         lines.append(f"[PASS] DSP: slowest blocks take {p99:.2f} ms of a {deadline_ms:.2f} ms budget.")
@@ -3931,6 +4002,7 @@ class Win32HotkeyListener(threading.Thread):
     HK_PRESET_4 = 104  # Ctrl + Alt + F4
     HK_BYPASS   = 105  # Ctrl + Alt + F9
     HK_MUTE     = 106  # Ctrl + Alt + F10
+    HK_AI_VOICE = 107  # not set by default
 
     @staticmethod
     def default_table() -> Dict[int, Optional[Tuple[int, int]]]:
@@ -4255,20 +4327,35 @@ def _find_device(saved: str, entries: List[Tuple[int, str]]) -> Optional[int]:
     return next((i for i, (_, label) in enumerate(entries) if saved in label), None)
 
 
+def _default_position(device_id: Optional[int], entries: List[Tuple[int, str]]) -> Optional[int]:
+    """Position of Windows' default device in a list, unless it is missing or a virtual cable."""
+    if device_id is None:
+        return None
+    return next((i for i, (idx, label) in enumerate(entries) if idx == device_id and "CABLE" not in label.upper()), None)
+
+
 def pick_device_targets(
     config: AppConfig,
     inputs: List[Tuple[int, str]],
     outputs: List[Tuple[int, str]],
+    default_input: Optional[int] = None,
+    default_output: Optional[int] = None,
 ) -> Tuple[int, int, int]:
     """
     Which entries (positions in ``inputs`` / ``outputs``, not device ids) to preselect for mic, cable and monitor.
-    A saved device name wins; otherwise (nothing saved, or the saved device is unplugged) the mic is the first input
-    that is not a virtual cable, the cable is the first "CABLE Input" (outputs are listed WASAPI-first, so that is the
-    WASAPI endpoint) and the monitor is the first output that is neither the cable output nor another virtual cable.
-    Windows often lists "CABLE Output" as the very first recording device; taking it as the mic would feed the engine
-    its own output (a feedback loop straight into the game's voice chat).
+    A saved device name wins. Otherwise (nothing saved, or the saved device is unplugged) the mic is Windows' default
+    recording device (``default_input``, a device id) and the monitor its default playback device, the ones the player
+    set in Sound settings and talks into or listens on; the cable is the first "CABLE Input" (outputs are listed
+    WASAPI-first, so that is the WASAPI endpoint). Without a usable default, the mic is the first input that is not a
+    virtual cable and the monitor the first output that is neither the cable output nor another virtual cable: the
+    order Windows lists devices in says nothing about which one is in use (a webcam's mic was picked over the headset
+    the player had set as the default). Windows often lists "CABLE Output" as the very first recording device, and some
+    players make it the default; taking it as the mic would feed the engine its own output (a feedback loop straight
+    into the game's voice chat).
     """
     in_target = _find_device(config.input_device_name, inputs)
+    if in_target is None:
+        in_target = _default_position(default_input, inputs)
     if in_target is None:
         in_target = next((i for i, (_, label) in enumerate(inputs) if "CABLE" not in label.upper()), 0)
 
@@ -4278,6 +4365,10 @@ def pick_device_targets(
         out_target = cable_idx if cable_idx is not None else 0
 
     mon_target = _find_device(config.monitor_device_name, outputs)
+    if mon_target is None:
+        default_mon = _default_position(default_output, outputs)
+        if default_mon is not None and default_mon != out_target:
+            mon_target = default_mon
     if mon_target is None:
         others = [i for i in range(len(outputs)) if i != out_target]
         physical = [i for i in others if "CABLE" not in outputs[i][1].upper()]

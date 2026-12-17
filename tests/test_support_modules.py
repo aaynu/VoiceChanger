@@ -253,6 +253,9 @@ def test_diagnostics_text(isolated_home):
     assert "Audio callback errors: 4 blocks muted, first: ValueError: boom" in text
     assert "hello from the test" in text
     assert "not started" in diagnostics.build_diagnostics({})
+    waiting = diagnostics.build_diagnostics({"engine_state": "waiting", "recover_tries": 1, "start_error": "OSError: x"})
+    assert "Audio engine: waiting for its devices to come back, 1 try so far (no DSP timing yet)" in waiting
+    assert "Last start error: OSError: x" in waiting
 
 
 def test_logging_and_excepthook(isolated_home):
@@ -348,6 +351,34 @@ def test_window_icon_handles_keep_all_64_bits(monkeypatch):
     sent = by_name["SendMessageW"]
     assert [args for args, _r, _t in sent] == [(0x1_2345_6789, 0x0080, 1, icon), (0x1_2345_6789, 0x0080, 0, icon)]
     assert all(argtypes == [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t] for _a, _r, argtypes in sent)
+
+
+def test_the_exes_icon_is_only_put_on_the_window_in_the_built_exe(monkeypatch):
+    """Run from source, the process's module is python.exe, whose icon resource 1 is Python's logo: setting it replaced
+    the V-COMMS icon Qt had given the window and its taskbar button."""
+    import val_voice_changer as vvc
+
+    sent = []
+    monkeypatch.setattr(vvc, "set_native_window_icons", sent.append)
+
+    class Window:
+        def winId(self):  # noqa: N802 (Qt's name)
+            return 0x1_2345_6789
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert vvc.apply_native_window_icons(Window()) is False and sent == []  # from source: Qt's icon stays
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert vvc.apply_native_window_icons(Window()) is True and sent == [0x1_2345_6789]
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert vvc.apply_native_window_icons(Window()) is False and len(sent) == 1
+
+    def broken(_hwnd):
+        raise OSError("no such resource")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(vvc, "set_native_window_icons", broken)
+    assert vvc.apply_native_window_icons(Window()) is False  # never stops the app from starting
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="on Windows these write the real Run key and open Settings")
@@ -477,6 +508,82 @@ def test_hubert_downloader(isolated_home, qapp, monkeypatch, seed):
         results.clear()
         worker.run()
         assert results == []  # cancelled: no message at all
+
+
+class _DroppingHandler(http.server.BaseHTTPRequestHandler):
+    """Serves one file whose connection drops at the offsets in ``cuts`` (one per request), answering a Range request
+    with the rest of the file (206) when ``ranges`` is on, or with the whole file again (200) when it is off."""
+
+    body = b""
+    cuts: list = []
+    ranges = True
+    asked: list = []
+
+    def do_GET(self):  # noqa: N802
+        wanted = self.headers.get("Range")
+        self.asked.append(wanted)
+        start = int(wanted.split("=")[1].split("-")[0]) if wanted and self.ranges else 0
+        self.send_response(206 if start else 200)
+        if start:
+            self.send_header("Content-Range", f"bytes {start}-{len(self.body) - 1}/{len(self.body)}")
+        self.send_header("Content-Length", str(len(self.body) - start))
+        self.end_headers()
+        stop = self.cuts.pop(0) if self.cuts else len(self.body)
+        try:
+            self.wfile.write(self.body[start:max(stop, start)])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.mark.parametrize("seed", SEEDS[:5])
+def test_a_hubert_download_that_drops_picks_up_where_it_stopped(isolated_home, qapp, monkeypatch, seed):
+    """A connection that dropped in the middle of the ~360 MB threw away everything downloaded so far, and the next
+    mirror started from zero: on a flaky connection the download could never finish. It resumes with a Range request
+    now (a few times per mirror), and starts over when the server sends the whole file again."""
+    import hubert_downloader as hd
+
+    rnd = random.Random(seed)
+    good = os.urandom(rnd.randint(300_000, 600_000))
+    monkeypatch.setattr(hd, "HUBERT_SHA256", hashlib.sha256(good).hexdigest())
+    monkeypatch.setattr(hd, "MIN_MODEL_BYTES", 1000)
+    _DroppingHandler.body = good
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DroppingHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        def download(cuts, ranges=True, mirrors=("/model",)):
+            _DroppingHandler.cuts, _DroppingHandler.ranges, _DroppingHandler.asked = list(cuts), ranges, []
+            monkeypatch.setattr(hd, "HUBERT_MIRRORS", [base + m for m in mirrors])
+            worker = hd.HuBERTDownloadWorker()
+            results, progress = [], []
+            worker.finished.connect(lambda ok, msg: results.append((ok, msg)))
+            worker.progress.connect(lambda *a: progress.append(a))
+            worker.run()
+            return worker, results, progress
+
+        a, b = sorted(rnd.sample(range(1000, len(good) - 1000), 2))
+        worker, results, progress = download([a, b])  # dropped twice: picked up at a, then at b
+        assert results == [(True, "HuBERT ContentVec base model verified and installed successfully.")]
+        assert worker.dest_path.read_bytes() == good and not worker.dest_path.with_suffix(".tmp").exists()
+        assert _DroppingHandler.asked == [None, f"bytes={a}-", f"bytes={b}-"]
+        assert progress[-1][0] == 100 and all(p1[1] <= p2[1] for p1, p2 in zip(progress, progress[1:]))
+        worker.dest_path.unlink()
+
+        worker, results, _ = download([a], ranges=False)  # a server that ignores Range: the whole file, from the top
+        assert results[0][0] is True and worker.dest_path.read_bytes() == good
+        assert _DroppingHandler.asked == [None, f"bytes={a}-"]
+        worker.dest_path.unlink()
+
+        cuts = sorted(rnd.sample(range(1000, len(good) - 1000), hd.RESUME_TRIES + 1))
+        worker, results, _ = download(cuts + [], mirrors=("/model", "/model"))  # this mirror keeps dropping: the next
+        assert results[0][0] is True and worker.dest_path.read_bytes() == good
+        assert _DroppingHandler.asked.count(None) == 2  # the second mirror started from the top
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_launchers_run_the_self_test_and_ignore_unknown_arguments(monkeypatch):

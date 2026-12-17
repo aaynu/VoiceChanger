@@ -13,7 +13,7 @@ import qfluentwidgets
 
 from styles import GAP_SM, danger_color
 from .dialogs import ConfirmDialog
-from .widgets import Card, Chip, GroupCard, HotkeyEditor, PageBase, icon_by_name, muted, set_switch
+from .widgets import Card, Chip, GroupCard, HotkeyEditor, PageBase, icon_by_name, model_folder, muted, set_switch
 
 THEMES = (("Use system setting", "auto"), ("Light", "light"), ("Dark", "dark"))
 
@@ -37,6 +37,7 @@ class SettingsView(PageBase):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__("settingsView", "Settings", "Appearance, hotkeys, profiles and experimental features.", parent)
         self._applying = False
+        self._model_path = ""
         self._profile_file = "tactical_voice_profile.json"
         self._hotkey_rows: Dict[str, tuple] = {}   # action id -> (row, editor, its normal description)
 
@@ -227,7 +228,9 @@ class SettingsView(PageBase):
         dialog.open()
 
     def _pick_model(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Select ONNX Voice Model", "", "ONNX Models (*.onnx)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select ONNX Voice Model", model_folder(self._model_path), "ONNX Models (*.onnx)"
+        )
         if path:
             self.onnxModelSelected.emit(path)
 
@@ -315,6 +318,7 @@ class SettingsView(PageBase):
 
     def apply_onnx(self, data: dict) -> None:
         path = data["path"]
+        self._model_path = path
         self.modelRow.contentLabel.setText(path if path else "No model selected.")
         set_switch(self.onnxSwitch, bool(data["enabled"]))
 

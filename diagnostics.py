@@ -110,9 +110,16 @@ def build_diagnostics(snapshot: Dict, log_lines: int = LOG_LINES_IN_REPORT) -> s
         f"AI model: {on_off(flags.get('enable_onnx'))}",
         f"Lite mode: {on_off(s.get('lite_mode'))}  |  Stability buffer: {on_off(s.get('stability_buffer'))}",
     ]
+    known_state = s.get("engine_state", "")
+    state = known_state or ("running" if stats.get("running") else "stopped")
+    if state == "waiting":
+        tries = s.get("recover_tries", 0)
+        state = f"waiting for its devices to come back, {tries} {'try' if tries == 1 else 'tries'} so far"
+    elif state == "error":
+        state = "stopped after a failed start"
     if stats.get("blocks"):
         lines.append(
-            f"Audio engine: {'running' if stats.get('running') else 'stopped'}  |  "
+            f"Audio engine: {state}  |  "
             f"DSP time per block: mean {stats['mean_dsp_ms']:.2f} ms, worst {stats['worst_dsp_ms']:.2f} ms "
             f"over {stats['blocks']} blocks  |  dropouts: {stats.get('xruns', 0)}"
         )
@@ -121,8 +128,12 @@ def build_diagnostics(snapshot: Dict, log_lines: int = LOG_LINES_IN_REPORT) -> s
                 f"Audio callback errors: {stats['callback_errors']} blocks muted, first: "
                 f"{str(stats.get('last_callback_error', ''))[:200]}"
             )
+    elif known_state and known_state != "stopped":
+        lines.append(f"Audio engine: {state} (no DSP timing yet)")
     else:
         lines.append("Audio engine: not started since launch (no DSP timing yet)")
+    if s.get("start_error"):
+        lines.append(f"Last start error: {str(s['start_error'])[:600]}")
     ai = s.get("ai_model") or {}
     if ai.get("loaded") or ai.get("errors"):
         line = f"AI model: {'loaded (' + ai.get('kind', '') + ')' if ai.get('loaded') else 'not loaded'}"
