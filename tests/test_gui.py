@@ -366,6 +366,27 @@ def test_lite_mode_is_still_on_at_the_next_launch(isolated_home, fake_sd, qapp):
         close_window(w)
 
 
+def test_the_engine_starts_and_stops_from_the_tray(window):
+    """With the window hidden in the tray (Start with Windows, or closed) the engine could only be started by opening
+    the window first: the tray menu had Restore and Exit only."""
+    from qfluentwidgets import FluentIcon
+
+    window.hide()
+    action = window.trayEngineAction
+    assert action in window.tray.contextMenu().actions()
+    assert action.text() == "Start engine" and action.isEnabled()
+    action.trigger()
+    assert pump(lambda: action.text() == "Stop engine" and window.bridge.engine.is_running)
+    assert action.fluentIcon is FluentIcon.PAUSE and not window.isVisible()
+    action.trigger()
+    assert pump(lambda: action.text() == "Start engine" and not window.bridge.engine.is_running)
+    assert action.fluentIcon is FluentIcon.POWER_BUTTON
+    window.apply_path_test_state({"running": True})  # the test owns the devices meanwhile
+    assert not action.isEnabled()
+    window.apply_path_test_state({"running": False})
+    assert action.isEnabled()
+
+
 def test_waiting_for_a_lost_device_is_shown(window):
     """While the engine waits for its device to come back (it starts again by itself), the Live page and the tray say
     so instead of a plain Stopped, and Start stays available for another device."""

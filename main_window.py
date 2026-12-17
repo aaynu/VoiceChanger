@@ -110,6 +110,7 @@ class MainWindow(FluentWindow):
     # Qt sends change events while the base class is still being constructed, before __init__ gets to set these
     _lite = False
     _trim_timer = None
+    _path_test_busy = False   # the audio path test owns the devices: no Start or Stop meanwhile
 
     def __init__(self) -> None:
         settings = appdata.qsettings()  # %APPDATA%\V-COMMS\settings.ini
@@ -272,6 +273,10 @@ class MainWindow(FluentWindow):
         self.tray.setToolTip(APP_NAME)
         menu = SystemTrayMenu(parent=self)
         menu.addAction(Action(FluentIcon.HOME, "Restore window", triggered=self.restore_from_tray))
+        # Start and Stop from the tray: with the window hidden (Start with Windows, or closed to the tray) the engine
+        # could only be started by opening the window first
+        self.trayEngineAction = Action(FluentIcon.POWER_BUTTON, "Start engine", triggered=self._on_engine_nav_clicked)
+        menu.addAction(self.trayEngineAction)
         menu.addSeparator()
         menu.addAction(Action(FluentIcon.CLOSE, f"Exit {APP_NAME}", triggered=self.quit_app))
         self.tray.setContextMenu(menu)
@@ -346,12 +351,17 @@ class MainWindow(FluentWindow):
         self.engineNavItem.setText("Stop engine" if running else "Start engine")
         self.engineNavItem.setIcon(FluentIcon.PAUSE if running else FluentIcon.POWER_BUTTON)
         self.engineNavItem.setEnabled(data["state"] != "starting")
+        self.trayEngineAction.setText("Stop engine" if running else "Start engine")
+        self.trayEngineAction.setIcon(FluentIcon.PAUSE if running else FluentIcon.POWER_BUTTON)
+        self.trayEngineAction.setEnabled(data["state"] != "starting" and not self._path_test_busy)
         state = {"running": "live", "waiting": "waiting for your audio device"}.get(data["state"], "stopped")
         self.tray.setToolTip(f"{APP_NAME}  ·  {state}")
 
     def apply_path_test_state(self, data: dict) -> None:
+        self._path_test_busy = bool(data["running"])
         self.liveView.set_busy(bool(data["running"]))
         self.engineNavItem.setEnabled(not data["running"])
+        self.trayEngineAction.setEnabled(not data["running"])
 
     def on_path_test_finished(self, data: dict) -> None:
         if data["passed"]:
