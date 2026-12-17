@@ -346,7 +346,8 @@ class MainWindow(FluentWindow):
         self.engineNavItem.setText("Stop engine" if running else "Start engine")
         self.engineNavItem.setIcon(FluentIcon.PAUSE if running else FluentIcon.POWER_BUTTON)
         self.engineNavItem.setEnabled(data["state"] != "starting")
-        self.tray.setToolTip(f"{APP_NAME}  ·  {'live' if running else 'stopped'}")
+        state = {"running": "live", "waiting": "waiting for your audio device"}.get(data["state"], "stopped")
+        self.tray.setToolTip(f"{APP_NAME}  ·  {state}")
 
     def apply_path_test_state(self, data: dict) -> None:
         self.liveView.set_busy(bool(data["running"]))

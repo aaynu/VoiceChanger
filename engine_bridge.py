@@ -22,6 +22,7 @@ import math
 import re
 import shutil
 import threading
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -43,6 +44,10 @@ VOICE_SAVE_DELAY_MS = 1000      # slider moves are kept for the next run once th
 MONITOR_FADE_OUT_MS = 150      # Hear Myself off: the monitor stream stays open this long, so its fade-out is heard
 AUDIO_WATCHDOG_INTERVAL_MS = 1000  # how often a running engine is checked for a stream that stopped calling back
 AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one every ~5 ms): the device is gone
+# Once the device is gone the engine is started again by itself, on the same devices only (never quietly onto another
+# microphone), as soon as they are back: tried this many seconds apart, then every 30 s until it works or the player
+# starts or picks something by hand
+AUDIO_RETRY_S = (2.0, 4.0, 8.0, 15.0, 30.0)
 HOTKEY_CAPTURE_TIMEOUT_MS = 15000  # safety net: hotkeys are switched off while a new one is being picked, never for longer
 
 BLOCK_SIZES = (128, 256, 512)
@@ -194,6 +199,9 @@ class EngineBridge(QObject):
         self._hk_watchdog: Optional[QTimer] = None
         self._audio_watchdog: Optional[QTimer] = None
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
+        self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
+        self._recover_tries = 0
+        self._recover_at = 0.0  # time.monotonic() of the next try
         self._monitor_strikes = 0  # the same for the Hear Myself stream
         self._inputs: List = []
         self._outputs: List = []
@@ -539,7 +547,7 @@ class EngineBridge(QObject):
         block = self._block_size()
         rate = self._sample_rate()
         return {
-            "state": "running" if running else ("error" if error else "stopped"),
+            "state": "running" if running else ("waiting" if self._recovering else ("error" if error else "stopped")),
             "running": running,
             "text": self.engine.status_text if self.engine else "STOPPED",
             "error": error,
@@ -667,6 +675,7 @@ class EngineBridge(QObject):
         if self._path_test_running:
             self._notify("warning", "Test in progress", "Wait for the audio path test to finish.")
             return
+        self._recovering = False  # a Start by hand: no start of its own after it
         if self.engine.is_running:
             self.engine.stop_engine()
             self._remember_engine(False)
@@ -697,8 +706,13 @@ class EngineBridge(QObject):
     def _check_audio_alive(self) -> None:
         """A device unplugged (or taken over by another app) mid-session just stops calling the stream back, without
         any error: the window kept saying Live, the tray stayed quiet, and nothing reached the game. Checked once a
-        second; the engine is stopped and the player told, so Start can bring it back once the device is there."""
+        second; the engine is stopped, the player told, and the engine started again by itself once the devices are
+        back (_recover_audio). Pressing Start meant leaving a fullscreen match for the tray window, after every sleep
+        and resume of the PC, Bluetooth headset reconnect or USB replug."""
         engine = self.engine
+        if self._recovering:
+            self._recover_audio()
+            return
         self._check_monitor_alive()
         silent = engine.callback_silence_s() if engine is not None else 0.0  # 0 while stopped
         if silent < AUDIO_LOST_AFTER_S:
@@ -710,14 +724,54 @@ class EngineBridge(QObject):
             return
         self._audio_strikes = 0
         applog.get_logger().warning("The audio stream stopped calling back (%.1f s); engine stopped", silent)
-        engine.stop_engine()
+        engine.stop_engine(keep_ai_model=True)  # starting again must not reload the AI voice's model for seconds
+        self._recovering = True
+        self._recover_tries = 0
+        self._recover_at = time.monotonic() + AUDIO_RETRY_S[0]
         self.engine_state_changed.emit(self._engine_payload())
         self._notify(
             "error",
             "Your audio device stopped",
             "The microphone or the virtual cable stopped responding (unplugged, or in use by another app). "
-            "Check it, then start the audio engine again.",
+            "V-COMMS starts the audio engine again by itself as soon as they are back.",
         )
+
+    def _recover_audio(self) -> None:
+        """One try at starting the engine again after its devices stopped (see _check_audio_alive), at the times in
+        AUDIO_RETRY_S. PortAudio is restarted first: it only lists the devices it saw when it started, so a USB mic
+        plugged back in (or a device that came back after sleep) is invisible to it until then. The engine only starts
+        when the microphone and the cable it was using are both there again."""
+        engine = self.engine
+        if engine.is_running:  # started by hand meanwhile
+            self._recovering = False
+            return
+        if self._path_test_running or time.monotonic() < self._recover_at:
+            return
+        self._recover_tries += 1
+        self._recover_at = time.monotonic() + AUDIO_RETRY_S[min(self._recover_tries, len(AUDIO_RETRY_S) - 1)]
+        cfg = self.config
+        wanted = (cfg.input_device_name, cfg.output_device_name)
+        before = (self._inputs, self._outputs, dict(self._selected))
+        self._scan_devices(refresh=True)
+        if (self._label_for("input"), self._label_for("output")) != wanted:
+            if (self._inputs, self._outputs, self._selected) != before:
+                self.devices_changed.emit(self._devices_payload())  # what is plugged in now (Start uses these)
+            return
+        ok = engine.start_engine(self._selected["input"], self._selected["output"], self._selected["monitor"])
+        self._running_block_size = cfg.block_size
+        if ok:
+            self._recovering = False
+        self.devices_changed.emit(self._devices_payload())  # PortAudio's device ids can change when it restarts
+        self.engine_state_changed.emit(self._engine_payload())
+        if not ok:
+            applog.get_logger().info("Audio engine still cannot start (try %d): %s", self._recover_tries,
+                                     engine.last_error or engine.status_text)
+            return
+        applog.get_logger().info("Audio engine started again after its devices came back (try %d)", self._recover_tries)
+        mic = re.sub(r"\s*\[[^\]]*\]$", "", wanted[0]) or "your microphone"  # without its " [Windows WASAPI]"
+        self._notify("success", "Your voice is back", f"The audio engine started again on {mic}.")
+        self._check_monitor()
+        self._check_ai_model()
 
     def _check_monitor_alive(self) -> None:
         """The headphones of Hear Myself unplugged (or taken by another app): their stream stops calling back like the

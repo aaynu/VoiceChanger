@@ -366,6 +366,17 @@ def test_lite_mode_is_still_on_at_the_next_launch(isolated_home, fake_sd, qapp):
         close_window(w)
 
 
+def test_waiting_for_a_lost_device_is_shown(window):
+    """While the engine waits for its device to come back (it starts again by itself), the Live page and the tray say
+    so instead of a plain Stopped, and Start stays available for another device."""
+    payload = dict(window.bridge._engine_payload(), state="waiting", running=False)
+    window.bridge.engine_state_changed.emit(payload)
+    assert pump(lambda: window.liveView.statusPill._text == "Waiting for your device…")
+    assert window.liveView.engineButton.isEnabled() and window.liveView.engineButton.text() == "Start audio engine"
+    assert "waiting" in window.tray.toolTip()
+    assert window.engineNavItem.text() == "Start engine" and window.engineNavItem.isEnabled()
+
+
 def test_ai_note_is_current(window):
     text = window.settingsView.aiNote.text()
     assert "RVC v2" in text and "will not work" not in text

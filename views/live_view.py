@@ -374,6 +374,8 @@ class LiveView(PageBase):
             self.statusPill.set_status("Starting…", "busy")
         elif state == "error":
             self.statusPill.set_status("Couldn't start", "error")
+        elif state == "waiting":  # the device stopped: the engine starts again by itself once it is back
+            self.statusPill.set_status("Waiting for your device…", "busy")
         else:
             self.statusPill.set_status("Stopped", "idle")
 

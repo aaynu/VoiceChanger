@@ -322,7 +322,108 @@ def test_a_device_that_stops_calling_back_stops_the_engine_with_a_message(isolat
         note = b.wait("notify", where=lambda n: n["title"] == "Your audio device stopped")
         assert note["level"] == "error" and "unplugged" in note["text"]
         assert not b.obj.engine.is_running and duplex.closed
-        assert b.last("engine_state_changed")["state"] == "stopped"
+        assert b.last("engine_state_changed")["state"] == "waiting"  # for the device, to start again by itself
+    finally:
+        b.close()
+
+
+def _lose_the_device(b, fake_sd):
+    """Runs the engine until its stream stops calling back, and the watchdog (checked by hand) gives up on it."""
+    duplex = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+    duplex.run_block(np.zeros((256, duplex.kwargs["channels"][0]), np.float32))
+    time.sleep(0.25)
+    for _ in range(2):  # two silent checks in a row
+        b.call("_check_audio_alive")
+        pump(timeout=0.05)
+    note = b.wait("notify", where=lambda n: n["title"] == "Your audio device stopped")
+    assert duplex.closed and b.last("engine_state_changed")["state"] == "waiting"
+    return note
+
+
+@pytest.fixture
+def watched_by_hand(monkeypatch):
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_WATCHDOG_INTERVAL_MS", 10_000_000)  # checks by hand
+    monkeypatch.setattr(engine_bridge, "AUDIO_LOST_AFTER_S", 0.2)
+    monkeypatch.setattr(engine_bridge, "AUDIO_RETRY_S", (0.0,))  # every check tries
+
+
+def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home, fake_sd, qapp, watched_by_hand):
+    """After a device stopped (a USB mic unplugged, the PC asleep, another app holding it) the player had to leave the
+    match for the tray window and press Start. The engine starts again by itself as soon as its devices are back, and
+    only on those: never quietly on another microphone."""
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)  # the USB headset's mic
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        note = _lose_the_device(b, fake_sd)
+        assert "by itself" in note["text"]
+        fake_sd.devices[5]["max_input_channels"] = 0  # unplugged
+        streams = len(fake_sd.streams)
+        for _ in range(3):
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+        assert not b.obj.engine.is_running and len(fake_sd.streams) == streams
+        assert b.last("devices_changed")["selected"]["input"] == 0  # what is there now, for a Start by hand
+        assert b.last("engine_state_changed")["state"] == "waiting"
+        fake_sd.devices[5]["max_input_channels"] = 1  # plugged back in
+        b.call("_check_audio_alive")
+        note = b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert note["text"] == "The audio engine started again on Headset Microphone (USB Headset)."
+        assert b.obj.engine.is_running
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (5, 2)
+        assert b.last("devices_changed")["selected"]["input"] == 5
+        assert b.last("engine_state_changed")["state"] == "running"
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_the_ai_voice_model_stays_loaded_while_waiting_for_the_device(isolated_home, fake_sd, qapp, watched_by_hand,
+                                                                    onnx_models, monkeypatch):
+    """Starting again must not load the AI voice's model again: seconds of silence (HuBERT alone is ~360 MB)."""
+    b = Bridge()
+    try:
+        b.call("load_onnx_model", str(onnx_models["rvc_okada"]))
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        streamer = b.obj.engine.dsp.onnx_streamer
+        loads = []
+        monkeypatch.setattr(type(streamer), "load_model", lambda self, path: (loads.append(path), (False, "no"))[1])
+        _lose_the_device(b, fake_sd)
+        assert streamer.active
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert b.obj.engine.dsp.onnx_streamer is streamer and streamer.active and loads == []
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_a_start_by_hand_while_waiting_for_the_device_ends_the_wait(isolated_home, fake_sd, qapp, watched_by_hand):
+    b = Bridge()
+    try:
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        _lose_the_device(b, fake_sd)
+        b.call("toggle_engine")  # Start, by hand
+        b.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "running")
+        streams = len(fake_sd.streams)
+        b.call("_check_audio_alive")
+        pump(timeout=0.05)
+        assert len(fake_sd.streams) == streams  # no second start of its own
+        b.call("toggle_engine")  # and Stop: it stays stopped
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+        for _ in range(3):
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+        assert not b.obj.engine.is_running and len(fake_sd.streams) == streams
+        assert b.last("engine_state_changed")["state"] == "stopped" and b.notes("success") == []
     finally:
         b.close()
 
