@@ -350,6 +350,34 @@ def test_window_icon_handles_keep_all_64_bits(monkeypatch):
     assert all(argtypes == [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t] for _a, _r, argtypes in sent)
 
 
+def test_the_exes_icon_is_only_put_on_the_window_in_the_built_exe(monkeypatch):
+    """Run from source, the process's module is python.exe, whose icon resource 1 is Python's logo: setting it replaced
+    the V-COMMS icon Qt had given the window and its taskbar button."""
+    import val_voice_changer as vvc
+
+    sent = []
+    monkeypatch.setattr(vvc, "set_native_window_icons", sent.append)
+
+    class Window:
+        def winId(self):  # noqa: N802 (Qt's name)
+            return 0x1_2345_6789
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    assert vvc.apply_native_window_icons(Window()) is False and sent == []  # from source: Qt's icon stays
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert vvc.apply_native_window_icons(Window()) is True and sent == [0x1_2345_6789]
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert vvc.apply_native_window_icons(Window()) is False and len(sent) == 1
+
+    def broken(_hwnd):
+        raise OSError("no such resource")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(vvc, "set_native_window_icons", broken)
+    assert vvc.apply_native_window_icons(Window()) is False  # never stops the app from starting
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="on Windows these write the real Run key and open Settings")
 def test_windows_helpers_are_safe_elsewhere():
     assert wi.claim_instance() is True and wi.instance_running() is False
