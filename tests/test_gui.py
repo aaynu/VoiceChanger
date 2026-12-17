@@ -173,6 +173,39 @@ def test_model_row_text(window):
     assert live.modelRow.contentLabel.fullText() == "No model selected."
 
 
+def test_the_model_picker_opens_where_the_last_model_is(window, tmp_path, monkeypatch):
+    """Both voice-model pickers open in the folder of the model picked last. With no model (or once its folder is
+    gone) they pass no folder, so Windows opens the one last used there, not the working directory (System32 for an
+    app started with Windows)."""
+    from PyQt6.QtWidgets import QFileDialog
+
+    from views.widgets import model_folder
+
+    asked = []
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda parent, title, folder, filt: (asked.append(folder), ("", ""))[1]))
+    live, settings = window.liveView, window.settingsView
+
+    def pick():
+        asked.clear()
+        live.modelButton.click()
+        settings.modelButton.click()
+        return asked
+
+    assert pick() == ["", ""]
+    models = tmp_path / "My Models"
+    models.mkdir()
+    model = models / "voice.onnx"
+    model.write_bytes(b"")
+    live.apply_onnx({"path": str(model), "enabled": False, "message": ""})
+    settings.apply_onnx({"path": str(model), "enabled": False})
+    assert pick() == [str(models), str(models)]
+    model.unlink()
+    models.rmdir()
+    assert pick() == ["", ""]
+    assert model_folder("") == "" and model_folder("voice.onnx") == ""
+    assert model_folder(str(tmp_path / "gone" / "voice.onnx")) == ""
+
+
 def test_engine_button_and_meters(window, fake_sd):
     live = window.liveView
     live.engineButton.click()
