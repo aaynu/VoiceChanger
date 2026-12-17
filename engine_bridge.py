@@ -1205,6 +1205,11 @@ class EngineBridge(QObject):
         }.get(hk_id)
         if slot is not None:
             if slot < len(presets):
+                if self.config.enable_onnx:
+                    # The AI voice plays instead of the presets: the hotkey changed a preset nobody could hear, in a
+                    # fullscreen match where the player cannot see why. It switches to that voice now (the AI model
+                    # stays loaded, so its switch or hotkey brings it back at once).
+                    self.set_flag("enable_onnx", False)
                 self.apply_preset(presets[slot])
         elif hk_id == listener.HK_BYPASS:
             self.set_flag("bypass_effects", not self.config.bypass_effects)

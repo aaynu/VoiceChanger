@@ -1205,6 +1205,21 @@ def test_hotkey_presses_switch_presets_and_toggles(bridge):
     assert pump(lambda: not bridge.obj.config.mic_muted)
 
 
+def test_a_preset_hotkey_while_the_ai_voice_plays_switches_to_that_preset(bridge, onnx_models):
+    """With the AI voice on, the presets are bypassed: a preset hotkey changed a preset nobody could hear, in a
+    fullscreen match where the player cannot see why. It switches to that voice; the AI model stays loaded."""
+    bridge.call("load_onnx_model", str(onnx_models["rvc_okada"]))
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    second = list(eng.TACTICAL_PRESETS)[1]
+    bridge.obj._hotkey_pressed.emit(eng.Win32HotkeyListener.HK_PRESET_2)
+    bridge.wait("preset_changed", where=lambda v: v == second)
+    assert not bridge.obj.config.enable_onnx and bridge.last("flags_changed")["enable_onnx"] is False
+    assert streamer.active and bridge.obj.engine.dsp.onnx_streamer is streamer
+    bridge.call("set_flag", "enable_onnx", True)  # back at once: nothing to load
+    assert pump(lambda: bridge.obj.config.enable_onnx) and bridge.notes("warning") == []
+
+
 def test_the_ai_voice_has_a_hotkey_of_its_own(bridge, onnx_models):
     """The AI voice could only be switched in the window: trying it, or going back to a preset, meant leaving a
     fullscreen match. Its hotkey is not set until the player picks one (any default could belong to the game)."""
