@@ -382,7 +382,10 @@ class MainWindow(FluentWindow):
             dialog.set_downloading()
             worker = HuBERTDownloadWorker(parent=dialog)
             self._hubert_workers = [w for w in self._hubert_workers if w.isRunning()] + [worker]
-            dialog.cancelButton.clicked.connect(worker.cancel)
+            # Any way the dialog is dismissed cancels the download, Esc included: only the Cancel button did, so Esc
+            # hid the dialog while ~360 MB went on downloading unseen, and when it finished the model loaded and the
+            # AI voice switched itself on (in the middle of a match, perhaps) for a download the player had cancelled
+            dialog.rejected.connect(worker.cancel)
             worker.progress.connect(dialog.update_progress)
 
             def on_finished(success: bool, msg: str) -> None:

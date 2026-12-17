@@ -529,6 +529,44 @@ def test_quitting_mid_download_stops_the_download_first(window, monkeypatch):
     assert stuck.wait(5000)  # it ends on its own (and before this test hands the window to the fixture)
 
 
+def test_escape_on_the_download_dialog_cancels_the_download(window, monkeypatch):
+    """Esc closed the HuBERT dialog without cancelling the download (only the Cancel button did): ~360 MB went on
+    downloading unseen, and when it finished the model loaded and switched the AI voice on by itself."""
+    import main_window
+    from PyQt6.QtCore import QThread
+
+    class SlowWorker(QThread):
+        progress = pyqtSignal(int, float, float)
+        finished = pyqtSignal(bool, str)
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.cancelled = threading.Event()
+
+        def cancel(self):
+            self.cancelled.set()
+
+        def run(self):
+            self.cancelled.wait(10)
+
+    monkeypatch.setattr(main_window, "HuBERTDownloadWorker", SlowWorker)
+    for dismiss in ("escape", "cancel button"):
+        window.prompt_hubert_download("voice.onnx")
+        dialog = window.findChildren(main_window.HuBERTDownloadDialog)[-1]
+        assert pump(lambda: dialog.isVisible())
+        dialog.yesButton.click()
+        worker = window._hubert_workers[-1]
+        assert worker.isRunning() and not worker.cancelled.is_set()
+        if dismiss == "escape":
+            key(dialog, Qt.Key.Key_Escape)
+        else:
+            dialog.cancelButton.click()
+        assert pump(lambda: not dialog.isVisible()), dismiss
+        assert worker.cancelled.is_set(), dismiss
+        assert worker.wait(5000)
+    assert not window.bridge.config.enable_onnx
+
+
 def test_second_launch_shows_the_window(window):
     import vcomms_main
 
