@@ -632,6 +632,64 @@ def test_the_performance_switches_are_kept_for_the_next_run(isolated_home, fake_
         b.close()
 
 
+def test_the_engine_left_running_starts_again_at_the_next_launch(isolated_home, fake_sd, qapp):
+    """Start with Windows only had the hotkeys ready: the engine waited for Start in a window the player never opened
+    (the tray has no Start), so the game heard silence from the cable. An engine left running starts again at the next
+    launch; one the player stopped does not."""
+    b = Bridge()
+    try:
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    finally:
+        b.close()  # quitting, or Windows signing out, with the engine running
+    b = Bridge()
+    try:
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].started and b.notes("error") == []
+        b.call("toggle_engine")  # the player stops it
+        b.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        pump(timeout=0.3)
+        assert not b.obj.engine.is_running
+        assert [v["state"] for v in b.got["engine_state_changed"]] == ["stopped"]
+    finally:
+        b.close()
+
+
+def test_an_engine_that_cannot_start_again_at_launch_says_why_once(isolated_home, fake_sd, qapp, monkeypatch):
+    """The flag is off on disk while the start runs: a start that takes the whole process down (a driver crash) is not
+    tried again at every launch. A start that fails says why, and the next launch does not try again either."""
+    settings = appdata.qsettings()
+    settings.setValue("engine/running", True)
+    settings.sync()
+    on_disk = []
+    real_start = eng.AudioEngineManager.start_engine
+
+    def start_engine(self, *args):
+        on_disk.append(appdata.settings_path().read_text(encoding="utf-8"))  # what a crash right now would leave
+        return real_start(self, *args)
+
+    monkeypatch.setattr(eng.AudioEngineManager, "start_engine", start_engine)
+    fake_sd.fail_open = "Device unavailable"
+    b = Bridge()
+    try:
+        note = b.wait("notify", where=lambda n: n["level"] == "error")
+        assert note["title"] == "Couldn't start the audio engine" and "Device unavailable" in note["text"]
+        assert len(on_disk) == 1 and "running=false" in on_disk[0]
+    finally:
+        b.close()
+    fake_sd.fail_open = ""
+    b = Bridge()
+    try:
+        pump(timeout=0.3)
+        assert not b.obj.engine.is_running and len(on_disk) == 1
+    finally:
+        b.close()
+
+
 def test_damaged_kept_settings_are_ignored(isolated_home, fake_sd, qapp):
     """settings.ini is plain text anyone can edit: a value that is not one keeps the default, as in a profile."""
     settings = appdata.qsettings()

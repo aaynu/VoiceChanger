@@ -78,7 +78,8 @@ def _add_settings_rows(window) -> None:
     sv.appCard.add_row(
         FluentIcon.PIN,
         "Start with Windows",
-        "Starts V-COMMS in the tray when you sign in, so your hotkeys are ready before you open VALORANT.",
+        "Starts V-COMMS in the tray when you sign in, so your hotkeys and voice are ready before you open VALORANT. "
+        "The audio engine starts too if it was running when V-COMMS closed.",
         autostart,
     )
     sv.autostartSwitch = autostart

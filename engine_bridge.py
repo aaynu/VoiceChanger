@@ -91,6 +91,11 @@ REMEMBERED = (
 )
 
 
+# Whether the player left the audio engine running: the next launch starts it again (see _resume_engine). Only Start
+# and Stop change it; quitting, signing out and a device that stops responding leave it as it was.
+ENGINE_RUNNING_KEY = "engine/running"
+
+
 def _remembered_value(raw, kind):
     """A value read back from settings.ini (where everything is text) as ``kind``, or None when it is not one."""
     if isinstance(raw, kind) and not (kind is int and isinstance(raw, bool)):
@@ -261,6 +266,8 @@ class EngineBridge(QObject):
         self._publish_everything()
         self._telemetry_timer.start()
         self.ready.emit()
+        if _remembered_value(self._settings.value(ENGINE_RUNNING_KEY), bool):
+            QTimer.singleShot(0, self._resume_engine)  # once the window has everything it needs to show it
         if self._library.load_error:
             self._set_damaged_library_aside()
         if self._hk_file_unreadable:
@@ -283,6 +290,22 @@ class EngineBridge(QObject):
         if self._settings is not None:
             self._settings.sync()
         QThread.currentThread().quit()
+
+    def _resume_engine(self) -> None:
+        """The audio engine was running when V-COMMS last closed (quit, sign-out or shutdown): start it again. Start with
+        Windows only had the hotkeys ready ("before you open VALORANT"), and the tray has no Start: the game heard
+        silence from the cable until the window was opened and Start pressed. The flag is cleared on disk before the
+        start, so a start that takes the whole process down is not tried again at every launch."""
+        if self.engine is None or self.engine.is_running or self._path_test_running:
+            return
+        self._remember_engine(False)
+        self._settings.sync()
+        applog.get_logger().info("Starting the audio engine: it was running when V-COMMS last closed")
+        self.toggle_engine()
+
+    def _remember_engine(self, running: bool) -> None:
+        if self._settings is not None:
+            self._settings.setValue(ENGINE_RUNNING_KEY, bool(running))
 
     def _restore_remembered(self) -> None:
         """The settings kept from the last run (see REMEMBERED), each checked like a profile's value: a damaged or
@@ -604,6 +627,7 @@ class EngineBridge(QObject):
             return
         if self.engine.is_running:
             self.engine.stop_engine()
+            self._remember_engine(False)
             applog.get_logger().info("Audio engine stopped")
             self.engine_state_changed.emit(self._engine_payload())
             return
@@ -618,6 +642,7 @@ class EngineBridge(QObject):
         ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
         self._running_block_size = self.config.block_size  # the buffer size only changes at the next start
         self.engine_state_changed.emit(self._engine_payload())
+        self._remember_engine(ok)
         if not ok:
             applog.get_logger().warning("Audio engine could not start: %s", self.engine.last_error or self.engine.status_text)
             self._notify("error", "Couldn't start the audio engine", self.engine.last_error or self.engine.status_text)
