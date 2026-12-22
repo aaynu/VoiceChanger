@@ -72,6 +72,48 @@ def test_the_app_never_imports_onnxruntime(onnx_models):
     assert done.stdout.strip() == "fine", done.stderr
 
 
+@pytest.mark.parametrize("gpu", [False, True])
+def test_a_model_on_the_cpu_gets_more_than_the_apps_few_cores(onnx_models, gpu):
+    """Without a usable graphics card a real voice took 309 ms per 160 ms of speech on the four efficiency cores the app
+    keeps to, and 105 with six threads on any core. With one, the AI process stays on those cores: they are enough."""
+    code = f"""
+        import ctypes, os, sys, threading
+        from multiprocessing import Pipe
+        sys.path.insert(0, {str(ROOT)!r})
+        import ai_host, onnxruntime, engine
+        if sys.platform == "win32":
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32"); k.GetCurrentProcess.restype = wintypes.HANDLE
+            k.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+            assert k.SetProcessAffinityMask(k.GetCurrentProcess(), 1)
+        opened = []
+        class OnProvider:
+            def __init__(self, session): self.session = session
+            def __getattr__(self, name): return getattr(self.session, name)
+            def get_providers(self): return [{"DmlExecutionProvider" if gpu else "CPUExecutionProvider"!r}]
+        class Runtime:
+            def __getattr__(self, name): return getattr(onnxruntime, name)
+            def get_available_providers(self): return ["CPUExecutionProvider"]
+            def InferenceSession(self, path, sess_options, providers):
+                opened.append(sess_options.intra_op_num_threads)
+                return OnProvider(onnxruntime.InferenceSession(path, sess_options=sess_options, providers=providers))
+        ours, theirs = Pipe()
+        threading.Thread(target=ai_host.serve, args=(theirs, Runtime()), daemon=True).start()
+        for key, path in enumerate(({str(onnx_models["rvc_okada"])!r}, {str(onnx_models["hubert"])!r})):
+            ours.send(("open", key, path, 1, None))
+            ok, answer = ours.recv()
+            assert ok, answer
+        print(opened, engine.allowed_cpu_count(), os.cpu_count())
+    """
+    done = subprocess.run([sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=120)
+    opened, allowed, cpus = done.stdout.strip().rsplit(" ", 2) if done.stdout else ("", 0, done.stderr)
+    threads = min(6, max(2, int(cpus) // 2))
+    if gpu:
+        assert opened == "[1, 1]" and (int(allowed) == 1 or sys.platform != "win32")
+    else:  # the first one is opened a second time, with more threads
+        assert opened == f"[1, {threads}, {threads}]" and allowed == cpus
+
+
 def test_loading_and_dropping_a_model_leaves_the_playing_one_alone(onnx_models):
     """In one process, a second DirectML model loading beside the playing one, or a candidate released after it failed,
     crashed V-COMMS (an access violation inside onnxruntime, every time on an RTX 5060)."""

@@ -107,6 +107,26 @@ def open_session(rt, path: str, threads: int, fixed: Optional[Dict[str, int]] = 
     return rt.InferenceSession(path, sess_options=session_options(rt, threads), providers=providers)
 
 
+def use_every_cpu() -> int:
+    """Lets this process run on every CPU of the PC (it starts on the few cores the app keeps to) and returns how many
+    threads a model that runs on the CPU gets: half of them, 2 to 6, so that the game keeps the rest."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        masks = ctypes.c_size_t(), ctypes.c_size_t()
+        kernel32.GetProcessAffinityMask.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)
+        ]
+        kernel32.SetProcessAffinityMask.argtypes = [wintypes.HANDLE, ctypes.c_size_t]
+        me = kernel32.GetCurrentProcess()
+        if kernel32.GetProcessAffinityMask(me, ctypes.byref(masks[0]), ctypes.byref(masks[1])) and masks[1].value:
+            kernel32.SetProcessAffinityMask(me, masks[1].value)
+    return min(6, max(2, (os.cpu_count() or 4) // 2))
+
+
 def describe_nodes(args) -> List[tuple]:
     """Plain tuples (a Node made in the other process, where this module is __main__, would not unpickle here)."""
     return [(a.name, a.type, list(a.shape or [])) for a in args]
@@ -327,6 +347,7 @@ def _quiet_crashes() -> None:
 def serve(conn, rt) -> None:
     """Answers requests until the app closes its end of the pipe."""
     sessions: dict = {}
+    cpu_threads = 0  # not 0: the models run on the CPU, with this many threads
     while True:
         try:
             request = conn.recv()
@@ -339,7 +360,15 @@ def serve(conn, rt) -> None:
                 answer = sessions[key].run(output_names, feed)
             elif kind == "open":
                 key, path, threads, fixed = args
-                session = sessions[key] = open_session(rt, path, threads, fixed)
+                session = open_session(rt, path, cpu_threads or threads, fixed)
+                if not cpu_threads and session.get_providers()[0] == "CPUExecutionProvider":
+                    # No usable graphics card. The few efficiency cores that are plenty for the voice and for feeding a
+                    # GPU took 309 ms to convert 160 ms of speech on an i5-14400F: the AI voice was mostly gaps. With
+                    # six threads anywhere on the CPU it takes 105. (Threads belong to a session: it is opened again.)
+                    cpu_threads = use_every_cpu()
+                    session = None
+                    session = open_session(rt, path, cpu_threads, fixed)
+                sessions[key] = session
                 answer = {
                     "inputs": describe_nodes(session.get_inputs()),
                     "outputs": describe_nodes(session.get_outputs()),
