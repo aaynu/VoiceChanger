@@ -383,6 +383,35 @@ def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home
         b.close()
 
 
+def test_the_other_of_two_same_microphones_is_not_taken_for_the_unplugged_one(isolated_home, fake_sd, qapp, watched_by_hand):
+    """Two USB sound chips with the same name, a webcam and the headset: with the headset unplugged, its name without the
+    number is the webcam's, and the voice went out on that one, for good."""
+    fake_sd.devices[0]["name"] = "Microphone (USB Audio Device)"
+    fake_sd.devices[5]["name"] = "Microphone (2- USB Audio Device)"
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        _lose_the_device(b, fake_sd)
+        fake_sd.devices[5]["max_input_channels"] = 0  # unplugged
+        b.call("_check_audio_alive")
+        b.wait("devices_changed", where=lambda v: v["selected"]["input"] != 5)
+        assert not b.obj.engine.is_running and b.last("engine_state_changed")["state"] == "waiting"
+    finally:
+        b.close()
+    b = Bridge()  # and at the next launch, with only the webcam there
+    try:
+        b.wait("notify", where=lambda n: n["title"] == "Waiting for your audio device")
+        assert not b.obj.engine.is_running
+        fake_sd.devices[5]["max_input_channels"] = 1
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (5, 2)
+    finally:
+        b.close()
+
+
 @pytest.mark.parametrize("role, picked, start", [("input", 5, 0), ("output", 4, 2)])
 def test_a_device_that_does_not_open_leaves_the_old_one_running(bridge, fake_sd, role, picked, start):
     """Picking a device another program holds while the engine runs: the engine stayed stopped, and the game heard

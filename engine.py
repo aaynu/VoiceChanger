@@ -35,7 +35,7 @@ import time
 import tracemalloc
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Callable, Collection, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 import ai_host
 import applog
@@ -4518,13 +4518,14 @@ def save_profile(config: AppConfig, path: Path) -> None:
         raise
 
 
-def _find_device(saved: str, entries: List[Tuple[int, str]]) -> Optional[int]:
+def _find_device(saved: str, entries: List[Tuple[int, str]], twins: Collection[str] = ()) -> Optional[int]:
     """Position of a saved device: its exact label first, then the first label that contains it; None when it is gone.
     (Containment alone would take "USB Headset" for a saved "Headset".)
 
     Last, the same device under Windows' other name for it: plugged into another USB port, "Microphone (HyperX Cloud
     III)" is listed as "Microphone (2- HyperX Cloud III)". That was a different device here: V-COMMS went to another
-    microphone, or waited for the old name to come back for as long as the headset stayed in that port."""
+    microphone, or waited for the old name to come back for as long as the headset stayed in that port. Not for a name in
+    ``twins`` (see twin_devices): with two such devices the other one is another microphone, not the same one moved."""
     if not saved:
         return None
     for i, (_, label) in enumerate(entries):
@@ -4534,11 +4535,20 @@ def _find_device(saved: str, entries: List[Tuple[int, str]]) -> Optional[int]:
     if contained is not None:
         return contained
     wanted = _without_port_number(saved)
+    if wanted in twins:
+        return None
     return next((i for i, (_, label) in enumerate(entries) if _without_port_number(label) == wanted), None)
 
 
 def _without_port_number(label: str) -> str:
     return re.sub(r"\(\d+- ", "(", label)
+
+
+def twin_devices(entries: List[Tuple[int, str]]) -> Set[str]:
+    """The names, without the port's number, of devices that are listed twice: two of the same model, or two USB sound
+    chips that both call themselves "USB Audio Device"."""
+    names = [_without_port_number(label) for _, label in entries]
+    return {name for name in names if names.count(name) > 1}
 
 
 def _default_position(device_id: Optional[int], entries: List[Tuple[int, str]]) -> Optional[int]:
@@ -4554,6 +4564,7 @@ def pick_device_targets(
     outputs: List[Tuple[int, str]],
     default_input: Optional[int] = None,
     default_output: Optional[int] = None,
+    twins: Collection[str] = (),
 ) -> Tuple[int, int, int]:
     """
     Which entries (positions in ``inputs`` / ``outputs``, not device ids) to preselect for mic, cable and monitor.
@@ -4567,18 +4578,18 @@ def pick_device_targets(
     players make it the default; taking it as the mic would feed the engine its own output (a feedback loop straight
     into the game's voice chat).
     """
-    in_target = _find_device(config.input_device_name, inputs)
+    in_target = _find_device(config.input_device_name, inputs, twins)
     if in_target is None:
         in_target = _default_position(default_input, inputs)
     if in_target is None:
         in_target = next((i for i, (_, label) in enumerate(inputs) if "CABLE" not in label.upper()), 0)
 
     cable_idx = next((i for i, (_, label) in enumerate(outputs) if "CABLE INPUT" in label.upper()), None)
-    out_target = _find_device(config.output_device_name, outputs)
+    out_target = _find_device(config.output_device_name, outputs, twins)
     if out_target is None:
         out_target = cable_idx if cable_idx is not None else 0
 
-    mon_target = _find_device(config.monitor_device_name, outputs)
+    mon_target = _find_device(config.monitor_device_name, outputs, twins)
     if mon_target is None:
         default_mon = _default_position(default_output, outputs)
         if default_mon is not None and default_mon != out_target:

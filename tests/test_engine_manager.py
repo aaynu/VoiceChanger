@@ -199,6 +199,11 @@ def test_a_headset_in_another_usb_port_is_the_same_headset(seed):
     assert eng._find_device(saved, list(enumerate(others))) is None  # another device is never taken for it
     config = eng.AppConfig(input_device_name=saved)
     assert entries[eng.pick_device_targets(config, entries, LABELS_OUT)[0]][1] == now
+    # two of the same model were connected at the same time: the one left is the other one, not this one moved
+    assert eng.twin_devices(entries) == set()
+    twins = eng.twin_devices(both)
+    assert twins == {f"Microphone ({model}) [Windows WASAPI]"}
+    assert eng._find_device(saved, entries, twins) is None and both[eng._find_device(saved, both, twins)][1] == saved
 
 
 def test_start_opens_the_right_stream(fake_sd):

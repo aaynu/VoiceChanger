@@ -114,6 +114,9 @@ ENGINE_RUNNING_KEY = "engine/running"
 # _resume_ai_voice). Not restored into the config directly: the AI voice without its model is silence.
 AI_VOICE_KEY = "ai/enabled"
 
+# The devices that have been connected twice (see engine.twin_devices), as a JSON list
+TWINS_KEY = "devices/twins"
+
 
 def _remembered_value(raw, kind):
     """A value read back from settings.ini (where everything is text) as ``kind``, or None when it is not one."""
@@ -250,6 +253,7 @@ class EngineBridge(QObject):
         self._flush_timer: Optional[QTimer] = None
         self._telemetry_timer: Optional[QTimer] = None
         self._callback_errors_logged = 0  # muted-block count already written to the log
+        self._twins: set = set()  # names more than one device had at the same time (see engine.twin_devices)
         self._settings = None  # settings.ini (made on the bridge thread): what is remembered between runs
         self._voice_restored = False  # the voice came from settings.ini (it wins over the startup profile's)
         self._voice_timer: Optional[QTimer] = None
@@ -395,7 +399,7 @@ class EngineBridge(QObject):
         default one, which is never missing)."""
         cfg = self.config
         return [name for name, entries in ((cfg.input_device_name, self._inputs), (cfg.output_device_name, self._outputs))
-                if name and eng._find_device(name, entries) is None]
+                if name and eng._find_device(name, entries, self._twins) is None]
 
     def _wait_for_devices(self) -> None:
         """Starts waiting for the devices: the watchdog tries to start the engine at the times in AUDIO_RETRY_S."""
@@ -413,6 +417,10 @@ class EngineBridge(QObject):
         hand-edited settings.ini can only fall back to what is set already."""
         settings = self._settings
         cfg = self.config
+        try:
+            self._twins.update(str(name) for name in json.loads(_remembered_value(settings.value(TWINS_KEY), str) or "[]"))
+        except (ValueError, TypeError):
+            pass
         for key, name, kind in REMEMBERED:
             if not settings.contains(key):
                 continue
@@ -688,7 +696,13 @@ class EngineBridge(QObject):
                     pass
         self._inputs, self._outputs = eng.AudioEngineManager.list_audio_devices()
         default_in, default_out = eng.AudioEngineManager.default_devices()  # what Windows' Sound settings name
-        in_t, out_t, mon_t = eng.pick_device_targets(self.config, self._inputs, self._outputs, default_in, default_out)
+        twins = eng.twin_devices(self._inputs) | eng.twin_devices(self._outputs)
+        if not twins <= self._twins:  # kept for good: one of them may be unplugged the next time
+            self._twins |= twins
+            if self._settings is not None:
+                self._settings.setValue(TWINS_KEY, json.dumps(sorted(self._twins)))
+        in_t, out_t, mon_t = eng.pick_device_targets(self.config, self._inputs, self._outputs, default_in, default_out,
+                                                     self._twins)
         self._selected["input"] = self._inputs[in_t][0] if self._inputs else None
         self._selected["output"] = self._outputs[out_t][0] if self._outputs else None
         self._selected["monitor"] = self._outputs[mon_t][0] if self._outputs else None
