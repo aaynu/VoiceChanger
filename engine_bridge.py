@@ -744,6 +744,8 @@ class EngineBridge(QObject):
         picked the old device again and pressed Start."""
         error = self.engine.last_error or self.engine.status_text
         tried = _short_device_name(self._label_for(role))
+        if not self.engine.failed_device:  # (else the error starts with its name)
+            error = f"{tried}: {error}"
         applog.get_logger().warning("Switching the %s to %s failed: %s", role, tried, error)
         ok = False
         if before is not None and before != self._selected[role]:
@@ -753,7 +755,7 @@ class EngineBridge(QObject):
             ok = self.engine.start_engine(self._selected["input"], self._selected["output"], self._selected["monitor"])
             self.devices_changed.emit(self._devices_payload())
         kept = f" V-COMMS goes on with {_short_device_name(self._label_for(role))}." if ok else ""
-        self._notify("error", "Couldn't switch audio device", f"{tried}: {error}{kept}")
+        self._notify("error", "Couldn't switch audio device", f"{error}{kept}")
         return ok
 
     @pyqtSlot(int)

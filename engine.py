@@ -3276,6 +3276,7 @@ class AudioEngineManager:
         self.on_status = on_status  # called synchronously by start/stop_engine, on the caller's thread
         self.status_text = "STOPPED"
         self.last_error = ""
+        self.failed_device = ""  # the device last_error is about, when only one of them did not open
         self.dsp = RealTimeDSPChain(config.sample_rate)
         self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=self.MONITOR_MAX_LAG)
         self._stream_block_size: int = int(config.block_size)  # the block size the running streams were opened with
@@ -3683,6 +3684,7 @@ class AudioEngineManager:
 
     def start_engine(self, in_idx: int, out_idx: int, mon_idx: Optional[int]) -> bool:
         self.last_error = ""
+        self.failed_device = ""
         if not SOUNDDEVICE_AVAILABLE:
             self.last_error = "sounddevice library not installed."
             self._set_status("ERROR: sounddevice library not installed.")
@@ -3769,10 +3771,34 @@ class AudioEngineManager:
 
             return True
         except Exception as exc:
+            opening = self.primary_stream is None
             self.stop_engine()
             self.last_error = describe_audio_error(exc)
+            self.failed_device = self._device_that_fails(in_idx, out_idx) if opening else ""
+            if self.failed_device:
+                self.last_error = f"{self.failed_device}: {self.last_error}"
             self._set_status(f"Audio Stream Error: {exc}")
             return False
+
+    def _device_that_fails(self, in_idx: int, out_idx: int) -> str:
+        """The name of the one device that does not open by itself, when both together did not; "" if that cannot be
+        told (neither opens, or both do now)."""
+        failing = []
+        for idx, kind, stream in ((in_idx, "max_input_channels", sd.InputStream), (out_idx, "max_output_channels", sd.OutputStream)):
+            try:
+                info = sd.query_devices(idx)
+                stream(
+                    samplerate=self.config.sample_rate,
+                    blocksize=self.config.block_size,
+                    device=idx,
+                    channels=min(2, max(1, info[kind])),
+                    dtype="float32",
+                    extra_settings=wasapi_shared_settings(idx),
+                    callback=lambda *_: None,
+                ).close()
+            except Exception as exc:
+                failing.append(str(info["name"]) if "opening" in str(exc) else "")
+        return failing[0] if len(failing) == 1 else ""
 
     def start_monitor(self, mon_idx: Optional[int]) -> bool:
         self.stop_monitor()
@@ -3904,9 +3930,26 @@ AUDIO_ERROR_HINTS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+def _wasapi_error(raw: str) -> str:
+    """The WASAPI error behind a stream that did not open. PortAudio turns "in use by another program" into "Invalid
+    device" (-9996), and sounddevice only asks for the cause when the error is -9999: V-COMMS told the player that a
+    device another program held was no longer there, and to press Rescan."""
+    if "opening" not in raw or "AUDCLNT" in raw:
+        return ""
+    try:
+        info = sd._lib.Pa_GetLastHostErrorInfo()
+        text = sd._ffi.string(info.errorText).decode(errors="replace") if info.errorText else ""
+    except Exception:  # not Windows, or another sounddevice version
+        return ""
+    return text if text.startswith("AUDCLNT") else ""
+
+
 def describe_audio_error(exc) -> str:
     """An audio error in the player's words, with PortAudio's own text in brackets (for a problem report)."""
     raw = str(exc).strip() or type(exc).__name__
+    cause = _wasapi_error(raw)
+    if cause:
+        raw = f"{raw}, {cause}"
     hint = next((text for key, text in AUDIO_ERROR_HINTS if key in raw), "")
     return f"{hint} ({raw})" if hint else raw
 

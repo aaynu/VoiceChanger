@@ -102,6 +102,29 @@ def test_audio_errors_are_explained_in_plain_words(fake_sd):
     manager = eng.AudioEngineManager(eng.AppConfig())
     assert manager.start_engine(MIC, CABLE_IN, None) is False
     assert manager.last_error.startswith("The device is busy") and busy in manager.last_error
+    assert manager.failed_device == ""  # neither opened: it cannot be told which one it is
+
+
+@pytest.mark.parametrize("held", [MIC, CABLE_IN])
+def test_a_device_another_program_holds_is_named(fake_sd, held):
+    """Measured on Windows 11: PortAudio calls a device held in exclusive mode an "Invalid device", and V-COMMS said it
+    was no longer there and to press Rescan. The reason is known, and which of the two devices it is."""
+    manager = eng.AudioEngineManager(eng.AppConfig())
+    fake_sd.busy = {held}
+    assert manager.start_engine(MIC, CABLE_IN, None) is False
+    name = fake_sd.devices[held]["name"]
+    assert manager.failed_device == name
+    assert manager.last_error.startswith(f"{name}: Another program is using this device on its own (exclusive mode)")
+    assert "[PaErrorCode -9996], AUDCLNT_E_DEVICE_IN_USE" in manager.last_error  # both, for a problem report
+    assert all(s.closed for s in fake_sd.streams)  # the ones opened to find out
+    fake_sd.busy = {MIC, CABLE_IN}
+    assert manager.start_engine(MIC, CABLE_IN, None) is False
+    assert manager.failed_device == "" and manager.last_error.startswith("Another program")
+    fake_sd.busy = set()
+    assert manager.start_engine(MIC, CABLE_IN, None) and manager.last_error == manager.failed_device == ""
+    manager.stop_engine()
+    # the reason of an earlier failure is not used for an error that is not about opening a stream
+    assert eng.describe_audio_error(RuntimeError("Error querying device 7 [PaErrorCode -9996]")).startswith("That device")
 
 
 @pytest.mark.parametrize("seed", SEEDS)

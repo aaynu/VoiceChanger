@@ -393,7 +393,7 @@ def test_a_device_that_does_not_open_leaves_the_old_one_running(bridge, fake_sd,
     bridge.call("select_device", role, picked)
     note = bridge.wait("notify", where=lambda n: n["title"] == "Couldn't switch audio device")
     now, tried = bridge.obj._label_for(role), fake_sd.devices[picked]["name"]
-    assert note["text"].startswith(f"{tried}: ") and "-9985" in note["text"]
+    assert note["text"].startswith(f"{tried}: Another program is using this device") and "-9996" in note["text"]
     assert note["text"].endswith(f"V-COMMS goes on with {fake_sd.devices[start]['name']}.")
     engine = bridge.obj.engine
     assert engine.is_running and engine.primary_stream.started

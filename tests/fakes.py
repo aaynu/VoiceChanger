@@ -39,7 +39,9 @@ class FakeStream:
             raise RuntimeError(sd.fail_open)
         device = kwargs["device"]
         if sd.busy & set(device if isinstance(device, tuple) else (device,)):
-            raise RuntimeError("Error opening Stream: Device unavailable [PaErrorCode -9985]")
+            # what the real one says: the reason only in Pa_GetLastHostErrorInfo
+            sd._lib.host_error = b"AUDCLNT_E_DEVICE_IN_USE"
+            raise RuntimeError("Error opening Stream: Invalid device [PaErrorCode -9996]")
         self.sd, self.kind, self.kwargs = sd, kind, kwargs
         self.callback: Callable = kwargs["callback"]
         self.started = self.closed = False
@@ -71,9 +73,15 @@ class FakeStream:
 
 class FakeSoundDevice:
     WasapiSettings = WasapiSettings
-    _lib = SimpleNamespace(paWinWasapiThreadPriority=16, eThreadPriorityProAudio=6)
+    _ffi = SimpleNamespace(string=lambda text: text)
 
     def __init__(self):
+        self._lib = SimpleNamespace(
+            paWinWasapiThreadPriority=16,
+            eThreadPriorityProAudio=6,
+            host_error=b"WdmSyncIoctl: DeviceIoControl GLE = 0x00000490",  # left over from loading PortAudio
+            Pa_GetLastHostErrorInfo=lambda: SimpleNamespace(errorText=self._lib.host_error),
+        )
         self.devices = [dict(d) for d in DEVICES]
         self.hostapis = [dict(h) for h in HOSTAPIS]
         self.streams: List[FakeStream] = []
@@ -95,6 +103,9 @@ class FakeSoundDevice:
 
     def Stream(self, **kwargs):  # noqa: N802 (sounddevice's names)
         return FakeStream(self, "duplex", **kwargs)
+
+    def InputStream(self, **kwargs):  # noqa: N802
+        return FakeStream(self, "input", **kwargs)
 
     def OutputStream(self, **kwargs):  # noqa: N802
         return FakeStream(self, "output", **kwargs)
