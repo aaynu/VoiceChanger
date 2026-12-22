@@ -610,3 +610,40 @@ def test_ai_pitch_track_has_no_fixed_rate_vibrato():
         k = int(np.argmin(np.abs(freqs - rate)))
         assert power[k - 1 : k + 2].max() < 12.0 * np.median(power[(freqs > 0.5) & (freqs < 10.0)])
 
+
+def tone_spectrum(y):
+    """dB of each 1/len bin of ``y``, relative to a full-scale sine."""
+    w = np.hanning(len(y))
+    return 20.0 * np.log10(np.abs(np.fft.rfft(y * w)) / (w.sum() / 2.0) + 1e-9)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_voices_trained_at_32_or_40_khz_keep_their_treble(seed):
+    """Linear interpolation to 48 kHz took 3.5 dB off a 40 kHz voice at 15 kHz and mirrored its treble: an "s" at
+    10 kHz came with a second one at 18 kHz, 18 dB under it."""
+    rnd = np.random.default_rng(seed)
+    rate = (32000, 40000, 44100)[seed % 3]
+    freq = float(rnd.uniform(3000.0, 0.40 * rate))
+    n, length = int(round(rate * 0.26)), 12480  # the generator's 26 frames
+    x = np.sin(2.0 * np.pi * freq * np.arange(n) / rate + rnd.uniform(0, 6)).astype(np.float32)
+    y = eng.ONNXVoiceStreamer._to_engine_rate(x, length)
+    assert len(y) == length and y.dtype == np.float32
+    levels = tone_spectrum(y[960:-960])
+    k = int(round(freq * (length - 1920) / 48000.0))
+    assert levels[k - 2 : k + 3].max() > -2.0  # (the window's bins cost up to 1.4 dB)
+    levels[k - 8 : k + 9] = -200.0
+    assert levels.max() < -45.0, "the voice's treble came back mirrored"
+    at = np.arange(2000, 4000)  # and in time with the input: sample k of the output is sample k * rate / 48000 of it
+    phase = np.angle(np.sum(y[at] * np.exp(-2j * np.pi * freq * at / 48000.0)))
+    at = np.arange(int(2000 * rate / 48000), int(4000 * rate / 48000))
+    was = np.angle(np.sum(x[at] * np.exp(-2j * np.pi * freq * at / rate)))
+    assert abs(np.angle(np.exp(1j * (phase - was)))) < 0.1
+
+
+def test_the_engines_own_rate_and_odd_lengths_are_left_alone():
+    x = np.random.default_rng(1).standard_normal(12480).astype(np.float32)
+    assert eng.ONNXVoiceStreamer._to_engine_rate(x, 12480) is x
+    for n in (10399, 10401, 8300, 5000, 1):  # a few samples short or long, or a rate no voice has
+        y = eng.ONNXVoiceStreamer._to_engine_rate(x[:n], 12480)
+        assert len(y) == 12480 and np.isfinite(y).all() and y.dtype == np.float32
+    assert len(eng.ONNXVoiceStreamer._to_engine_rate(x[:0], 12480)) == 0

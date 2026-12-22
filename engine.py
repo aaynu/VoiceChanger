@@ -1501,6 +1501,9 @@ RVC_INPUT_KINDS = {
 }
 
 
+RVC_OUTPUT_RATES = (32000, 40000, 44100, 48000)  # what voice models are trained at
+
+
 class ONNXVoiceStreamer:
     """
     Hardware-Accelerated ONNX Runtime Wrapper (NVIDIA CUDA / TensorRT / DirectML / CPU)
@@ -2162,22 +2165,29 @@ class ONNXVoiceStreamer:
 
         if use_ctx and total_frames == self.TOTAL_FRAMES_100HZ and len(synth_full) > 0:
             expected_full = int(round(total_chunk * (total_frames / float(self.CHUNK_FRAMES_100HZ))))
-            if len(synth_full) != expected_full:
-                synth_full = np.interp(
-                    np.linspace(0, len(synth_full), expected_full, endpoint=False),
-                    np.arange(len(synth_full)),
-                    synth_full,
-                ).astype(np.float32)
-            return self._phase_locked_splice(synth_full, prev_tail)
+            return self._phase_locked_splice(self._to_engine_rate(synth_full, expected_full), prev_tail)
+        return self._to_engine_rate(synth_full, total_chunk)
 
-        synth = synth_full
-        if len(synth) != total_chunk and len(synth) > 0:
-            synth = np.interp(
-                np.linspace(0, len(synth), total_chunk, endpoint=False),
-                np.arange(len(synth)),
-                synth,
-            ).astype(np.float32)
-        return synth
+    @staticmethod
+    def _to_engine_rate(synth: np.ndarray, length: int) -> np.ndarray:
+        """
+        The generator's output as ``length`` samples at 48 kHz. RVC voices are trained at 32, 40 (most of them) or 48 kHz.
+        Straight lines between the samples of a 40 kHz voice dulled it (3.5 dB down at 15 kHz) and mirrored its
+        treble back above it: an "s" at 10 kHz came with a second one at 18 kHz, 18 dB under it (13 dB for 32 kHz
+        voices). A proper (polyphase) filter does neither, in 0.25 ms.
+        """
+        n = len(synth)
+        if n == length or n == 0:
+            return synth
+        measured = n * 48000.0 / length
+        rate = min(RVC_OUTPUT_RATES, key=lambda r: abs(r - measured))
+        if abs(rate - measured) > 0.01 * rate:  # not a rate voices have: stretched to fit, as well as lines can
+            return np.interp(np.linspace(0, n, length, endpoint=False), np.arange(n), synth).astype(np.float32)
+        divisor = math.gcd(48000, rate)
+        out = signal.resample_poly(synth, 48000 // divisor, rate // divisor, padtype="line").astype(np.float32)
+        if len(out) < length:  # a frame the generator left a few samples short
+            out = np.concatenate([out, np.full(length - len(out), out[-1], dtype=np.float32)])
+        return out[:length]
 
     def _rvc_feed(self, feats: np.ndarray, pitch: np.ndarray, nsff0: np.ndarray) -> Dict[str, np.ndarray]:
         frames = feats.shape[1]
