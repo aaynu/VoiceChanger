@@ -1628,6 +1628,7 @@ class ONNXVoiceStreamer:
         self._resume_write_pos: int = 0
         self._feed_generation: int = 0
         self.convert_ms: float = 0.0  # how long the worker took for its last chunk (model + post-processing)
+        self.fell_behind = 0  # times speech was skipped because the conversions could not keep up with it
         self._convert_peak_ms: float = 0.0  # the slowest recent conversion (decays; see _update_preroll)
         self._update_preroll(0.0)
 
@@ -2010,6 +2011,7 @@ class ONNXVoiceStreamer:
             # Real-Time Bound: If input accumulated a large backlog, skip older samples
             if avail > hop * 4:
                 self._in_ring.skip_to_latest(total_chunk + hop)
+                self.fell_behind += 1
                 prev_tail = None
                 self._reset_stream_state()
 
@@ -2106,6 +2108,15 @@ class ONNXVoiceStreamer:
                 self.error_count += 1
                 self._failed_in_a_row += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
+
+    def too_slow(self) -> str:
+        """Why the AI voice has gaps, or "" while it keeps up (or only fell behind once or twice: the PC woke from sleep,
+        a game loaded a map)."""
+        slow, hop_ms = self.convert_ms, self.HOP_SAMPLES * 1000.0 / self.sr
+        if not self.active or self.fell_behind < 3 or slow <= hop_ms:
+            return ""
+        on = "processor" if self.session.get_providers()[0] == "CPUExecutionProvider" else "graphics card"
+        return f"Every {hop_ms:.0f} ms of speech takes this PC's {on} {slow:.0f} ms to convert"
 
     def broken(self) -> str:
         """Why the loaded model does not work any more ("" while it does): its process ended (a crash in the GPU
@@ -2472,6 +2483,7 @@ class ONNXVoiceStreamer:
     def unload(self) -> None:
         """Forgets the model (and frees its memory). Stops the background worker thread."""
         self.active = False
+        self.fell_behind = 0
         self.convert_ms = 0.0
         self._convert_peak_ms = 0.0
         self._stop_worker()

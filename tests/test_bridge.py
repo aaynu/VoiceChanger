@@ -1463,6 +1463,29 @@ def test_an_ai_voice_whose_process_dies_comes_back_by_itself(bridge, onnx_models
     assert bridge.obj.engine.dsp.onnx_streamer._host.alive
 
 
+def test_an_ai_voice_too_slow_for_the_pc_is_explained(bridge, onnx_models):
+    """Speech that cannot be converted as fast as it is spoken is dropped: half words, and nothing said why."""
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    bridge.call("load_onnx_model", str(onnx_models["rvc_okada"]))
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    streamer.fell_behind, streamer.convert_ms = 5, 40.0  # it fell behind now and then (a game loading), but is quick
+    bridge.call("_check_audio_alive")
+    streamer.fell_behind, streamer.convert_ms = 1, 310.0  # one slow moment
+    bridge.call("_check_audio_alive")
+    pump(timeout=0.05)
+    assert bridge.notes("warning") == []
+    for _ in range(3):
+        streamer.fell_behind, streamer.convert_ms = 3, 310.0
+        bridge.call("_check_audio_alive")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "The AI voice has gaps")
+    pump(timeout=0.05)
+    assert len(bridge.notes("warning")) == 1  # once
+    assert "160 ms" in note["text"] and "310 ms" in note["text"] and "preset voice" in note["text"]
+    assert bridge.obj.config.enable_onnx and streamer.active  # the player's choice
+
+
 def test_an_ai_voice_that_died_while_switched_off_loads_again_when_switched_on(bridge, onnx_models):
     model = str(onnx_models["rvc_okada"])
     bridge.call("load_onnx_model", model)

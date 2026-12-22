@@ -294,6 +294,44 @@ def test_a_pinned_process_counts_its_own_cores():
     assert out.stdout.strip() == "1", out.stderr
 
 
+def test_speech_skipped_because_the_pc_is_too_slow_is_counted(onnx_models):
+    """The oldest speech is dropped when conversions cannot keep up; nothing showed that it happened."""
+    s = eng.ONNXVoiceStreamer(48000)
+    assert s.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        real, slow = s._convert, [0.2]
+
+        def convert(*args, **kwargs):
+            time.sleep(slow[0])
+            return real(*args, **kwargs)
+
+        s._convert = convert
+        t = np.arange(s.HOP_SAMPLES * 6) / 48000.0
+        voice = (0.2 * signal.sawtooth(2 * np.pi * 150 * t)).astype(np.float32)
+        assert s.too_slow() == ""
+        for times in (1, 2, 3):
+            s._in_ring.write(voice)  # one second of speech at once
+            deadline = time.monotonic() + 10
+            while s.fell_behind < times and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert s.fell_behind == times
+            if times < 3:
+                assert s.too_slow() == ""  # once or twice is nothing: a game loaded a map
+        deadline = time.monotonic() + 10
+        while not s.too_slow() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert "160 ms of speech" in s.too_slow() and s.convert_ms > 200
+        slow[0] = 0.0
+        deadline = time.monotonic() + 10
+        while s.too_slow() and time.monotonic() < deadline:  # the moment it keeps up again, it is not too slow
+            s._in_ring.write(voice[: s.HOP_SAMPLES])
+            time.sleep(0.05)
+        assert s.too_slow() == ""
+    finally:
+        s.unload()
+    assert s.fell_behind == 0 and s.too_slow() == ""
+
+
 def test_session_threads_follow_the_allowed_cores():
     import ai_host
 

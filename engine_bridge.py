@@ -227,6 +227,7 @@ class EngineBridge(QObject):
         self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
         self._ai_load: Optional[_AiLoad] = None  # the AI voice model being loaded
         self._ai_load_next: Optional[_AiLoad] = None  # picked while that one was loading
+        self._ai_slow_said = ""  # the model this PC was reported to be too slow for
         self._ai_restarted_at = -math.inf  # time.monotonic() when a broken AI voice was last loaded again
         self._ai_voice_kept = False  # the AI voice was on when V-COMMS last closed (see _resume_ai_voice)
         self._recover_tries = 0
@@ -953,6 +954,7 @@ class EngineBridge(QObject):
         streamer = engine.dsp.onnx_streamer
         reason = streamer.broken()
         if not reason:
+            self._check_ai_speed(streamer)
             return
         applog.get_logger().warning("The AI voice stopped working: %s", reason)
         again = time.monotonic() - self._ai_restarted_at < AI_RESTART_MIN_S
@@ -965,6 +967,17 @@ class EngineBridge(QObject):
         self._notify("warning", "The AI voice stopped working",
                      "The graphics driver was reset, or the graphics card ran out of memory. Your preset voice plays while "
                      "V-COMMS loads the AI voice again.")
+
+    def _check_ai_speed(self, streamer) -> None:
+        """A PC that cannot convert speech as fast as it is spoken drops some of it: teammates heard half words, and the
+        player had no way to tell (Hear Myself sounded just as broken). Said once per model."""
+        reason = streamer.too_slow()
+        if reason and self._ai_slow_said != streamer.loaded_path:
+            self._ai_slow_said = streamer.loaded_path
+            applog.get_logger().warning("The AI voice cannot keep up: %s", reason)
+            self._notify("warning", "The AI voice has gaps",
+                         f"{reason}, so words get lost. A preset voice has no such trouble. Lower graphics settings in the "
+                         "game or closing other programs may help.")
 
     def _ai_voice_back(self, job: _AiLoad, ok: bool, message: str) -> None:
         self._ai_restarted_at = time.monotonic()
