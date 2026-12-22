@@ -161,15 +161,16 @@ def test_unvoiced_sibilant_preserved_and_callback_realtime(onnx_models):
     tracemalloc.start()
     snap_before = tracemalloc.take_snapshot()
     timings = []
-    for _ in range(50):
-        t0 = time.perf_counter()
-        dsp.process_block(block, use_onnx=True)
-        timings.append((time.perf_counter() - t0) * 1000.0)
+    with eng.audio_thread_priority():  # as in the callback: not the time spent waiting for a game
+        for _ in range(50):
+            t0 = time.perf_counter()
+            dsp.process_block(block, use_onnx=True)
+            timings.append((time.perf_counter() - t0) * 1000.0)
     snap_after = tracemalloc.take_snapshot()
     tracemalloc.stop()
+    dsp.onnx_streamer.unload()  # before the check: a worker left behind fails the tests that count them
 
     assert np.percentile(timings, 99) < 5.33
-    dsp.onnx_streamer.unload()
 
 
 def test_upward_shift_sibilant_bypass_stays_finite_and_tracks_the_input():
