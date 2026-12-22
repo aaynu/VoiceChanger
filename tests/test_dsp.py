@@ -804,7 +804,8 @@ def test_period_locked_shifter_heads_never_hit_the_delay_limits():
                 ps.process_into(y[i : i + n], semitones)
                 lo, hi = min(lo, ps.delay_a), max(hi, ps.delay_a)
             assert not clamps, (semitones, n, clamps[:3])
-            assert lo > 100 and hi < 2300, (semitones, n, lo, hi)
+            # (the noise starting out of silence is an attack, which a splice waits for: up to ATTACK_WAIT_BOUND)
+            assert lo > 100 and hi < 2700, (semitones, n, lo, hi)
 
 
 def test_spsc_consumer_only_skips():
@@ -1651,3 +1652,60 @@ def test_silence_leaves_no_denormal_numbers_in_the_effects(name, quiet):
     bad = {n: int(((a != 0) & (np.abs(a) < tiny)).sum()) for n, a in float_state(chain) if a.dtype == np.float32}
     assert len(bad) > 40 and sum(bad.values()) <= 2, {k: v for k, v in bad.items() if v}
     assert np.abs(out).max() < 1e-12  # nobody can hear what keeps them away
+
+
+def word_with_a_burst(seed):
+    """"back": a vowel, 50-80 ms of closure, a 6 ms burst of 2.5-9 kHz noise, a vowel. -> (samples, start, length)"""
+    rng = np.random.default_rng(seed)
+    first, second = spoken(120.0, 0.35, seed=seed), spoken(125.0, 0.25, seed=seed + 1000)
+    for v in (first, second):
+        ramp = np.minimum(1.0, np.arange(len(v)) / 480)
+        v *= (ramp * ramp[::-1]).astype(np.float32)
+    n = int(0.006 * SR)
+    burst = signal.sosfilt(signal.butter(4, [2500 / 24000, 9000 / 24000], "bandpass", output="sos"), rng.standard_normal(n))
+    burst *= 0.06 / np.sqrt(np.mean(burst**2)) * np.exp(-np.arange(n) / 150)
+    closure = np.zeros(int((0.05 + rng.random() * 0.03) * SR))
+    x = np.concatenate([first, closure, burst, np.zeros(2400), second, np.zeros(4800)]).astype(np.float32)
+    offset = int(rng.integers(0, 256))  # the burst falls anywhere in a block
+    return x[offset:], len(first) + len(closure) - offset, n
+
+
+HIGH = signal.butter(4, 3500 / 24000, "highpass", output="sos")
+
+
+def shifted(x, semitones, block=256):
+    shifter, y = eng.CubicPeriodLockedPitchShifter(SR), x.copy()
+    for i in range(0, len(y), block):
+        shifter.process_into(y[i : i + block], semitones)
+    return y
+
+
+@pytest.mark.parametrize("block", [100, 256, 512])
+@pytest.mark.parametrize("semitones", [-4.2, -2.5, -7.0, -12.0])
+def test_a_deep_voice_keeps_every_consonant_burst(semitones, block):
+    """Pitched down, the shifter falls behind and jumps forward by 5-21 ms, without looking at what it jumped over: about
+    one p, t or k burst in seven was never heard ("back" became "ba")."""
+    lost = 0
+    for seed in range(40):
+        x, at, n = word_with_a_burst(seed)
+        y = shifted(x, semitones, block)
+        heard = np.sum(signal.sosfilt(HIGH, y)[at + 60 : at + n + 3000] ** 2)
+        lost += heard < 0.1 * np.sum(signal.sosfilt(HIGH, x)[at : at + n] ** 2)
+    assert lost == 0
+
+
+@pytest.mark.parametrize("sizes", [(256,), (128,), (512, 2048), (100, 37, 256, 1)])
+def test_attacks_are_noted_where_they_start_whatever_the_block_size(sizes):
+    x, at, n = word_with_a_burst(3)
+    shifter, i, k = eng.CubicPeriodLockedPitchShifter(SR), 0, 0
+    while i < at + n + 400:
+        size = sizes[k % len(sizes)]
+        shifter.record(x[i : i + size])
+        i, k = i + size, k + 1
+    assert shifter._written == i and shifter._attack_between(at - 64, at + 64)
+    assert not shifter._attack_between(at - 2400, at - 64) and not shifter._attack_between(at + 192, i)
+    steady = eng.CubicPeriodLockedPitchShifter(SR)
+    voice = spoken(90.0, 1.0)
+    for i in range(0, SR, 480):
+        steady.record(voice[i : i + 480])
+    assert not steady._attack_between(4800, SR)  # a voice's own pulses are no attacks

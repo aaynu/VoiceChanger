@@ -667,6 +667,13 @@ class CubicPeriodLockedPitchShifter:
     LOWER_BOUND = 330.0
     SPLICE_MIN = 160.0
     SPLICE_MAX = 1850.0
+    # An attack (the burst of a p, t or k): a stretch of ATTACK_CELL samples whose second difference has ATTACK_RATIO
+    # times the energy of everything in the 15 ms before it. A splice jumps over 5-21 ms of the voice (pitch down) or
+    # goes back over them (pitch up), and a burst lasts only ~6 ms: see _shift_piece.
+    ATTACK_CELL = 64
+    ATTACK_RATIO = 8.0
+    ATTACK_MIN = 1e-5
+    ATTACK_WAIT_BOUND = 2600.0  # how far behind the voice a splice may be put off for one (-4 semitones: 35 ms at most)
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -678,6 +685,16 @@ class CubicPeriodLockedPitchShifter:
         self.upper_bound: float = self.UPPER_BOUND + 20.0
         self.lower_bound: float = self.LOWER_BOUND - 20.0
         self._jitter_state: int = 0x5DEECE66D
+        self._written: int = 0             # samples recorded in all, the clock the attacks are noted by
+        self._attacks: List[int] = [-self.CAPACITY] * 8  # where the last ones started (a ring)
+        self._attack_i: int = 0
+        self._cell_fill: int = 0           # samples in the cell being filled, and its energy so far
+        self._cell_energy: float = 0.0
+        self._cell_last: float = 0.0       # the cell before it (left out of the comparison: an attack may start in it)
+        self._cells: List[float] = [0.0] * 11  # those before that one (a ring)
+        self._cell_i: int = 0
+        self._diff_in = np.zeros(self.MAX_PIECE + 2, dtype=np.float32)
+        self._diff = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._steps = np.arange(self.MAX_PIECE, dtype=np.float32)
         self._da = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._db = np.zeros(self.MAX_PIECE, dtype=np.float32)
@@ -725,6 +742,41 @@ class CubicPeriodLockedPitchShifter:
             self.buffer[w:] = x[:first]
             self.buffer[: end - self.CAPACITY] = x[first:]
         self.write_idx = end & self.MASK
+        for start in range(0, n, self.MAX_PIECE):
+            self._note_attacks(x[start : start + self.MAX_PIECE])
+
+    def _note_attacks(self, x: np.ndarray) -> None:
+        """Keeps the energy of the second difference (mostly what is above ~4 kHz) per cell of the piece just recorded,
+        and notes the cells where it jumps up. No sample buffer is allocated."""
+        n = len(x)
+        line, d = self._diff_in, self._diff[:n]
+        line[2 : n + 2] = x
+        np.add(line[: n], line[2 : n + 2], out=d)
+        np.subtract(d, line[1 : n + 1], out=d)
+        np.subtract(d, line[1 : n + 1], out=d)
+        line[0], line[1] = line[n], line[n + 1]
+        at = 0
+        while at < n:
+            part = d[at : at + self.ATTACK_CELL - self._cell_fill]
+            self._cell_energy += float(np.dot(part, part))
+            self._cell_fill += len(part)
+            at += len(part)
+            if self._cell_fill == self.ATTACK_CELL:
+                e = self._cell_energy
+                if e > self.ATTACK_MIN and e > self.ATTACK_RATIO * max(self._cells):
+                    self._attacks[self._attack_i] = self._written + at - self.ATTACK_CELL
+                    self._attack_i = (self._attack_i + 1) % len(self._attacks)
+                self._cells[self._cell_i] = self._cell_last
+                self._cell_i = (self._cell_i + 1) % len(self._cells)
+                self._cell_last, self._cell_energy, self._cell_fill = e, 0.0, 0
+        self._written += n
+
+    def _attack_between(self, first: float, last: float) -> bool:
+        """Did an attack start between these two positions (in samples recorded)?"""
+        for at in self._attacks:
+            if first <= at < last:
+                return True
+        return False
 
     def _read_slice(self, start: int, length: int, out: np.ndarray) -> None:
         idx = start & self.MASK
@@ -898,7 +950,13 @@ class CubicPeriodLockedPitchShifter:
             # bound and into the hard delay limits, which clamped it, a jump of up to ~20 samples (a phase break heard
             # as a crackle) on most splices of the higher presets.
             ahead = self.delay_a + rate * float(n + self.XFADE_LEN)
-            if rate > 0.0 and ahead > self.upper_bound:
+            head = float(self._written - n) - self.delay_a  # the position head A reads next
+            if rate > 0.0 and ahead > self.upper_bound and not (
+                # The jump would go over the burst of a consonant, which then was not heard at all (one in seven at -4
+                # semitones, one in five at -7: "back" became "ba"): put it off until head A has played the burst
+                ahead < self.ATTACK_WAIT_BOUND
+                and self._attack_between(head - 4.0 * self.ATTACK_CELL, head + self.MAX_JUMP)
+            ):
                 self.delay_b = self._find_period_locked_delay(w, search_dir=-1)
                 self.xfade_pos = 0
                 self.upper_bound = self.UPPER_BOUND + self._next_bound_jitter()
