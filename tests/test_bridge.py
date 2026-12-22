@@ -1365,6 +1365,56 @@ def test_of_several_models_picked_during_a_load_only_the_last_one_loads(bridge, 
     assert bridge.obj.engine.dsp.onnx_streamer.loaded_path == third and bridge.notes("error") == []
 
 
+def test_an_ai_voice_whose_process_dies_comes_back_by_itself(bridge, onnx_models):
+    """A crash or reset of the GPU driver mid-match: every conversion failed from then on, and the AI voice was silence
+    until the player restarted something. The model loads again by itself, with the preset voice meanwhile; if it breaks
+    again right away the preset voice stays, and the player is told."""
+    model = str(onnx_models["rvc_okada"])
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    bridge.call("load_onnx_model", model)
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    first = bridge.obj.engine.dsp.onnx_streamer._host
+    bridge.call("_check_audio_alive")
+    pump(timeout=0.05)
+    assert bridge.obj.engine.dsp.onnx_streamer._host is first and bridge.notes("warning") == []  # nothing wrong
+
+    first._proc.kill()
+    first._proc.wait(5)
+    bridge.call("_check_audio_alive")
+    bridge.wait("notify", where=lambda n: n["title"] == "The AI voice stopped working")
+    state = [v for v in bridge.got["onnx_changed"] if v["loading"] == model][-1]
+    assert state["enabled"] is False and state["switching_on"]  # the preset voice, with the switch still on
+    bridge.wait("notify", where=lambda n: n["title"] == "Your AI voice is back")
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    assert bridge.obj.config.enable_onnx and streamer.active and streamer._host is not first and streamer._host.alive
+    assert bridge.last("flags_changed")["enable_onnx"] is True and bridge.notes("error") == []
+
+    streamer._host._proc.kill()
+    streamer._host._proc.wait(5)
+    bridge.call("_check_audio_alive")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "The AI voice stopped working again")
+    assert "preset voice" in note["text"] and not bridge.obj.config.enable_onnx and not streamer.active
+    assert bridge.last("flags_changed")["enable_onnx"] is False and not bridge.last("flags_changed")["ai_loading"]
+    bridge.call("set_flag", "enable_onnx", True)  # by hand: from scratch
+    bridge.wait("flags_changed", count=3, where=lambda f: f["enable_onnx"] is True)
+    assert bridge.obj.engine.dsp.onnx_streamer._host.alive
+
+
+def test_an_ai_voice_that_died_while_switched_off_loads_again_when_switched_on(bridge, onnx_models):
+    model = str(onnx_models["rvc_okada"])
+    bridge.call("load_onnx_model", model)
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    bridge.call("set_flag", "enable_onnx", False)
+    pump(lambda: not bridge.obj.config.enable_onnx)
+    host = bridge.obj.engine.dsp.onnx_streamer._host
+    host._proc.kill()
+    host._proc.wait(5)
+    bridge.call("set_flag", "enable_onnx", True)
+    assert pump(lambda: bridge.obj.config.enable_onnx, timeout=10.0)
+    assert bridge.obj.engine.dsp.onnx_streamer._host.alive and bridge.notes("error") == []
+
+
 def test_start_waits_for_a_model_that_is_still_loading(bridge, onnx_models, slow_models):
     """Start makes a new DSP chain: without waiting, the model went on loading into the old one and was lost."""
     model = str(onnx_models["direct"])

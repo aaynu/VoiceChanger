@@ -31,7 +31,8 @@ from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 HOST_ARG = "--ai-host"
 START_TIMEOUT_S = 40.0   # Python and onnxruntime starting (a first start is slow while an antivirus scans the DLLs)
 LOAD_TIMEOUT_S = 180.0   # one model file (HuBERT is ~360 MB: a slow disk, an old GPU compiling its shaders)
-RUN_TIMEOUT_S = 20.0     # one conversion; Windows resets a GPU that does not answer for ~2 s, so this one never will
+RUN_TIMEOUT_S = 20.0     # a test run while loading (the first one compiles the GPU's shaders)
+LIVE_TIMEOUT_S = 5.0     # a conversion once loaded; Windows resets a GPU that does not answer for ~2 s: it never will
 EXIT_TIMEOUT_S = 3.0     # after the pipe closes, before the process is ended the hard way
 
 _live: "weakref.WeakSet[AIHost]" = weakref.WeakSet()
@@ -114,6 +115,7 @@ class RemoteSession:
         self._info = info
         self._inputs = [Node(*fields) for fields in info["inputs"]]
         self._outputs = [Node(*fields) for fields in info["outputs"]]
+        self.timeout = RUN_TIMEOUT_S
 
     def get_inputs(self) -> List[Node]:
         return self._inputs
@@ -125,7 +127,7 @@ class RemoteSession:
         return self._info["providers"]
 
     def run(self, output_names, feed: dict) -> list:
-        return self._host.call("run", self._key, output_names, feed, timeout=RUN_TIMEOUT_S)
+        return self._host.call("run", self._key, output_names, feed, timeout=self.timeout)
 
 
 def _command() -> Tuple[List[str], Dict[str, str]]:

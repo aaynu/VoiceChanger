@@ -142,6 +142,39 @@ def test_a_call_that_never_returns_ends_the_process(onnx_models):
         host.close()
 
 
+def test_a_model_that_only_fails_is_reported_broken(onnx_models):
+    """A GPU Windows has reset answers every conversion with an error, from a process that is still there. One failed
+    conversion is not that: the next good one clears it."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0] and streamer.broken() == ""
+    assert streamer.session.timeout == streamer.hubert_session.timeout == ai_host.LIVE_TIMEOUT_S  # once loaded
+    real, fail = streamer._convert, [True]
+
+    def convert(*args, **kwargs):
+        if fail[0]:
+            raise RuntimeError("887A0005 The GPU device instance has been suspended")
+        return real(*args, **kwargs)
+
+    streamer._convert = convert
+    n = np.arange(streamer.HOP_SAMPLES * 2)
+
+    def speak_until(done):
+        deadline = time.monotonic() + 20.0
+        while not done() and time.monotonic() < deadline:
+            streamer.process_into((0.2 * (2.0 * ((150.0 * n[:480] / 48000.0) % 1.0) - 1.0)).astype(np.float32))
+            time.sleep(0.002)
+        return done()
+
+    assert speak_until(lambda: streamer._failed_in_a_row == 2) and streamer.broken() == ""
+    fail[0] = False
+    assert speak_until(lambda: streamer._failed_in_a_row == 0)
+    fail[0] = True
+    assert speak_until(lambda: streamer.broken() != "") and "887A0005" in streamer.broken()
+    assert streamer._failed_in_a_row >= streamer.BROKEN_AFTER and streamer.active
+    streamer.unload()
+    assert streamer.broken() == ""  # nothing loaded: nothing broken
+
+
 def test_errors_keep_the_name_onnxruntime_gave_them(tmp_path):
     host = ai_host.AIHost()
     try:

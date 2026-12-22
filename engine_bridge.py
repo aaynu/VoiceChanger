@@ -48,6 +48,7 @@ AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one ever
 # microphone), as soon as they are back: tried this many seconds apart, then every 30 s until it works or the player
 # starts or picks something by hand
 AUDIO_RETRY_S = (2.0, 4.0, 8.0, 15.0, 30.0)
+AI_RESTART_MIN_S = 60.0        # an AI voice that breaks again this soon after its model was loaded again stays off
 HOTKEY_CAPTURE_TIMEOUT_MS = 15000  # safety net: hotkeys are switched off while a new one is being picked, never for longer
 
 BLOCK_SIZES = (128, 256, 512)
@@ -221,6 +222,7 @@ class EngineBridge(QObject):
         self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
         self._ai_load: Optional[_AiLoad] = None  # the AI voice model being loaded
         self._ai_load_next: Optional[_AiLoad] = None  # picked while that one was loading
+        self._ai_restarted_at = -math.inf  # time.monotonic() when a broken AI voice was last loaded again
         self._ai_voice_kept = False  # the AI voice was on when V-COMMS last closed (see _resume_ai_voice)
         self._recover_tries = 0
         self._recover_at = 0.0  # time.monotonic() of the next try
@@ -799,6 +801,7 @@ class EngineBridge(QObject):
             self._recover_audio()
             return
         self._check_monitor_alive()
+        self._check_ai_alive()
         silent = engine.callback_silence_s() if engine is not None else 0.0  # 0 while stopped
         if silent < AUDIO_LOST_AFTER_S:
             self._audio_strikes = 0
@@ -883,6 +886,49 @@ class EngineBridge(QObject):
             "Hear Myself was switched off because the headphones stopped responding (unplugged, or in use by another "
             "app). Your voice still reaches the game. Switch Hear Myself on again once they are back.",
         )
+
+    def _check_ai_alive(self) -> None:
+        """The GPU driver crashed or was reset by Windows (an update in the background, a game that hung it), or its memory
+        ran out: every conversion fails from then on, and the AI voice was silence for the rest of the session, with
+        nothing on screen saying why. The model is loaded again by itself, once; the preset voice plays meanwhile, as
+        at any other load, and stays on when the model breaks again or no longer loads."""
+        engine, cfg = self.engine, self.config
+        if engine is None or not engine.is_running or not cfg.enable_onnx or self._ai_load is not None:
+            return
+        streamer = engine.dsp.onnx_streamer
+        reason = streamer.broken()
+        if not reason:
+            return
+        applog.get_logger().warning("The AI voice stopped working: %s", reason)
+        again = time.monotonic() - self._ai_restarted_at < AI_RESTART_MIN_S
+        cfg.enable_onnx = False  # the preset voice, not silence
+        if again:
+            self._ai_voice_failed("The AI voice stopped working again", reason)
+            return
+        self._ai_restarted_at = time.monotonic()
+        self._start_ai_load(streamer.loaded_path or cfg.onnx_model_path, self._ai_voice_back)
+        self._notify("warning", "The AI voice stopped working",
+                     "The graphics driver was reset, or the graphics card ran out of memory. Your preset voice plays while "
+                     "V-COMMS loads the AI voice again.")
+
+    def _ai_voice_back(self, job: _AiLoad, ok: bool, message: str) -> None:
+        self._ai_restarted_at = time.monotonic()
+        if not ok:
+            self._ai_voice_failed("The AI voice could not be loaded again", message.split("NEED_HUBERT:")[-1])
+            return
+        applog.get_logger().info("The AI voice works again: %s", message)
+        self.set_flag("enable_onnx", job.wanted)
+        if job.wanted:
+            self._notify("success", "Your AI voice is back", message)
+
+    def _ai_voice_failed(self, title: str, reason: str) -> None:
+        self.config.enable_onnx = False
+        self.engine.dsp.onnx_streamer.unload()  # switching it on loads the model from scratch
+        self._remember("enable_onnx")
+        self.flags_changed.emit(self._flags_payload())
+        self.onnx_changed.emit(self._onnx_payload())
+        self._notify("error", title, f"{reason.rstrip('.')}. Your preset voice plays instead. Close other programs that use the "
+                                     "graphics card, then switch the AI voice on again.")
 
     @pyqtSlot(bool)
     def set_telemetry_active(self, active: bool) -> None:
@@ -987,14 +1033,16 @@ class EngineBridge(QObject):
     def set_flag(self, name: str, value: bool) -> None:
         if name not in FLAG_NAMES:
             return
+        streamer = self.engine.dsp.onnx_streamer if self.engine else None
+        ready = streamer is not None and streamer.active and not streamer.broken()
         if name == "enable_onnx" and self._ai_load is not None:
             self._ai_load.wanted = bool(value)  # switched while a model loads: applies once it has loaded
             if self._ai_load_next is not None:
                 self._ai_load_next.wanted = bool(value)
-            if value and not self.engine.dsp.onnx_streamer.active:
+            if value and not ready:
                 self.flags_changed.emit(self._flags_payload())
                 return
-        elif name == "enable_onnx" and value and self.engine and self.engine.dsp and not self.engine.dsp.onnx_streamer.active:
+        elif name == "enable_onnx" and value and streamer is not None and not ready:
             # Load first, switch after: the flag stays off while the model loads, so the preset voice keeps going.
             # Switching first muted the player for the whole load (seconds: HuBERT alone is ~360 MB), because the AI
             # voice without a model is silence.
@@ -1603,7 +1651,9 @@ class EngineBridge(QObject):
         would mute the voice (AI on, no model) until the next engine start, with nothing on screen saying why."""
         cfg = self.config
         streamer = self.engine.dsp.onnx_streamer
-        if not cfg.enable_onnx or (streamer.active and streamer.loaded_path == cfg.onnx_model_path):
+        if not cfg.enable_onnx or (
+            streamer.active and streamer.loaded_path == cfg.onnx_model_path and not streamer.broken()
+        ):
             return
         if cfg.onnx_model_path:
             if not streamer.active:

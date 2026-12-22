@@ -1542,6 +1542,7 @@ class ONNXVoiceStreamer:
     F0_MIN_HZ = 50.0
     F0_MAX_HZ = 1100.0
     YIN_THRESHOLD = 0.15        # a dip of the normalised difference below this is a period
+    BROKEN_AFTER = 5            # conversions failed in a row (0.8 s of speech): the model will not recover by itself
     YIN_LOOSE_THRESHOLD = 0.35  # no dip that deep: the deepest one still counts if it is below this (breathy voice)
 
     def __init__(self, sample_rate: int = 48000):
@@ -1570,6 +1571,7 @@ class ONNXVoiceStreamer:
         self._speech_hangover: int = 0
         self.last_error = ""
         self.error_count = 0
+        self._failed_in_a_row = 0
         self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
         self.loaded_path = ""  # the model file currently loaded ("" when none)
         self.load_message = ""  # what the load of that model said ("RVC Loaded on ...")
@@ -2031,12 +2033,14 @@ class ONNXVoiceStreamer:
                     # NaN there poisons the formant filter state and the limiter for the rest of the session. Drop
                     # the chunk to silence, reset the filter states it went through, and record it.
                     self.error_count += 1
+                    self._failed_in_a_row += 1
                     self.last_error = "Non-finite model output (NaN/Inf): chunk muted"
                     prev_tail = None
                     self._reset_stream_state()
                     self._out_ring.write(np.zeros(hop, dtype=np.float32))
                     continue
 
+                self._failed_in_a_row = 0
                 if len(synth) == total_chunk:
                     ready = np.concatenate([self._join_head(prev_tail, synth[:overlap]), synth[overlap:hop]])
                     prev_tail = synth[hop:total_chunk].copy()
@@ -2046,7 +2050,19 @@ class ONNXVoiceStreamer:
                     break
                 prev_tail = None
                 self.error_count += 1
+                self._failed_in_a_row += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
+
+    def broken(self) -> str:
+        """Why the loaded model does not work any more ("" while it does): its process ended (a crash in the GPU
+        driver), or every conversion fails (Windows reset the GPU, or its memory ran out). It stays that way until it
+        is loaded again, and the AI voice is silence meanwhile."""
+        if not self.active:
+            return ""
+        host = self._host
+        if host is not None and not host.alive:
+            return self.last_error or "the AI voice's process ended"
+        return self.last_error if self._failed_in_a_row >= self.BROKEN_AFTER else ""
 
     def _update_preroll(self, convert_ms: float) -> None:
         """Sizes the output's start margin from how long conversions take. The worker writes one hop each time a chunk
@@ -2256,6 +2272,7 @@ class ONNXVoiceStreamer:
         self.unload()
         # errors belong to the model that made them: a fresh load must not report the previous model's failures
         self.error_count = 0
+        self._failed_in_a_row = 0
         self.last_error = ""
         try:
             self.session = self._open_session(model_path)
@@ -2329,6 +2346,7 @@ class ONNXVoiceStreamer:
                 # progress stored its old cursor back over the reset one: the output ring then looked emptier than
                 # empty, and the AI voice stayed silent for as long as the stream had run before the switch.
                 self._start_worker()
+                self._expect_quick_answers()
                 self.active = True
                 self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
@@ -2341,6 +2359,7 @@ class ONNXVoiceStreamer:
                 if problem:
                     self.unload()
                     return False, problem
+                self._expect_quick_answers()
                 self.active = True
                 self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
@@ -2351,6 +2370,12 @@ class ONNXVoiceStreamer:
             # held, the old worker's rings) that a status read or the next load would trip over
             self.unload()
             return False, str(exc)
+
+    def _expect_quick_answers(self) -> None:
+        """The model has run (its shaders are compiled): from now on a conversion that takes seconds is a GPU that hangs."""
+        for session in (self.session, self.hubert_session):
+            if isinstance(session, ai_host.RemoteSession):
+                session.timeout = ai_host.LIVE_TIMEOUT_S
 
     def _check_direct_model(self) -> Optional[str]:
         """A model that is not RVC runs in the callback, on the newest 4096 samples. One silent window goes through it
@@ -2511,6 +2536,7 @@ class ONNXVoiceStreamer:
                 inp = context_view.reshape(1, -1)
                 out = self.session.run(None, {self.input_name: inp})[0]
                 out_flat = np.asarray(out, dtype=np.float32).ravel()
+                self._failed_in_a_row = 0
                 if len(out_flat) >= n:
                     x[:] = out_flat[-n:]
                 else:
@@ -2520,6 +2546,7 @@ class ONNXVoiceStreamer:
                 # counted like the RVC worker's failures, so the AI-model state and a problem report show it (the
                 # message is formatted once, not on every failing block of the callback)
                 self.error_count += 1
+                self._failed_in_a_row += 1
                 if self.error_count == 1:
                     self.last_error = f"{type(exc).__name__}: {exc}"
             return
@@ -3746,6 +3773,7 @@ class AudioEngineManager:
             and cfg.enable_onnx
             and streamer.loaded_path == cfg.onnx_model_path
             and streamer.sr == cfg.sample_rate
+            and not streamer.broken()
         ):
             return streamer
         return None
