@@ -125,7 +125,9 @@ def main(argv=None) -> int:
         help="Run automated DSP verification, memory audit, and latency benchmark.",
     )
     parser.add_argument("--background", action="store_true", help="Start in the system tray.")
-    args = parser.parse_args(argv)
+    # parse_known_args: the windowed exe has no console, so an argument it does not know (a shortcut or launcher
+    # adding its own flag) must not end it silently with argparse's usage error (exit code 2) before any window
+    args, _unknown = parser.parse_known_args(argv)
 
     configure_windows_process_isolation()
 

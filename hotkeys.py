@@ -351,7 +351,7 @@ def load_store(path: Optional[Path] = None) -> Optional[Dict[str, str]]:
     path = path or store_path()
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: a damaged file of deeply nested brackets
         return None
     if not isinstance(raw, dict) or not isinstance(raw.get("hotkeys"), dict):
         return None

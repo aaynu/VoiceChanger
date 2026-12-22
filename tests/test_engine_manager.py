@@ -145,8 +145,10 @@ def test_mute_bypass_and_monitor(fake_sd, seed):
     indata = np.stack([mono, mono], axis=1)
     cfg = manager.config
     cfg.mic_muted = True
+    stream.run_block(indata)  # the fade-out block (see test_mute_fades_instead_of_cutting)
     assert not stream.run_block(indata).any() and manager.latest_out_db == -80.0
     cfg.mic_muted, cfg.bypass_effects = False, True
+    stream.run_block(indata)  # the fade-in block
     assert np.allclose(stream.run_block(indata)[:, 0], mono)  # raw voice, unprocessed
     cfg.bypass_effects = False
     heard = []
@@ -246,6 +248,10 @@ def test_audio_path_test_failures(fake_sd):
     fake_sd.playrec_fn = lambda sent: (0.5 * np.sign(np.sin(2 * np.pi * 333 * np.arange(len(sent)) / 48000))).astype(np.float32)
     passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
     assert not passed and "distorted" in lines[-1]
+    right_only = np.stack([np.zeros(96000, np.float32), mic_take(0.3)], axis=1)  # headset talking on the right
+    fake_sd.rec_result = right_only
+    passed, lines = eng.run_audio_path_test(MIC, SPEAKERS, eng.VoiceParameters())
+    assert passed and lines[0].startswith("[PASS] Mic"), lines
     fake_sd.devices[CABLE_OUT]["max_input_channels"] = 0
     passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
     assert not passed and "could not find" in lines[-1]
@@ -497,3 +503,159 @@ def test_wasapi_settings_only_for_wasapi(fake_sd):
     assert isinstance(eng.wasapi_shared_settings(MIC), eng.sd.WasapiSettings)
     assert eng.wasapi_shared_settings(6) is None  # MME device
     assert eng.wasapi_shared_settings(99) is None  # unknown device
+
+
+def test_a_dsp_exception_mutes_the_block_instead_of_ending_the_stream(fake_sd, monkeypatch):
+    """sounddevice aborts a stream whose callback raises; the engine must keep streaming (silence, never raw mic)."""
+    manager, stream, _ = started_engine(fake_sd)
+    real = manager.dsp.process_block
+    calls = {"n": 0}
+
+    def flaky(block, use_onnx=False):
+        calls["n"] += 1
+        if calls["n"] % 3 == 0:
+            raise ValueError("boom")
+        return real(block, use_onnx=use_onnx)
+
+    monkeypatch.setattr(manager.dsp, "process_block", flaky)
+    for _ in range(9):
+        mono = tone(256, 200.0, amp=0.3)
+        out = stream.run_block(np.stack([mono, mono], axis=1))
+        assert np.all(np.isfinite(out))
+        if calls["n"] % 3 == 0:
+            assert not out.any()
+    stats = manager.read_session_stats()
+    assert stats["callback_errors"] == 3 and "ValueError: boom" in stats["last_callback_error"]
+    manager.stop_engine()
+
+
+def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
+    """A mic on the left channel whose right channel carries a noise floor near the 'dead channel' threshold used to
+    flip between left-only and the average block by block: a 6 dB level step every 5 ms."""
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)  # bypass: the output is the chosen mono input
+    rng = np.random.default_rng(3)
+    peaks = []
+    for k in range(40):
+        mono = tone(256, 220.0, amp=0.3)
+        level = 3e-6 if k % 2 else 1e-5  # right-channel energy alternates just under / over 1e-8 per block
+        right = (level * rng.standard_normal(256)).astype(np.float32)
+        out = stream.run_block(np.stack([mono, right], axis=1))
+        peaks.append(float(np.abs(out[:, 0]).max()))
+    assert max(peaks[1:]) - min(peaks[1:]) < 0.01, peaks
+    # a real change (the mic moves to the right channel) is still followed, after a short hold
+    for _ in range(12):
+        out = stream.run_block(np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1))
+    assert abs(float(np.abs(out[:, 0]).max()) - 0.3) < 0.01
+    manager.stop_engine()
+
+
+def test_meters_are_plain_floats_in_dbfs(fake_sd):
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)
+    mono = tone(256, 1000.0, amp=0.5)
+    stream.run_block(np.stack([mono, mono], axis=1))
+    rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
+    assert type(manager.latest_in_db) is float and type(manager.latest_out_db) is float
+    assert abs(manager.latest_in_db - 20 * np.log10(rms)) < 1e-3 and abs(manager.latest_out_db - manager.latest_in_db) < 1e-3
+    stream.run_block(np.zeros((256, 2), np.float32))
+    assert manager.latest_in_db == -80.0 and manager.latest_out_db == -80.0
+    manager.stop_engine()
+
+
+def test_mute_fades_instead_of_cutting(fake_sd):
+    """Muting used to zero the output mid-waveform (a click everyone in the channel hears); it now fades over one
+    block, then is exact silence, and unmuting fades back in. An engine started muted begins silent, with no fade."""
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)  # bypass: output = input, easy to compare
+    mono = tone(256, 300.0, amp=0.5)
+    indata = np.stack([mono, mono], axis=1)
+    assert np.allclose(stream.run_block(indata)[:, 0], mono)
+    manager.config.mic_muted = True
+    fade = stream.run_block(indata)[:, 0]
+    gain = np.arange(256, 0, -1, dtype=np.float32) / 256 - 1 / 256  # 1 - k/256 for k = 1..256
+    assert np.allclose(fade, mono * gain, atol=1e-6) and fade[-1] == 0.0
+    assert not stream.run_block(indata).any()
+    manager.config.mic_muted = False
+    fade_in = stream.run_block(indata)[:, 0]
+    assert np.allclose(fade_in, mono * (np.arange(1, 257, dtype=np.float32) / 256), atol=1e-6)
+    assert np.allclose(stream.run_block(indata)[:, 0], mono)
+    assert np.array_equal(indata[:, 0], mono)  # the driver's input buffer is never written to
+    manager.stop_engine()
+    manager, stream, _ = started_engine(fake_sd, mic_muted=True)
+    assert not stream.run_block(indata).any()
+    manager.stop_engine()
+
+
+def test_nothing_said_before_a_mute_replays_after_it(fake_sd):
+    """While muted the effects stopped running, so the pitch shifter's delay line and the reverb kept the last syllable
+    before the mute and played it again (pitched, 0.15 peak here) the moment the mic came back."""
+    manager, stream, _ = started_engine(fake_sd, current_params=eng.preset_parameters("Deep Shadow (Omen)"))
+    k = np.arange(256)
+    talk = lambda i: np.stack([(0.2 * np.sin(2 * np.pi * 140 * (k + 256 * i) / 48000)).astype(np.float32)] * 2, axis=1)
+    for i in range(40):  # talking
+        stream.run_block(talk(i))
+    manager.config.mic_muted = True
+    for i in range(40, 100):  # muted (the first block fades out), still talking: the mic must not reach anything
+        out = stream.run_block(talk(i))
+        assert i == 40 or not out.any()
+    manager.config.mic_muted = False  # the mic comes back, quiet: nothing from before (or during) the mute comes out
+    silence = np.zeros((256, 2), np.float32)
+    for _ in range(6):
+        assert np.abs(stream.run_block(silence)).max() < 1e-3
+    assert not manager._silence.any()
+    manager.stop_engine()
+
+
+def test_bypass_toggle_crossfades(fake_sd):
+    """The bypass hotkey switched between the processed and the raw voice mid-waveform; it now crossfades over one
+    block (the raw voice can be much louder: it skips the limiter). A second engine that never bypasses gives the
+    processed signal for the same blocks (the chain is deterministic)."""
+    steady, steady_stream, _ = started_engine(fake_sd)
+    manager, stream, _ = started_engine(fake_sd)
+    mono = tone(256, 300.0, amp=0.5)
+    indata = np.stack([mono, mono], axis=1)
+    for _ in range(20):
+        assert np.array_equal(stream.run_block(indata), steady_stream.run_block(indata))
+    ramp = np.arange(1, 257, dtype=np.float32) / 256
+    manager.config.bypass_effects = True
+    effect = steady_stream.run_block(indata)[:, 0]
+    mixed = stream.run_block(indata)[:, 0]
+    assert np.allclose(mixed, effect * (1 - ramp) + mono * ramp, atol=1e-6)
+    assert np.allclose(stream.run_block(indata)[:, 0], mono)  # then plain raw voice
+    manager.config.bypass_effects = False
+    back = stream.run_block(indata)[:, 0]
+    assert abs(back[0] - mono[0]) <= abs(mono).max() / 256 * 2 + 1e-6  # starts on the raw voice, fades to the effect
+    assert np.all(np.isfinite(back))
+    manager.stop_engine()
+    steady.stop_engine()
+
+
+def test_effects_stay_current_while_bypassed(fake_sd, monkeypatch):
+    """While bypassed the effects stopped running, so turning the bypass off faded into whatever they held when it
+    went on: the reverb tail of the words said just before the bypass came back as a ghost echo after it."""
+    params = eng.VoiceParameters(reverb_mix=0.4, gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    steady, steady_stream, _ = started_engine(fake_sd, current_params=params)  # never bypassed
+    manager, stream, _ = started_engine(fake_sd, current_params=params)
+    rng = np.random.default_rng(0)
+    for _ in range(20):  # talking with reverb
+        mono = (0.2 * rng.standard_normal(256)).astype(np.float32)
+        indata = np.stack([mono, mono], axis=1)
+        stream.run_block(indata)
+        steady_stream.run_block(indata)
+    manager.config.bypass_effects = True
+    silence = np.zeros((256, 2), np.float32)
+    for _ in range(60):  # bypassed and quiet for a while: the reverb tail dies away meanwhile
+        assert not stream.run_block(silence).any() or _ == 0  # (the first block crossfades to the raw voice)
+        steady_stream.run_block(silence)
+    manager.config.bypass_effects = False  # back to the effect, still quiet: it is where the steady engine is
+    ramp = np.arange(1, 257, dtype=np.float32) / 256
+    assert np.allclose(stream.run_block(silence)[:, 0], steady_stream.run_block(silence)[:, 0] * ramp, atol=1e-7)
+    for _ in range(4):
+        out = stream.run_block(silence)
+        assert np.abs(out).max() < 1e-3 and np.allclose(out, steady_stream.run_block(silence), atol=1e-7)
+    steady.stop_engine()
+    manager.config.bypass_effects = True
+    stream.run_block(silence)  # (the crossfade block)
+    monkeypatch.setattr(manager.dsp, "process_block", lambda block, use_onnx=False: 1 / 0)
+    mono = tone(256, 200.0, amp=0.3)
+    out = stream.run_block(np.stack([mono, mono], axis=1))  # a failing effect while bypassed: the raw voice still goes
+    assert np.allclose(out[:, 0], mono) and manager.callback_errors == 1
+    manager.stop_engine()

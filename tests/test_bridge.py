@@ -119,8 +119,11 @@ def test_presets_and_sliders(bridge, seed):
     for v in values:
         bridge.call("set_param", key, float(v))
     bridge.call("set_param", "not_a_param", 1.0)
+    bridge.call("set_param", key, float("nan"))  # ignored
     assert pump(lambda: abs(getattr(bridge.obj.engine.dsp._snapshot.params, key) - values[-1]) < 1e-9)
     assert abs(getattr(bridge.obj.config.current_params, key) - values[-1]) < 1e-9
+    bridge.call("set_param", key, hi + 1000.0)  # out of range: clamped to the slider's end
+    assert pump(lambda: getattr(bridge.obj.engine.dsp._snapshot.params, key) == hi)
     bridge.call("reset_to_preset")
     assert pump(lambda: bridge.obj.engine.dsp._snapshot.params == eng.TACTICAL_PRESETS[name])
     bridge.call("apply_preset", "No Such Preset")
@@ -249,6 +252,12 @@ def test_ai_model_paths(bridge, onnx_models):
     pump(lambda: bridge.obj.config.enable_onnx)
     status = bridge.wait("status_updated", where=lambda s: s["tag"].startswith("AI:"))
     assert status["tag"] == "AI: rvc_okada"
+    # a profile that names another model loads it at once (not only at the next engine start)
+    profile = Path(onnx_models["rvc_webui"]).parent / "ai_profile.json"
+    eng.save_profile(eng.AppConfig(enable_onnx=True, onnx_model_path=str(onnx_models["rvc_webui"])), profile)
+    bridge.call("load_profile", str(profile))
+    assert pump(lambda: bridge.obj.engine.dsp.onnx_streamer.loaded_path == str(onnx_models["rvc_webui"]))
+    assert bridge.obj.engine.dsp.onnx_streamer.active and bridge.obj.config.enable_onnx
     bridge.call("prepare_report", "Qt test")
     diag = bridge.wait("report_ready")["diagnostics"]
     assert "AI model: loaded (RVC)" in diag
@@ -350,9 +359,19 @@ def test_flags_and_telemetry(bridge):
     bridge.call("set_flag", "nonsense", True)
     bridge.call("set_monitor_volume", 7.0)
     assert pump(lambda: bridge.obj.config.monitor_volume == 1.0)
+    bridge.call("set_monitor_volume", float("nan"))
+    pump(timeout=0.05)
+    assert bridge.obj.config.monitor_volume == 1.0
     assert bridge.obj._telemetry_timer.interval() == 100  # Lite mode: 10 Hz meters
     status = bridge.wait("status_updated", where=lambda s: s["tag"] == "MUTED")
     assert set(status) >= {"running", "in_db", "out_db", "dsp_ms", "load", "roundtrip_ms", "xruns"}
+    # blocks the callback muted because the DSP raised are dropouts too, and are logged once per burst
+    engine = bridge.obj.engine
+    engine.last_callback_error, engine.callback_errors = "ValueError: boom", 3
+    status = bridge.wait("status_updated", where=lambda s: s["xruns"] >= 3)
+    assert bridge.obj._callback_errors_logged == 3
+    engine.callback_errors = 0  # a restart begins the count again
+    assert pump(lambda: bridge.obj._callback_errors_logged == 0)
     bridge.call("set_telemetry_active", False)
     pump(timeout=0.05)
     count = len(bridge.got["status_updated"])

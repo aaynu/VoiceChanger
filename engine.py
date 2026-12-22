@@ -20,6 +20,7 @@ import ctypes
 from ctypes import wintypes
 import importlib.util
 import json
+import math
 import os
 import platform
 import queue
@@ -52,6 +53,34 @@ try:
 except (ImportError, OSError):  # OSError: the module is there but the PortAudio library is not
     sd = None
     SOUNDDEVICE_AVAILABLE = False
+
+def _probe_fft_out() -> bool:
+    """NumPy 2.0+ FFTs write into a caller's array (``out=``); 1.26 (still allowed by requirements.txt) cannot."""
+    try:
+        buf = np.zeros(5, dtype=np.complex64)
+        return np.fft.rfft(np.zeros(8, dtype=np.float32), out=buf) is buf
+    except TypeError:
+        return False
+
+
+_FFT_OUT = _probe_fft_out()
+
+
+def _rfft_into(x: np.ndarray, out: np.ndarray) -> np.ndarray:
+    """rfft(x) written into ``out`` (complex64) without a temporary on NumPy 2."""
+    if _FFT_OUT:
+        return np.fft.rfft(x, out=out)
+    out[:] = np.fft.rfft(x)
+    return out
+
+
+def _irfft_into(spec: np.ndarray, out: np.ndarray) -> np.ndarray:
+    """irfft(spec, len(out)) written into ``out`` (float32) without a temporary on NumPy 2."""
+    if _FFT_OUT:
+        return np.fft.irfft(spec, len(out), out=out)
+    out[:] = np.fft.irfft(spec, len(out))
+    return out
+
 
 STABILITY_LATENCY_S = 0.06  # suggested stream latency, in seconds, while the Stability buffer is on
 
@@ -417,6 +446,18 @@ class WaitFreeSpscRingBuffer:
         self._read_pos += n
         return out
 
+    def skip_to(self, position: int) -> None:
+        """Consumer only: moves the read cursor forward to ``position`` (never backwards, never past the writer)."""
+        if position > self._read_pos:
+            self._read_pos = min(position, self._write_pos)
+
+    def discard_unread(self) -> None:
+        """Consumer only: drops everything written so far and waits for a fresh cushion (the producer's cursor is
+        never touched, so this is as safe as a read)."""
+        self._read_pos = self._write_pos
+        self._primed = False
+        self._underrun_blocks = 0
+
     def skip_to_latest(self, keep_samples: int) -> None:
         """Discards older unread samples so only the most recent keep_samples remain unread."""
         w_pos = self._write_pos
@@ -637,6 +678,11 @@ class CubicPeriodLockedPitchShifter:
         self._ref_pad = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_buf = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_sq = np.zeros(self.SPAN + 1, dtype=np.float32)
+        # splice-search scratch: the cross-correlation runs without allocating in the audio callback
+        self._spec_r = np.zeros(self.SPAN // 2 + 1, dtype=np.complex64)
+        self._spec_c = np.zeros(self.SPAN // 2 + 1, dtype=np.complex64)
+        self._corr_full = np.zeros(self.SPAN, dtype=np.float32)
+        self._norm = np.zeros(self.MAX_JUMP - self.MIN_JUMP + 1, dtype=np.float32)
 
     def _next_bound_jitter(self) -> float:
         self._jitter_state = (self._jitter_state * 1664525 + 1013904223) & 0xFFFFFFFF
@@ -672,15 +718,20 @@ class CubicPeriodLockedPitchShifter:
         cand_start = int(w - self.delay_a - search_dir * self.MAX_JUMP)
         self._read_slice(cand_start, self.SPAN, self._cand_buf)
 
-        spec_r = np.fft.rfft(self._ref_pad)
-        spec_c = np.fft.rfft(self._cand_buf)
-        corr = np.fft.irfft(np.conj(spec_r) * spec_c)[: self.MAX_JUMP - self.MIN_JUMP + 1]
+        spec_r = _rfft_into(self._ref_pad, self._spec_r)
+        spec_c = _rfft_into(self._cand_buf, self._spec_c)
+        np.conjugate(spec_r, out=spec_r)
+        np.multiply(spec_r, spec_c, out=spec_r)
+        corr = _irfft_into(spec_r, self._corr_full)[: self.MAX_JUMP - self.MIN_JUMP + 1]
 
         self._cand_sq[0] = 0.0
         np.multiply(self._cand_buf, self._cand_buf, out=self._cand_sq[1:])
         np.cumsum(self._cand_sq[1:], out=self._cand_sq[1:])
-        energy = self._cand_sq[self.REF_LEN :] - self._cand_sq[: -self.REF_LEN]
-        norm_corr = corr / np.sqrt(np.maximum(energy, 1e-8))
+        norm_corr = self._norm
+        np.subtract(self._cand_sq[self.REF_LEN :], self._cand_sq[: -self.REF_LEN], out=norm_corr)  # window energy
+        np.maximum(norm_corr, 1e-8, out=norm_corr)
+        np.sqrt(norm_corr, out=norm_corr)
+        np.divide(corr, norm_corr, out=norm_corr)
 
         best_i = int(np.argmax(norm_corr))
         sub_shift = 0.0
@@ -770,7 +821,9 @@ class CubicPeriodLockedPitchShifter:
         self.lfo_phase2 = (self.lfo_phase2 + 2.0 * np.pi * 1.9 * dt) % (2.0 * np.pi)
         laryngeal_drift = 0.045 * np.sin(self.lfo_phase1) + 0.025 * np.cos(self.lfo_phase2)
 
-        self.env_tracker = 0.92 * self.env_tracker + 0.08 * max(block_rms, 0.005)
+        # tuned per 256-sample piece at 48 kHz; scaled to this piece's duration so a 128 buffer tracks equally fast
+        keep = 0.92 ** (n * 187.5 / self.sr)
+        self.env_tracker = keep * self.env_tracker + (1.0 - keep) * max(block_rms, 0.005)
         stress_ratio = float(np.clip((block_rms - self.env_tracker) / (self.env_tracker + 0.01), -0.8, 1.2))
         prosody_mod = stress_ratio * (0.12 if semitones > 0 else 0.06)
 
@@ -875,6 +928,17 @@ class PsychoacousticFormantAndGlottalEngine:
         self._last_pitch: Optional[float] = None
         self._last_formant: Optional[float] = None
         self._cached_oq = np.zeros(self.BINS, dtype=np.float32)
+        # FFT / interpolation scratch: the callback path writes into these instead of allocating ~28 KB per block
+        self._spec = np.zeros(self.BINS, dtype=np.complex64)
+        self._cep = np.zeros(self.N_FFT, dtype=np.float32)
+        self._env_sh = np.zeros(self.BINS, dtype=np.float32)
+        self._env_target = np.zeros(self.BINS, dtype=np.float32)
+        self._env_next = np.zeros(self.BINS, dtype=np.float32)
+        self._h_full = np.zeros(self.N_FFT, dtype=np.float32)
+        # the warp grid only changes with the sliders, so its interpolation indices and weights are made then
+        self._warp_i0 = np.zeros(self.BINS, dtype=np.intp)
+        self._warp_i1 = np.zeros(self.BINS, dtype=np.intp)
+        self._warp_frac = np.zeros(self.BINS, dtype=np.float32)
 
     def _peak_dilate_log_mag(self, log_mag: np.ndarray, radius: int = 2) -> np.ndarray:
         out = self._peak_scratch
@@ -899,15 +963,16 @@ class PsychoacousticFormantAndGlottalEngine:
 
         n = len(x)
         np.multiply(frame, self.win, out=self._windowed)
-        spec = np.fft.rfft(self._windowed)
+        spec = _rfft_into(self._windowed, self._spec)
         np.abs(spec, out=self._log_mag)
         np.add(self._log_mag, 1e-6, out=self._log_mag)
         np.log(self._log_mag, out=self._log_mag)
 
         peak_log = self._peak_dilate_log_mag(self._log_mag, radius=2)
-        cep = np.fft.irfft(peak_log)
+        cep = _irfft_into(peak_log, self._cep)
         cep[self.LIFTER_CUT : self.N_FFT - self.LIFTER_CUT + 1] = 0.0
-        env_sh = np.fft.rfft(cep).real
+        env_sh = self._env_sh
+        np.copyto(env_sh, _rfft_into(cep, self._spec).real)
 
         if pitch_semitones != self._last_pitch or formant_semitones != self._last_formant:
             self._last_pitch = pitch_semitones
@@ -919,8 +984,20 @@ class PsychoacousticFormantAndGlottalEngine:
             np.multiply(self.bin_idx, self._warp_grid, out=self._warp_grid)
             oq_amount = float(np.clip(pitch_semitones / 6.0, -1.0, 1.2))
             np.multiply(self.oq_curve, oq_amount, out=self._cached_oq)
+            # np.interp(grid, bin_idx, env, right=env[-1]) as fixed indices + weights (grid >= 0 always)
+            last = float(self.BINS - 1)
+            pos = np.clip(self._warp_grid, 0.0, last)
+            i0 = np.minimum(np.floor(pos), last - 1.0)
+            self._warp_i0[:] = i0
+            self._warp_i1[:] = i0 + 1.0
+            self._warp_frac[:] = pos - i0
 
-        env_target = np.interp(self._warp_grid, self.bin_idx, env_sh, right=float(env_sh[-1]))
+        env_target = self._env_target
+        np.take(env_sh, self._warp_i0, out=env_target)
+        np.take(env_sh, self._warp_i1, out=self._env_next)
+        np.subtract(self._env_next, env_target, out=self._env_next)
+        np.multiply(self._env_next, self._warp_frac, out=self._env_next)
+        np.add(env_target, self._env_next, out=env_target)
         np.subtract(env_target, env_sh, out=self._delta_log)
         np.add(self._delta_log, self._cached_oq, out=self._delta_log)
 
@@ -928,15 +1005,19 @@ class PsychoacousticFormantAndGlottalEngine:
         np.subtract(self._delta_log, mean_pass, out=self._delta_log)
         np.clip(self._delta_log, -3.0, 3.0, out=self._delta_log)
 
-        np.multiply(self.smooth_delta, 0.62, out=self.smooth_delta)
-        np.add(self.smooth_delta, 0.38 * self._delta_log, out=self.smooth_delta)
+        # envelope smoothing tuned per 256-sample piece; scaled so a 128 buffer (one analysis per 128) smooths the same
+        keep = 0.62 ** (n * 187.5 / self.sr)
+        np.multiply(self.smooth_delta, keep, out=self.smooth_delta)
+        np.multiply(self._delta_log, 1.0 - keep, out=self._delta_log)
+        np.add(self.smooth_delta, self._delta_log, out=self.smooth_delta)
 
-        c_diff = np.fft.irfft(self.smooth_delta)
+        c_diff = _irfft_into(self.smooth_delta, self._cep)
         c_diff[1 : self.LIFTER_CUT] *= 2.0
         c_diff[self.LIFTER_CUT :] = 0.0
 
-        H_min = np.exp(np.fft.rfft(c_diff))
-        h_raw = np.fft.irfft(H_min)[: self.FIR_TAPS]
+        H_min = _rfft_into(c_diff, self._spec)
+        np.exp(H_min, out=H_min)
+        h_raw = _irfft_into(H_min, self._h_full)[: self.FIR_TAPS]
         np.multiply(h_raw, self.win_tap, out=self._h_min)
 
         filtered, new_zi = _linear_filter(self._h_min, self.a_unity, x, -1, self.zi)
@@ -966,29 +1047,63 @@ class VectorizedDarkReverb:
         self.comb_idxs = [0, 0, 0]
         self._max_piece = min(self.comb_delays)
 
-        # One-pole low-pass damping IIR coefficients: y[n] = (1 - d)*x[n] + d*y[n-1]
+        # One-pole low-pass damping IIR: y[n] = (1 - d)*x[n] + d*y[n-1], as a single SOS section so _sosfilt can
+        # run it in place (lfilter returned two new arrays per comb per block)
         damp = 0.45
-        self._b_damp = np.array([1.0 - damp], dtype=np.float32)
-        self._a_damp = np.array([1.0, -damp], dtype=np.float32)
-        self._lp_zis = [np.zeros(1, dtype=np.float32) for _ in range(3)]
+        self._damp_sos = np.array([[1.0 - damp, 0.0, 0.0, 1.0, -damp, 0.0]], dtype=np.float32)
+        self._damp_zis = [np.zeros((1, 1, 2), dtype=np.float32) for _ in range(3)]
+        self._idle = True  # comb lines are empty (reverb off since they were cleared)
+        self._last_mix = 0.0  # the mix the last block ended on
+        self._ramp_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
+        self._mix_ramp = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._feedback = np.float32(0.62)
 
         # Pre-allocated scratch buffers
         self._wet = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._delayed = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._filtered_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
         self._write_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
 
+    def reset(self) -> None:
+        """Empties the comb lines and their damping state (no allocation); the next mix ramps in from zero."""
+        for buf in self.comb_bufs:
+            buf.fill(0.0)
+        for zi in self._damp_zis:
+            zi.fill(0.0)
+        for i in range(len(self.comb_idxs)):
+            self.comb_idxs[i] = 0
+        self._last_mix = 0.0
+        self._idle = True
+
+    def go_idle(self) -> None:
+        """Off at once, without the fade-out (for when its input has gone elsewhere): clears the lines the first time
+        it is called, then costs nothing."""
+        if not self._idle:
+            self.reset()
+
     def process_into(self, x: np.ndarray, mix: float) -> None:
-        if mix <= 0.01:
+        target = mix if mix > 0.01 else 0.0
+        prev = self._last_mix
+        if target == 0.0 and prev == 0.0:
+            # Off: the comb lines stop running, so they would keep the tail of whatever was said when reverb was last
+            # on (minutes ago, maybe) and replay it as a ghost echo the moment a reverb preset comes back
+            self.go_idle()
             return
+        # A mix change (preset switch, slider) ramps over this block; switching reverb off fades it out over one
+        # block before the lines go idle, instead of cutting the tail and the dry level in one step
+        self._idle = False
+        self._last_mix = target
         n = len(x)
         if n <= self._max_piece:
-            self._process_piece(x, mix)
+            self._process_piece(x, prev, target)
             return
         for start in range(0, n, self._max_piece):
-            self._process_piece(x[start : start + self._max_piece], mix)
+            end = min(n, start + self._max_piece)
+            self._process_piece(
+                x[start:end], prev + (target - prev) * start / n, prev + (target - prev) * end / n
+            )
 
-    def _process_piece(self, x: np.ndarray, mix: float) -> None:
+    def _process_piece(self, x: np.ndarray, mix: float, mix_end: Optional[float] = None) -> None:
         n = len(x)
         wet = self._wet[:n]
         delayed = self._delayed[:n]
@@ -1009,10 +1124,11 @@ class VectorizedDarkReverb:
                 delayed[:first] = buf[idx:]
                 delayed[first:] = buf[: end - d_len]
 
-            # True sample-by-sample IIR low-pass damping in direct compiled C
-            filtered, self._lp_zis[c_i] = _linear_filter(
-                self._b_damp, self._a_damp, delayed, -1, self._lp_zis[c_i]
-            )
+            # True sample-by-sample IIR low-pass damping in direct compiled C, in place in a scratch row
+            filtered_2d = self._filtered_2d[:, :n]
+            np.copyto(filtered_2d[0], delayed)
+            _sosfilt(self._damp_sos, filtered_2d, self._damp_zis[c_i])
+            filtered = filtered_2d[0]
 
             # Write x + feedback * filtered back to circular comb line (straight into the line when it does not wrap)
             target = buf[idx:end] if not wraps else write_scratch
@@ -1032,7 +1148,13 @@ class VectorizedDarkReverb:
         # In-place wet/dry blend: x = x + mix * (0.33 * wet - x)
         np.multiply(wet, 0.33, out=wet)
         np.subtract(wet, x, out=wet)
-        np.multiply(wet, mix, out=wet)
+        if mix_end is None or mix_end == mix:
+            np.multiply(wet, mix, out=wet)
+        else:
+            ramp = self._mix_ramp[:n]
+            np.multiply(self._ramp_steps[:n], (mix_end - mix) / n, out=ramp)
+            np.add(ramp, mix, out=ramp)
+            np.multiply(wet, ramp, out=wet)
         np.add(x, wet, out=x)
 
 
@@ -1105,6 +1227,7 @@ class ONNXVoiceStreamer:
     TOTAL_FRAMES_100HZ = CTX_FRAMES_100HZ + CHUNK_FRAMES_100HZ  # 26 frames (fixed shape for DirectML/ORT)
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 200      # +/- 4.17 ms search range @ 48kHz (covers half-period down to 120 Hz)
+    STALE_OUTPUT_S = 0.25    # a gap this long between callback feeds means queued output is from before a pause
 
     # f0 search range and YIN thresholds (see _extract_f0)
     F0_MIN_HZ = 50.0
@@ -1132,6 +1255,12 @@ class ONNXVoiceStreamer:
         self._speech_hangover: int = 0
         self.last_error = ""
         self.error_count = 0
+        self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
+        self.loaded_path = ""  # the model file currently loaded ("" when none)
+        # After a pause the callback publishes where the new audio starts (then bumps the generation); the worker skips
+        # the input written before it and drops any chunk it was converting from it
+        self._resume_write_pos: int = 0
+        self._feed_generation: int = 0
 
         # Precompute raised-cosine overlap-add crossfade envelopes
         self._fade_out = (np.cos(np.linspace(0.0, np.pi / 2.0, self.OVERLAP_SAMPLES, dtype=np.float32)) ** 2)
@@ -1153,6 +1282,7 @@ class ONNXVoiceStreamer:
         self._last_coarse_bin: int = 1
         self._mean_log_f0: float = float(np.log2(160.0))
         self._slow_chunk_rms: float = 0.025
+        self._prosody_primed: bool = False  # the trackers above are seeded from the first voiced chunk of a stream
         self._prev_env_gain: float = 1.0
         self._tilt_state: float = 0.0
 
@@ -1201,6 +1331,7 @@ class ONNXVoiceStreamer:
         self._last_coarse_bin = 1
         self._prev_env_gain = 1.0
         self._tilt_state = 0.0
+        self._prosody_primed = False
         self._sib_bp_zi.fill(0.0)
         self._synth_lp_zi.fill(0.0)
         self._glot_bp_zi.fill(0.0)
@@ -1217,7 +1348,6 @@ class ONNXVoiceStreamer:
         self._stop_worker()
         self._in_ring.reset()
         self._out_ring.reset()
-        self._reset_stream_state()
         self._reset_stream_state()
         stop = threading.Event()
         self._stop_event = stop
@@ -1262,6 +1392,13 @@ class ONNXVoiceStreamer:
             # 1. Track running mean log2(f0) & apply natural prosodic range scaling
             voiced_f0 = f0[voiced_mask]
             curr_log_mean = float(np.mean(np.log2(np.maximum(voiced_f0, 50.0))))
+            if not self._prosody_primed:
+                # Seed the trackers from this speaker instead of a fixed 160 Hz / -32 dBFS guess: measured against the
+                # guess, a 290 Hz voice read as 0.86 octave "above its mean" and the range expansion pushed the whole
+                # first second of every stream ~0.8 semitone sharp (and a loud voice got a permanent stress boost).
+                self._mean_log_f0 = curr_log_mean
+                self._slow_chunk_rms = max(chunk_rms, 0.008)
+                self._prosody_primed = True
             self._mean_log_f0 = 0.88 * self._mean_log_f0 + 0.12 * curr_log_mean
 
             # Subtle prosodic expressiveness when shifting up (e.g. male -> female RVC)
@@ -1422,9 +1559,12 @@ class ONNXVoiceStreamer:
 
         # Shape sibilant brightness slightly for target vocal tract (brighter for female shift, darker for deep shift)
         if self.current_pitch_semitones > 1.5 and n > 1:
-            raw_hf = np.empty_like(raw_hf)
-            raw_hf[0] = 0.0
-            raw_hf[1:] = raw_hf[1:] - 0.35 * raw_hf[:-1]
+            # First-order pre-emphasis computed from the filtered band (not from a fresh np.empty_like buffer, which
+            # injected uninitialised memory - NaN / 1e38 bursts - into every upward-shifted chunk)
+            emphasized = np.empty_like(raw_hf)
+            emphasized[0] = raw_hf[0]
+            emphasized[1:] = raw_hf[1:] - 0.35 * raw_hf[:-1]
+            raw_hf = emphasized
 
         # Compute per-frame (18 x 480 samples = 10 ms) unvoiced consonant blend mask
         frame_len = 480
@@ -1504,6 +1644,7 @@ class ONNXVoiceStreamer:
         overlap = self.OVERLAP_SAMPLES
         total_chunk = self.CHUNK_SAMPLES
         prev_tail: Optional[np.ndarray] = None
+        seen_generation = self._feed_generation
 
         while not stop.is_set():
             if not self.active or self.session is None or self.hubert_session is None:
@@ -1511,6 +1652,15 @@ class ONNXVoiceStreamer:
                 prev_tail = None
                 self._reset_stream_state()
                 continue
+
+            generation = self._feed_generation
+            if generation != seen_generation:
+                # the callback paused (mute / bypass / AI off) and resumed: speech still queued from before the pause
+                # must not be converted and played now
+                seen_generation = generation
+                self._in_ring.skip_to(self._resume_write_pos)
+                prev_tail = None
+                self._reset_stream_state()
 
             avail = self._in_ring.available_read()
             if avail < total_chunk:
@@ -1583,6 +1733,23 @@ class ONNXVoiceStreamer:
 
                 # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, shimmer, spectral tilt)
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
+                if self._feed_generation != seen_generation:
+                    continue  # this chunk is from before a pause that ended while it was converted: drop it
+                if stop.is_set():
+                    # a reload stopped this worker while it was still busy (the join gave up after 0.2 s) and a new
+                    # worker may already own the rings: a write from here would make the SPSC ring two-producer
+                    break
+
+                if not np.isfinite(synth).all():
+                    # A model that emits NaN/Inf (fp16 overflow, a broken export) must not reach the callback: one
+                    # NaN there poisons the formant filter state and the limiter for the rest of the session. Drop
+                    # the chunk to silence, reset the filter states it went through, and record it.
+                    self.error_count += 1
+                    self.last_error = "Non-finite model output (NaN/Inf): chunk muted"
+                    prev_tail = None
+                    self._reset_stream_state()
+                    self._out_ring.write(np.zeros(hop, dtype=np.float32))
+                    continue
 
                 if len(synth) == total_chunk:
                     if prev_tail is not None and len(prev_tail) == overlap:
@@ -1760,6 +1927,9 @@ class ONNXVoiceStreamer:
         if not os.path.isfile(model_path):
             return False, "Model file not found."
         self.unload()
+        # errors belong to the model that made them: a fresh load must not report the previous model's failures
+        self.error_count = 0
+        self.last_error = ""
         try:
             rt = _load_onnxruntime()
             # Hardware Execution Provider Selection:
@@ -1818,7 +1988,7 @@ class ONNXVoiceStreamer:
                 ]
                 hubert_path = next((c for c in candidates if os.path.isfile(c) and os.path.getsize(c) > 10_000_000), None)
                 if not hubert_path:
-                    self.active = False
+                    self.unload()  # do not keep the generator (hundreds of MB) resident while the download is offered
                     return False, "NEED_HUBERT:RVC model detected! HuBERT base model (vec-768-layer-12.onnx) is required."
 
                 self.hubert_session = rt.InferenceSession(hubert_path, sess_options=sess_opts, providers=available)
@@ -1837,22 +2007,27 @@ class ONNXVoiceStreamer:
                 self._reset_stream_state()
                 self.active = True
                 self._start_worker()
+                self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
                 return True, f"RVC Loaded on {prov_str}"
             else:
                 self.is_rvc = False
                 self.input_name = inputs[0].name
                 self.active = True
+                self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
                 return True, f"Direct Model Loaded on {prov_str}"
         except Exception as exc:
-            self.active = False
+            # e.g. HuBERT fails to open after the generator did: leave nothing half loaded (is_rvc set, a session
+            # held, the old worker's rings) that a status read or the next load would trip over
+            self.unload()
             return False, str(exc)
 
     def unload(self) -> None:
         """Forgets the model (and frees its memory). Stops the background worker thread."""
         self.active = False
         self._stop_worker()
+        self.loaded_path = ""
         self.session = None
         self.hubert_session = None
         self.is_rvc = False
@@ -1962,11 +2137,25 @@ class ONNXVoiceStreamer:
                     x[:] = out_flat[-n:]
                 else:
                     x.fill(0.0)
-            except Exception:
-                x.fill(0.0)
+            except Exception as exc:
+                x.fill(0.0)  # silence, never the raw voice
+                # counted like the RVC worker's failures, so the AI-model state and a problem report show it (the
+                # message is formatted once, not on every failing block of the callback)
+                self.error_count += 1
+                if self.error_count == 1:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
             return
 
         # RVC Model Pipeline: asynchronous inference via wait-free SPSC ring buffers
+        # 0. The callback stopped feeding us for a while (mic muted, bypass, AI voice switched off): whatever is still
+        #    queued for output is speech from before that pause. Drop it instead of playing it on resume.
+        now = time.perf_counter()
+        if now - self._last_feed_t > self.STALE_OUTPUT_S:
+            self._out_ring.discard_unread()
+            self._resume_write_pos = self._in_ring._write_pos  # first, then the generation the worker watches
+            self._feed_generation += 1
+        self._last_feed_t = now
+
         # 1. Enqueue incoming microphone audio to the neural inference queue
         self._in_ring.write(x)
 
@@ -2024,6 +2213,16 @@ class RealTimeDSPChain:
         self.ring_phase: float = 0.0
         self.gate_env: float = 0.0
         self.slow_rms: float = 0.01
+        self._applied_out_gain: float = 1.0    # output gain the last block ended on
+        self._drive_gain_applied: float = 0.0  # drive gain / norm the last block used (gain 0.0 = drive off)
+        self._drive_norm_applied: float = 1.0
+        self._drive_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._ring_mix_applied: float = 0.0    # ring-mod mix the last block ended on
+        self._ring_hz: float = 50.0            # its carrier (kept while the effect fades out)
+        self._prev_sib_blend: float = 0.0      # last block's sibilant / plosive restore amounts (ramped from)
+        self._prev_plosive_blend: float = 0.0
+        self._onnx_applied: Optional[bool] = None  # the path (AI voice or preset effects) the last block ran
+        self._path_fade_in = False                 # the last block faded its path out: fade the next one in
         self.band_zi = np.zeros((1, 2, 2), dtype=np.float32)
         self.formant_zi = np.zeros((1, 2, 2), dtype=np.float32)
 
@@ -2039,6 +2238,7 @@ class RealTimeDSPChain:
         self._scratch_a = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_b = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._time_steps = np.arange(MAX_BLOCK_SIZE, dtype=np.float32) / float(sample_rate)
+        self._ramp_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)  # 1..n: per-sample gain ramps
 
         # Atomic RCU snapshot pointer
         self._snapshot: DSPImmutableSnapshot = self._compile_snapshot(VoiceParameters())
@@ -2134,6 +2334,24 @@ class RealTimeDSPChain:
         """Designs and keeps the filters these parameters need without applying them."""
         self._compile_snapshot(params, pin=True)
 
+    def _blend_ramped(
+        self, x: np.ndarray, src: np.ndarray, prev: float, new: float, duck: float,
+        scratch_a: np.ndarray, scratch_b: np.ndarray,
+    ) -> None:
+        """In place: x = x * (1 - duck * b) + src * b, with b ramping linearly from ``prev`` to ``new`` over the block
+        (ends exactly at ``new``). No allocation; skipped while both amounts are negligible."""
+        if prev <= 0.01 and new <= 0.01:
+            return
+        n = len(x)
+        b = scratch_b
+        np.multiply(self._ramp_steps[:n], (new - prev) / n, out=b)
+        np.add(b, prev, out=b)
+        np.multiply(src, b, out=scratch_a)
+        np.multiply(b, -duck, out=b)
+        np.add(b, 1.0, out=b)
+        np.multiply(x, b, out=x)
+        np.add(x, scratch_a, out=x)
+
     def process_block(self, audio_in: np.ndarray, use_onnx: bool = False) -> np.ndarray:
         """
         Executes in real-time WASAPI callback.
@@ -2156,12 +2374,55 @@ class RealTimeDSPChain:
         np.multiply(x, x, out=scratch_a)
         block_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
         target_gate = 1.0 if block_rms >= snap.thresh_lin else 0.0
-        alpha = 0.65 if target_gate > self.gate_env else 0.08
-        self.gate_env = alpha * target_gate + (1.0 - alpha) * self.gate_env
-        np.multiply(x, self.gate_env, out=x)
+        # The coefficients were tuned per 256-sample block at 48 kHz. Scaled to this block's real duration, so the gate
+        # opens and releases equally fast with the 128 or 512 buffer (it used to release 2x faster at 128, cutting
+        # word tails, and 2x slower at 512, letting breaths through)
+        blocks_elapsed = n * 187.5 / self.sr  # 48000 / 256 = 187.5 reference blocks per second
+        if target_gate > self.gate_env:
+            alpha = 1.0 - 0.35 ** blocks_elapsed
+        else:
+            alpha = 1.0 - 0.92 ** blocks_elapsed
+        prev_gate = self.gate_env
+        self.gate_env = alpha * target_gate + (1.0 - alpha) * prev_gate
+        if abs(self.gate_env - prev_gate) < 1e-6:
+            np.multiply(x, self.gate_env, out=x)
+        else:
+            # ramp from the last block's gain to the new one across this block: a step (up to 0.65 when the gate
+            # opens) at the block edge is an audible click on every word onset and tail
+            np.multiply(self._ramp_steps[:n], (self.gate_env - prev_gate) / n, out=scratch_a)
+            np.add(scratch_a, prev_gate, out=scratch_a)
+            np.multiply(x, scratch_a, out=x)
+
+        # Consonant guard analysis (its restore is applied in step 4): the sibilant band filter and the slow level run
+        # on every block, the AI voice's too, so switching the AI voice off neither replays a filter state frozen
+        # mid-word (a click at the switch) nor judges onsets against a level from minutes ago
+        sib_2d = self._sib_buf[:, :n]
+        np.copyto(sib_2d[0], x)
+        _sosfilt(self.sib_sos, sib_2d, self.sib_zi)
+        keep = 0.88 ** blocks_elapsed  # same time constant at every block size (see the gate above)
+        self.slow_rms = keep * self.slow_rms + (1.0 - keep) * block_rms
+
+        # The AI voice switched on or off: the path in use fades out over this block and the requested one fades in
+        # over the next. Cutting from one to the other at a block edge (mid-word, and often to silence while the AI
+        # voice fills its buffer or loads) was a click the whole team heard.
+        path_fade = 0
+        if self._path_fade_in:
+            self._path_fade_in = False
+            path_fade = 1  # the last block ended silent: whichever path is wanted now comes in from zero
+        elif self._onnx_applied is not None and use_onnx != self._onnx_applied:
+            use_onnx = self._onnx_applied  # one more block of the path being left, fading out
+            self._path_fade_in = True
+            path_fade = -1
+        self._onnx_applied = use_onnx
 
         # 3. Optional ONNX AI Voice Model Inference (Zero-Roll Mirror Buffer / Asynchronous SPSC Neural Pipeline)
         if use_onnx:
+            # the preset effects are skipped while the AI voice runs; keep their input history current for the switch back
+            self.human_shifter.process_into(x, 0.0)
+            self.formant_engine.process_into(x, 0.0, 0.0)
+            self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
+            self._prev_sib_blend = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
+            self._prev_plosive_blend = 0.0
             if self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
@@ -2174,65 +2435,112 @@ class RealTimeDSPChain:
 
         # 4. Preset Character Effects (Automatically bypassed when ONNX AI Model is active)
         if not use_onnx:
-            # Dual-Detector Consonant & Plosive Transient Guard:
-            sib_2d = self._sib_buf[:, :n]
+            # Dual-Detector Consonant & Plosive Transient Guard (sib_2d and slow_rms were updated above):
             raw_x = self._raw_buf[:n]
-            np.copyto(sib_2d[0], x)
             np.copyto(raw_x, x)
-            _sosfilt(self.sib_sos, sib_2d, self.sib_zi)
             np.multiply(sib_2d[0], sib_2d[0], out=scratch_a)
             sib_rms = float(np.sqrt(np.mean(scratch_a) + 1e-12))
             sib_ratio = min(1.0, sib_rms / (block_rms + 1e-7))
-            self.slow_rms = 0.88 * self.slow_rms + 0.12 * block_rms
             onset_crest = float(np.clip((block_rms / (self.slow_rms + 1e-5)) - 1.6, 0.0, 1.0))
             sibilant_blend = float(np.clip((sib_ratio - 0.32) * 1.45, 0.0, 0.70))
             plosive_blend = float(np.clip(onset_crest * 0.45, 0.0, 0.40))
 
             # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter with Laryngeal Micro-Drift
-            if abs(p.pitch_semitones) >= 0.05:
-                self.human_shifter.process_into(x, p.pitch_semitones, block_rms)
+            # Called even at 0 semitones (it then only records the input): a delay line left unfed while a pitch-0
+            # preset is on would replay ~170 ms of old speech when a pitched preset comes back
+            self.human_shifter.process_into(x, p.pitch_semitones, block_rms)
 
             # 4b. Minimum-Phase Cepstral Formant, Piriform Anchor & Glottal OQ Engine
-            if abs(p.pitch_semitones) >= 0.05 or snap.has_formant:
-                self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)
+            self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)  # same: keeps its window current
 
             # Restore crisp natural sibilants and plosive attacks during unvoiced phonemes
-            if sibilant_blend > 0.01:
-                np.multiply(x, 1.0 - 0.55 * sibilant_blend, out=x)
-                np.multiply(sib_2d[0], sibilant_blend, out=scratch_a)
-                np.add(x, scratch_a, out=x)
-            if plosive_blend > 0.01:
-                np.multiply(x, 1.0 - plosive_blend, out=x)
-                np.multiply(raw_x, plosive_blend, out=scratch_a)
-                np.add(x, scratch_a, out=x)
+            # (ramped from the previous block's amounts: a blend that jumps at the block edge is a gain step, a click)
+            self._blend_ramped(x, sib_2d[0], self._prev_sib_blend, sibilant_blend, 0.55, scratch_a, scratch_b)
+            self._prev_sib_blend = sibilant_blend
+            self._blend_ramped(x, raw_x, self._prev_plosive_blend, plosive_blend, 1.0, scratch_a, scratch_b)
+            self._prev_plosive_blend = plosive_blend
 
             # 4c. Phase-Continuous Ring Modulator (In-place algebraic blend)
-            if p.ring_mod_mix > 0.01 and p.ring_mod_hz > 1.0:
-                rad_freq = 2.0 * np.pi * p.ring_mod_hz
+            # (the mix ramps from the last block's amount, so switching to or from a ring-mod preset fades the
+            # effect in or out over one block instead of jumping the gain by up to 2x mid-waveform)
+            ring_on = p.ring_mod_mix > 0.01 and p.ring_mod_hz > 1.0
+            ring_target = p.ring_mod_mix if ring_on else 0.0
+            ring_prev = self._ring_mix_applied
+            if ring_on:
+                self._ring_hz = p.ring_mod_hz
+            if ring_target > 0.01 or ring_prev > 0.01:
+                rad_freq = 2.0 * np.pi * self._ring_hz
                 np.multiply(self._time_steps[:n], rad_freq, out=scratch_a)
                 np.add(scratch_a, self.ring_phase, out=scratch_a)
                 np.sin(scratch_a, out=scratch_a)
                 self.ring_phase = float((self.ring_phase + rad_freq * (n / self.sr)) % (2.0 * np.pi))
 
                 np.subtract(scratch_a, 1.0, out=scratch_a)
-                np.multiply(scratch_a, p.ring_mod_mix, out=scratch_a)
+                if ring_target == ring_prev:
+                    np.multiply(scratch_a, ring_target, out=scratch_a)
+                else:
+                    np.multiply(self._ramp_steps[:n], (ring_target - ring_prev) / n, out=scratch_b)
+                    np.add(scratch_b, ring_prev, out=scratch_b)
+                    np.multiply(scratch_a, scratch_b, out=scratch_a)
                 np.add(scratch_a, 1.0, out=scratch_a)
                 np.multiply(x, scratch_a, out=x)
+            self._ring_mix_applied = ring_target
 
             # 4d. Comms Drive / Saturation (In-place Rational Pade Approximant)
-            if p.drive_db > 0.1:
-                np.multiply(x, snap.drive_gain, out=x)
-                fast_pade_tanh_inplace(x, scratch_a, scratch_b)
-                np.multiply(x, snap.drive_norm, out=x)
+            drive_on = p.drive_db > 0.1
+            drive_gain_now = snap.drive_gain if drive_on else 0.0  # 0.0 = off (plain floats: nothing allocated)
+            drive_gain_was = self._drive_gain_applied
+            if drive_gain_now == drive_gain_was and (not drive_on or snap.drive_norm == self._drive_norm_applied):
+                if drive_on:
+                    np.multiply(x, snap.drive_gain, out=x)
+                    fast_pade_tanh_inplace(x, scratch_a, scratch_b)
+                    np.multiply(x, snap.drive_norm, out=x)
+            else:
+                # Drive switched on/off or changed (Radio has 11 dB: a small-signal jump of 11 dB at a block edge):
+                # crossfade the old setting's output into the new one's over this block
+                old_y = self._drive_scratch[:n]
+                np.copyto(old_y, x)
+                if drive_gain_was > 0.0:
+                    np.multiply(old_y, drive_gain_was, out=old_y)
+                    fast_pade_tanh_inplace(old_y, scratch_a, scratch_b)
+                    np.multiply(old_y, self._drive_norm_applied, out=old_y)
+                if drive_on:
+                    np.multiply(x, snap.drive_gain, out=x)
+                    fast_pade_tanh_inplace(x, scratch_a, scratch_b)
+                    np.multiply(x, snap.drive_norm, out=x)
+                np.subtract(x, old_y, out=x)  # x = old + r * (new - old), r = 1/n .. 1
+                np.multiply(self._ramp_steps[:n], 1.0 / n, out=scratch_a)
+                np.multiply(x, scratch_a, out=x)
+                np.add(x, old_y, out=x)
+                self._drive_gain_applied = drive_gain_now
+                self._drive_norm_applied = snap.drive_norm if drive_on else 1.0
 
             # 4e. Vectorized Schroeder Dark Reverb (Direct _linear_filter damping)
-            if p.reverb_mix > 0.01:
-                self.reverb.process_into(x, p.reverb_mix)
+            # Called at every mix, 0 included: a preset without reverb must reach it so it can fade its tail out over
+            # one block and clear its lines. Skipping it froze the old tail, which replayed as a ghost echo (about
+            # -18 dBFS) the moment a reverb preset came back. While off and cleared the call returns at once.
+            self.reverb.process_into(x, p.reverb_mix)
+
+        if path_fade:
+            # 1/n .. 1 bringing the new path in, or 1 - 1/n .. 0 taking the old one out (it ends exactly silent)
+            np.multiply(self._ramp_steps[:n], path_fade / n, out=scratch_a)
+            if path_fade < 0:
+                np.add(scratch_a, 1.0, out=scratch_a)
+            np.multiply(x, scratch_a, out=x)
 
         # 9. Output Gain & Soft-Knee Limiter (-1.0 dBFS Ceiling = 0.891)
         ceiling = np.float32(0.891)
         inv_ceiling = np.float32(1.0 / 0.891)
-        np.multiply(x, snap.out_gain * inv_ceiling, out=x)
+        prev_gain, gain = self._applied_out_gain, snap.out_gain
+        if prev_gain == gain:
+            np.multiply(x, gain * inv_ceiling, out=x)
+        else:
+            # a preset hotkey or a gain slider changes the output level: ramp it over this block instead of stepping
+            # (up to 24 dB between presets, a loud click in the middle of a word)
+            np.multiply(self._ramp_steps[:n], (gain - prev_gain) * inv_ceiling / n, out=scratch_a)
+            np.add(scratch_a, prev_gain * inv_ceiling, out=scratch_a)
+            np.multiply(x, scratch_a, out=x)
+            self._applied_out_gain = gain
         fast_pade_tanh_inplace(x, scratch_a, scratch_b)
         np.multiply(x, ceiling, out=x)
 
@@ -2251,6 +2559,8 @@ class AudioEngineManager:
     xrun count); whoever hosts the engine reads them with ``read_telemetry()`` on its own schedule,
     so the audio thread never touches a UI object or emits a signal.
     """
+
+    MIC_LAYOUT_SWITCH_BLOCKS = 8  # ~43 ms at 256 samples: a stereo mic's channel choice changes only when it holds
 
     def __init__(self, config: AppConfig, on_status: Optional[Callable[[str], None]] = None):
         self.config = config
@@ -2273,6 +2583,8 @@ class AudioEngineManager:
         self.xruns: int = 0             # PortAudio under/overflow flags seen by the primary callback (WASAPI never sets them)
         # a callback that starts later than the stream's buffers can cover leaves a hole in the audio: that is a stall
         self.stalls: int = 0
+        self.callback_errors: int = 0         # blocks the DSP chain raised on (sent as silence instead of ending the stream)
+        self.last_callback_error: str = ""    # the first of them since the engine started
         self._last_cb_t0: float = 0.0
         self.stall_threshold_s: float = 0.040   # re-derived from the stream's own output buffer when it starts
         # totals since the engine was last started (for problem reports); three plain numbers, written by the callback
@@ -2284,6 +2596,14 @@ class AudioEngineManager:
         self._current_out_idx: Optional[int] = None
         self._current_mon_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._mute_gain: float = 1.0  # 1 = live, 0 = muted; a change is faded over one block
+        self._bypass_applied: bool = False  # the bypass state the last block was sent in (a change is crossfaded)
+        self._fade_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
+        self._fade_gain = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._scratch_out = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._silence = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # what the effects hear while muted (never written)
+        self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
+        self._mic_layout_votes: int = 0  # consecutive blocks that asked for another layout
 
     def _set_status(self, text: str) -> None:
         self.status_text = text
@@ -2300,6 +2620,7 @@ class AudioEngineManager:
             "peak_dsp_ms": peak,
             "xruns": self.xruns,
             "stalls": self.stalls,
+            "callback_errors": self.callback_errors,
         }
 
     def read_session_stats(self) -> Dict[str, float]:
@@ -2311,6 +2632,8 @@ class AudioEngineManager:
             "mean_dsp_ms": self._dsp_total_ms / blocks if blocks else 0.0,
             "worst_dsp_ms": self._dsp_worst_ms,
             "xruns": self.xruns + self.stalls,   # dropouts: the driver's flags plus real stalls
+            "callback_errors": self.callback_errors,
+            "last_callback_error": self.last_callback_error,
         }
 
     @staticmethod
@@ -2375,8 +2698,24 @@ class AudioEngineManager:
                 e0 = float(np.dot(ch0, ch0))
                 e1 = float(np.dot(ch1, ch1))
                 if e0 > 1e-7 and e1 < 1e-8:
-                    mono_in = ch0
+                    wanted = 1
                 elif e1 > 1e-7 and e0 < 1e-8:
+                    wanted = 2
+                else:
+                    wanted = 0
+                # Hysteresis: a dead channel whose noise floor sits near the threshold would otherwise flip the
+                # layout block by block, and every flip is a 6 dB step (one channel vs. the average with silence)
+                if wanted == self._mic_layout:
+                    self._mic_layout_votes = 0
+                else:
+                    self._mic_layout_votes += 1
+                    if self._mic_layout_votes >= self.MIC_LAYOUT_SWITCH_BLOCKS or self._mic_layout < 0:
+                        self._mic_layout = wanted
+                        self._mic_layout_votes = 0
+                layout = self._mic_layout
+                if layout == 1:
+                    mono_in = ch0
+                elif layout == 2:
                     mono_in = ch1
                 else:
                     mono_in = self._scratch_mono[:frames]
@@ -2384,12 +2723,25 @@ class AudioEngineManager:
                     np.multiply(mono_in, 0.5, out=mono_in)
         else:
             mono_in = indata
-        in_rms = float(np.sqrt(np.dot(mono_in, mono_in) / float(max(frames, 1)) + 1e-12))
-        self.latest_in_db = max(-80.0, 20.0 * np.log10(in_rms))
+        # meters through math on plain floats: no NumPy scalar objects (or their ufunc dispatch) per block
+        in_rms = math.sqrt(float(np.dot(mono_in, mono_in)) / max(frames, 1) + 1e-12)
+        self.latest_in_db = max(-80.0, 20.0 * math.log10(in_rms))
 
-        if self.config.mic_muted:
+        muted = self.config.mic_muted
+        if muted and self._mute_gain == 0.0:  # fully muted (the fade-out already ran)
             outdata.fill(0.0)
             self.latest_out_db = -80.0
+            if not self.config.enable_onnx:
+                # The preset effects hear silence while muted, so their delay lines, reverb and filters settle as if
+                # the player had stopped talking. Left frozen, they replayed the last syllable before the mute (pitched,
+                # up to about -17 dBFS) the moment the mic came back. The mic itself never reaches them while muted. (The AI
+                # voice is left alone: it drops whatever was queued before a pause by itself.)
+                try:
+                    self.dsp.process_block(self._silence[:frames], use_onnx=False)
+                except Exception as exc:
+                    self.callback_errors += 1
+                    if self.callback_errors == 1:
+                        self.last_callback_error = f"{type(exc).__name__}: {exc}"
             dsp_ms = (time.perf_counter() - t0) * 1000.0
             self.latest_dsp_ms = dsp_ms
             if dsp_ms > self.peak_dsp_ms:
@@ -2400,13 +2752,54 @@ class AudioEngineManager:
                 self._dsp_worst_ms = dsp_ms
             return
 
-        if self.config.bypass_effects:
-            processed = mono_in
-        else:
+        bypass = self.config.bypass_effects
+        bypassed = bypass and self._bypass_applied
+        try:
+            # The effects run while bypassed too, their output unused, so their filters, delay lines, reverb and AI
+            # voice stay current: turning the bypass off fades into the effect as it is now. Skipping them froze
+            # whatever they held when the bypass went on, and the reverb tail of the words said just before it came
+            # back as a ghost echo after it.
             processed = self.dsp.process_block(mono_in, use_onnx=self.config.enable_onnx)
+            if bypassed:
+                processed = mono_in
+            elif bypass != self._bypass_applied:
+                # the bypass hotkey: crossfade between the effect and the raw voice over this block instead of
+                # switching mid-waveform (a click, and a level jump since the raw voice skips the limiter)
+                src, dst = (processed, mono_in) if bypass else (mono_in, processed)
+                ramp = self._fade_gain[:frames]
+                np.multiply(self._fade_steps[:frames], 1.0 / frames, out=ramp)
+                mixed = self._scratch_out[:frames]
+                np.subtract(dst, src, out=mixed)
+                np.multiply(mixed, ramp, out=mixed)
+                np.add(mixed, src, out=mixed)
+                processed = mixed
+                self._bypass_applied = bypass
+        except Exception as exc:
+            self.callback_errors += 1
+            if self.callback_errors == 1:
+                self.last_callback_error = f"{type(exc).__name__}: {exc}"
+            if not bypassed:
+                # sounddevice aborts the stream on any exception that leaves the callback: the voice would be gone
+                # until a restart. Send silence for this block (never the raw mic), count it, and keep streaming.
+                outdata.fill(0.0)
+                self.latest_out_db = -80.0
+                return
+            processed = mono_in  # bypassed: the raw voice was going out anyway, and still does
 
-        out_rms = float(np.sqrt(np.dot(processed, processed) / float(max(frames, 1)) + 1e-12))
-        self.latest_out_db = max(-80.0, 20.0 * np.log10(out_rms))
+        target = 0.0 if muted else 1.0
+        if self._mute_gain != target:
+            # mute / unmute fades over this one block (~5 ms) instead of cutting mid-waveform: no click for the team
+            prev = self._mute_gain
+            ramp = self._fade_gain[:frames]
+            np.multiply(self._fade_steps[:frames], (target - prev) / frames, out=ramp)
+            np.add(ramp, prev, out=ramp)
+            faded = self._scratch_out[:frames]
+            np.multiply(processed, ramp, out=faded)  # into scratch: in bypass, processed is the driver's input buffer
+            processed = faded
+            self._mute_gain = target
+
+        out_rms = math.sqrt(float(np.dot(processed, processed)) / max(frames, 1) + 1e-12)
+        self.latest_out_db = max(-80.0, 20.0 * math.log10(out_rms))
 
         if outdata.ndim > 1:
             outdata[:] = processed[:, None]  # one broadcast copy fills every channel
@@ -2471,6 +2864,12 @@ class AudioEngineManager:
             latency = STABILITY_LATENCY_S if self.config.stability_buffer else "low"
             self.xruns = 0
             self.stalls = 0
+            self.callback_errors = 0
+            self.last_callback_error = ""
+            self._mic_layout = -1
+            self._mic_layout_votes = 0
+            self._mute_gain = 0.0 if self.config.mic_muted else 1.0
+            self._bypass_applied = bool(self.config.bypass_effects)
             self._last_cb_t0 = 0.0
             self.peak_dsp_ms = 0.0
             self._dsp_blocks = 0
@@ -2608,17 +3007,33 @@ def run_audio_path_test(
     def to_db(value: float) -> float:
         return max(-80.0, 20.0 * float(np.log10(value + 1e-12)))
 
-    # 1. Microphone capture
-    mic = sd.rec(
+    # 1. Microphone capture, with as many channels as the engine opens (up to 2): a headset that only talks on its
+    # right channel is fine for the engine (it picks the live channel) and must not fail this test as "silent"
+    try:
+        mic_channels = min(2, max(1, int(sd.query_devices(in_idx)["max_input_channels"])))
+    except Exception:
+        mic_channels = 1
+    rec = sd.rec(
         int(2.0 * sample_rate),
         samplerate=sample_rate,
-        channels=1,
+        channels=mic_channels,
         dtype="float32",
         device=in_idx,
         extra_settings=shared_settings(in_idx),
     )
     sd.wait()
-    mic = np.ascontiguousarray(mic[:, 0])
+    rec = np.asarray(rec, dtype=np.float32).reshape(len(rec), -1)
+    if rec.shape[1] >= 2:
+        e0, e1 = float(np.dot(rec[:, 0], rec[:, 0])), float(np.dot(rec[:, 1], rec[:, 1]))
+        if e0 > 1e-7 and e1 < 1e-8:      # the same choice the callback makes
+            mic = rec[:, 0]
+        elif e1 > 1e-7 and e0 < 1e-8:
+            mic = rec[:, 1]
+        else:
+            mic = 0.5 * (rec[:, 0] + rec[:, 1])
+    else:
+        mic = rec[:, 0]
+    mic = np.ascontiguousarray(mic, dtype=np.float32)
     mic_peak_db = to_db(float(np.max(np.abs(mic))))
     mic_rms_db = to_db(float(np.sqrt(np.mean(mic * mic))))
     if mic_peak_db < -50.0:

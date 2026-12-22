@@ -189,8 +189,17 @@ class PresetLibrary:
             ],
         }
         tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        os.replace(tmp, self.path)
+        try:
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except BaseException:
+            # a full disk or a locked library: leave no half-written temp file behind (it lingered until the next
+            # successful save, and an antivirus lock on it made that save fail too)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
 
     def _commit(self, items: Dict[str, eng.VoiceParameters]) -> None:
         """The in-memory library only changes once the file has been written, so a failed save loses nothing."""

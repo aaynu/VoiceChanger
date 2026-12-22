@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import math
 import re
 import shutil
 import threading
@@ -152,6 +153,7 @@ class EngineBridge(QObject):
         self._report_sending = False
         self._flush_timer: Optional[QTimer] = None
         self._telemetry_timer: Optional[QTimer] = None
+        self._callback_errors_logged = 0  # muted-block count already written to the log
 
     # ======================================================================================================
     # lifecycle (call from the GUI thread)
@@ -540,6 +542,16 @@ class EngineBridge(QObject):
     def _tick(self) -> None:
         cfg = self.config
         t = self.engine.read_telemetry()
+        errors = int(t.get("callback_errors", 0))
+        if errors < self._callback_errors_logged:  # the engine restarted and its count began again
+            self._callback_errors_logged = 0
+        if errors > self._callback_errors_logged:
+            # once per burst, not per block: the log is what a problem report carries
+            applog.get_logger().warning(
+                "Audio callback raised; %d block(s) muted so far (first: %s)",
+                errors, self.engine.last_callback_error or "unknown",
+            )
+            self._callback_errors_logged = errors
         block_size = self._block_size()
         block_ms = block_size / cfg.sample_rate * 1000.0
         peak = t["peak_dsp_ms"] or t["dsp_ms"]
@@ -557,7 +569,8 @@ class EngineBridge(QObject):
                 "load": peak / block_ms if block_ms else 0.0,
                 "roundtrip_ms": block_ms * 2.0 + t["dsp_ms"] + driver_ms,
                 "driver_ms": driver_ms,
-                "xruns": int(t["xruns"]) + int(t["stalls"]),   # "dropouts" on screen: the driver's flags plus real stalls
+                # "dropouts" on screen: the driver's flags, real stalls, and blocks muted because the DSP raised
+                "xruns": int(t["xruns"]) + int(t["stalls"]) + errors,
                 "tag": "MUTED" if cfg.mic_muted else ("BYPASS" if cfg.bypass_effects else ((f"AI: {Path(cfg.onnx_model_path).stem}" if cfg.onnx_model_path else "AI Voice Model") if cfg.enable_onnx else cfg.active_preset)),
             }
         )
@@ -591,7 +604,11 @@ class EngineBridge(QObject):
         """Slider moves arrive far faster than filters should be redesigned, so they are coalesced."""
         if name not in PARAM_NAMES:
             return
-        self._pending[name] = float(value)
+        value = float(value)
+        if not math.isfinite(value):  # a NaN would pass straight into the filter designs and the audio callback
+            return
+        lo, hi = eng.PARAM_RANGES.get(name, (-math.inf, math.inf))
+        self._pending[name] = min(max(value, lo), hi)  # the bridge is the door to the engine: enforce the slider range
         if not self._flush_timer.isActive():
             self._flush_timer.start()
 
@@ -689,7 +706,9 @@ class EngineBridge(QObject):
 
     @pyqtSlot(float)
     def set_monitor_volume(self, volume: float) -> None:
-        self.config.monitor_volume = min(max(float(volume), 0.0), 1.0)
+        volume = float(volume)
+        if math.isfinite(volume):  # min/max let NaN through, and it would reach the headphones as the monitor gain
+            self.config.monitor_volume = min(max(volume, 0.0), 1.0)
 
     # ======================================================================================================
     # the player's own presets (a JSON library next to the profile) and preset files
@@ -1109,6 +1128,22 @@ class EngineBridge(QObject):
         self._publish_everything()
         self.profile_changed.emit({"path": str(Path(path).resolve()), "autoloaded": False})
         self._notify("success", "Profile loaded", Path(path).name)
+        self._sync_ai_model_with_config()
+
+    def _sync_ai_model_with_config(self) -> None:
+        """A loaded profile can switch the AI voice on, or name another model. Without loading it here the callback
+        would mute the voice (AI on, no model) until the next engine start, with nothing on screen saying why."""
+        cfg = self.config
+        streamer = self.engine.dsp.onnx_streamer
+        if not cfg.enable_onnx or (streamer.active and streamer.loaded_path == cfg.onnx_model_path):
+            return
+        if cfg.onnx_model_path:
+            self.load_onnx_model(cfg.onnx_model_path)  # reports success, a failure, or the HuBERT download
+            return
+        cfg.enable_onnx = False
+        self._notify("warning", "No Model Selected", "The profile turns the AI voice on but names no model.")
+        self.flags_changed.emit(self._flags_payload())
+        self.onnx_changed.emit(self._onnx_payload("No model selected."))
 
     @pyqtSlot(str)
     def load_onnx_model(self, path: str) -> None:
