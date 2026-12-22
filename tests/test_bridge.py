@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import json
 import random
@@ -1035,6 +1036,61 @@ def test_the_voice_picked_and_tuned_is_kept_for_the_next_run(isolated_home, fake
     try:
         assert b.last("preset_changed") == other
         assert b.obj.config.current_params == eng.TACTICAL_PRESETS[other]
+    finally:
+        b.close()
+
+
+def test_the_players_noise_gate_stays_with_every_built_in_preset(isolated_home, fake_sd, qapp):
+    """The gate is tuned to the mic and the room (a loud keyboard, a fan): a preset hotkey put it back to the preset's
+    own in the middle of a match, and the noise went through again. A saved preset keeps the gate saved with it."""
+    radio, omen, cute = "Tactical Comms (Radio)", "Deep Shadow (Omen)", "Female Cute (Airy)"
+    own = lambda name: eng.TACTICAL_PRESETS[name].gate_threshold_db  # noqa: E731
+    b = Bridge()
+    gate = lambda: b.obj.config.current_params.gate_threshold_db  # noqa: E731
+    try:
+        b.call("apply_preset", radio)
+        b.call("save_preset", "Quiet room")  # saved with Radio's own gate
+        b.call("set_param", "gate_threshold_db", -38.0)
+        b.obj._hotkey_pressed.emit(eng.Win32HotkeyListener.HK_PRESET_1)  # before the slider's move is even applied
+        assert pump(lambda: b.obj.config.active_preset == omen and b.last("preset_changed") == omen)
+        assert gate() == -38.0 == b.last("params_changed")["gate_threshold_db"]
+        assert b.obj.engine.dsp._snapshot.params.gate_threshold_db == -38.0
+        rest = {k: v for k, v in vars(eng.TACTICAL_PRESETS[omen]).items() if k not in ("name", "gate_threshold_db")}
+        assert {k: v for k, v in vars(b.obj.config.current_params).items() if k in rest} == rest
+        b.call("apply_preset", "Quiet room")
+        assert pump(lambda: gate() == own(radio))
+        b.call("apply_preset", cute)
+        assert pump(lambda: gate() == -38.0)
+        assert eng.TACTICAL_PRESETS[cute].gate_threshold_db == own(cute) != -38.0  # the preset itself is as it was
+        b.call("apply_preset", "Quiet room")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("preset_changed") == "Quiet room" and gate() == own(radio)
+        b.call("apply_preset", omen)  # and in the next run
+        assert pump(lambda: gate() == -38.0)
+        b.call("reset_to_preset")  # the way back
+        assert pump(lambda: gate() == own(omen))
+        b.call("apply_preset", cute)
+        assert pump(lambda: gate() == own(cute))
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        b.call("apply_preset", radio)
+        assert pump(lambda: gate() == own(radio))
+        path = isolated_home / "cwd" / "loud room.json"
+        eng.save_profile(eng.AppConfig(active_preset=omen, current_params=dataclasses.replace(
+            eng.preset_parameters(omen), gate_threshold_db=-30.0)), path)
+        b.call("load_profile", str(path))  # a profile's gate was set by hand too
+        b.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+        b.call("apply_preset", cute)
+        assert pump(lambda: gate() == -30.0)
+        b.call("reset_all", False)
+        b.wait("notify", where=lambda n: n["title"] == "Settings reset")
+        b.call("apply_preset", radio)
+        assert pump(lambda: gate() == own(radio))
     finally:
         b.close()
 

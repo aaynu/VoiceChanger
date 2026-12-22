@@ -105,6 +105,8 @@ REMEMBERED = (
 # without its sliders, or sliders without the preset they started from, is not restored).
 VOICE_PRESET_KEY = "voice/preset"
 VOICE_PARAMS_KEY = "voice/params"
+# The noise gate the player set by hand: it belongs to their mic and room, so every built-in preset plays with it
+VOICE_GATE_KEY = "voice/noise_gate"
 
 # Whether the player left the audio engine running: the next launch starts it again (see _resume_engine). Only Start
 # and Stop change it; quitting, signing out and a device that stops responding leave it as it was.
@@ -256,6 +258,7 @@ class EngineBridge(QObject):
         self._twins: set = set()  # names more than one device had at the same time (see engine.twin_devices)
         self._settings = None  # settings.ini (made on the bridge thread): what is remembered between runs
         self._voice_restored = False  # the voice came from settings.ini (it wins over the startup profile's)
+        self._own_gate: Optional[float] = None  # the noise gate set by hand, for every built-in preset (dBFS)
         self._voice_timer: Optional[QTimer] = None
 
     # ======================================================================================================
@@ -446,6 +449,12 @@ class EngineBridge(QObject):
                 cfg.current_params = eng._profile_params(raw)  # every number checked and clamped like a profile's
                 cfg.current_params.name = preset
                 self._voice_restored = True
+        gate = _remembered_value(settings.value(VOICE_GATE_KEY), float)
+        if gate is not None and math.isfinite(gate):
+            lo, hi = eng.PARAM_RANGES["gate_threshold_db"]
+            self._own_gate = min(max(gate, lo), hi)
+        elif self._voice_restored or self._profile_autoloaded:  # (settings from before the gate had its own key)
+            self._adopt_gate()
 
     def _remember_voice(self) -> None:
         """Keeps the voice as it sounds now for the next run: the preset, and every slider moved since it was picked.
@@ -460,6 +469,17 @@ class EngineBridge(QObject):
         params.update(self._pending)  # a slider move not flushed yet
         self._settings.setValue(VOICE_PRESET_KEY, self.config.active_preset)
         self._settings.setValue(VOICE_PARAMS_KEY, json.dumps(params, sort_keys=True))
+        if self._own_gate is None:
+            self._settings.remove(VOICE_GATE_KEY)
+        else:
+            self._settings.setValue(VOICE_GATE_KEY, self._own_gate)
+
+    def _adopt_gate(self) -> None:
+        """The voice came with its sliders (a profile): a gate that is not the built-in preset's own was set by hand."""
+        cfg = self.config
+        if cfg.active_preset in eng.TACTICAL_PRESETS:
+            gate = cfg.current_params.gate_threshold_db
+            self._own_gate = gate if gate != eng.TACTICAL_PRESETS[cfg.active_preset].gate_threshold_db else None
 
     def _remember(self, *names: str) -> None:
         """Keeps these settings for the next run (Qt writes settings.ini shortly after, and at shutdown)."""
@@ -1077,6 +1097,10 @@ class EngineBridge(QObject):
         params = self._params_for(name)
         if params is None:
             return
+        if self._own_gate is not None and name in eng.TACTICAL_PRESETS:
+            # The gate was tuned to the player's mic and room (a loud keyboard, a fan): every preset hotkey put it back
+            # to the preset's own, mid-match, and the noise went through again. A saved preset has its own on purpose.
+            params.gate_threshold_db = self._own_gate
         self._pending.clear()
         cfg = self.config
         cfg.active_preset = name
@@ -1091,6 +1115,7 @@ class EngineBridge(QObject):
         if self._params_for(self.config.active_preset) is None:
             self._notify("info", "Nothing to reset to", "The active preset is no longer available. Pick another one.")
             return
+        self._own_gate = None
         self.apply_preset(self.config.active_preset)
 
     @pyqtSlot(str, float)
@@ -1103,6 +1128,8 @@ class EngineBridge(QObject):
             return
         lo, hi = eng.PARAM_RANGES.get(name, (-math.inf, math.inf))
         self._pending[name] = min(max(value, lo), hi)  # the bridge is the door to the engine: enforce the slider range
+        if name == "gate_threshold_db":
+            self._own_gate = self._pending[name]
         if not self._flush_timer.isActive():
             self._flush_timer.start()
 
@@ -1437,6 +1464,7 @@ class EngineBridge(QObject):
             if f.name != "current_params":
                 setattr(cfg, f.name, getattr(defaults, f.name))
         cfg.current_params = eng.preset_parameters(cfg.active_preset)
+        self._own_gate = None
         self.engine.dsp.update_parameters(cfg.current_params)
         self.engine.dsp.onnx_streamer.unload()
 
@@ -1737,6 +1765,7 @@ class EngineBridge(QObject):
         if self._ai_load is not None:                   # the profile's model and switch win over one still loading
             self._ai_load.done, self._ai_load.wanted = self._ai_load_overtaken, False
         self._scan_devices()
+        self._adopt_gate()
         self._remember_all()                            # what the profile set is the player's latest choice
         self._apply_lite()
         self.engine.dsp.update_parameters(self.config.current_params)
