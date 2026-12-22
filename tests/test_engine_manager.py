@@ -6,6 +6,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import random
 import sys
 import threading
 import time
@@ -156,6 +157,24 @@ def started_engine(fake_sd, **cfg):
     manager = eng.AudioEngineManager(config, on_status=statuses.append)
     assert manager.start_engine(MIC, CABLE_IN, HEADPHONES), manager.last_error
     return manager, fake_sd.streams[-1] if not config.hear_myself else fake_sd.streams[-2], statuses
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_headset_in_another_usb_port_is_the_same_headset(seed):
+    """Windows lists it under a numbered name there: "Microphone (2- HyperX Cloud III)"."""
+    rnd = random.Random(seed)
+    model = rnd.choice(["HyperX Cloud III", "Razer Kraken V3", "Blue Yeti", "3D Audio (V2)"])
+    ports = rnd.sample(["", "2- ", "3- ", "12- "], 2)
+    saved, now = (f"Microphone ({p}{model}) [Windows WASAPI]" for p in ports)
+    others = ["Microphone (Webcam C920) [Windows WASAPI]", "Line In (Realtek(R) Audio) [Windows WASAPI]",
+              f"Chat Mic ({ports[1]}{model}) [Windows WASAPI]"]
+    entries = list(enumerate(rnd.sample([*others, now], 4)))
+    assert entries[eng._find_device(saved, entries)][1] == now
+    both = [*entries, (9, saved)]  # its own name wins while it is there
+    assert both[eng._find_device(saved, both)][1] == saved
+    assert eng._find_device(saved, list(enumerate(others))) is None  # another device is never taken for it
+    config = eng.AppConfig(input_device_name=saved)
+    assert entries[eng.pick_device_targets(config, entries, LABELS_OUT)[0]][1] == now
 
 
 def test_start_opens_the_right_stream(fake_sd):

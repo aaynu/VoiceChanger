@@ -25,6 +25,7 @@ import json
 import math
 import os
 import queue
+import re
 import sys
 from collections import OrderedDict
 import tempfile
@@ -4385,13 +4386,25 @@ def save_profile(config: AppConfig, path: Path) -> None:
 
 def _find_device(saved: str, entries: List[Tuple[int, str]]) -> Optional[int]:
     """Position of a saved device: its exact label first, then the first label that contains it; None when it is gone.
-    (Containment alone would take "USB Headset" for a saved "Headset".)"""
+    (Containment alone would take "USB Headset" for a saved "Headset".)
+
+    Last, the same device under Windows' other name for it: plugged into another USB port, "Microphone (HyperX Cloud
+    III)" is listed as "Microphone (2- HyperX Cloud III)". That was a different device here: V-COMMS went to another
+    microphone, or waited for the old name to come back for as long as the headset stayed in that port."""
     if not saved:
         return None
     for i, (_, label) in enumerate(entries):
         if label == saved:
             return i
-    return next((i for i, (_, label) in enumerate(entries) if saved in label), None)
+    contained = next((i for i, (_, label) in enumerate(entries) if saved in label), None)
+    if contained is not None:
+        return contained
+    wanted = _without_port_number(saved)
+    return next((i for i, (_, label) in enumerate(entries) if _without_port_number(label) == wanted), None)
+
+
+def _without_port_number(label: str) -> str:
+    return re.sub(r"\(\d+- ", "(", label)
 
 
 def _default_position(device_id: Optional[int], entries: List[Tuple[int, str]]) -> Optional[int]:
