@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 import random
+import subprocess
 import sys
 import threading
 import time
@@ -1186,6 +1187,26 @@ def test_wasapi_settings_only_for_wasapi(fake_sd):
     assert isinstance(eng.wasapi_shared_settings(MIC), eng.sd.WasapiSettings)
     assert eng.wasapi_shared_settings(6) is None  # MME device
     assert eng.wasapi_shared_settings(99) is None  # unknown device
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows COM")
+def test_the_engine_can_start_from_a_thread_of_its_own():
+    """PortAudio starts a WASAPI stream through COM, which it sets up only in the thread that loaded it. The engine runs
+    on another one, and only started because Qt's window system happens to make COM usable everywhere."""
+    code = """
+import ctypes, threading
+import engine as eng
+def com():
+    kind, qualifier = ctypes.c_int(-1), ctypes.c_int(-1)
+    got.append(ctypes.WinDLL("ole32").CoGetApartmentType(ctypes.byref(kind), ctypes.byref(qualifier)) & 0xFFFFFFFF)
+got = []
+for make in (lambda: None, lambda: eng.AudioEngineManager(eng.AppConfig()), lambda: eng.AudioEngineManager(eng.AppConfig())):
+    make()
+    t = threading.Thread(target=com); t.start(); t.join()
+print(*(hex(r) for r in got))
+"""
+    done = subprocess.run([sys.executable, "-c", code], cwd=Path(eng.__file__).parent, capture_output=True, text=True, timeout=120)
+    assert done.stdout.split()[1:] == ["0x0", "0x0"], done.stdout + done.stderr
 
 
 def test_the_callback_runs_as_pro_audio(fake_sd):

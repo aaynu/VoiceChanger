@@ -103,6 +103,23 @@ def hand_over_gil_quickly() -> None:
         sys.setswitchinterval(AUDIO_SWITCH_INTERVAL_S)
 
 
+_com_cookie = ctypes.c_void_p()
+
+
+def keep_com_ready() -> None:
+    """Every thread of this process may use COM from now on (Windows keeps its multithreaded apartment alive).
+    WASAPI is made of COM objects, and PortAudio sets COM up only in the thread that loads it. A stream started from
+    another one, and the engine runs on its own thread, fails with "Unanticipated host error" unless something else
+    has made that apartment. Qt's window system happens to, as a side effect; with a QCoreApplication the engine
+    never started."""
+    if sys.platform != "win32" or _com_cookie.value:
+        return
+    try:
+        ctypes.WinDLL("ole32").CoIncrementMTAUsage(ctypes.byref(_com_cookie))
+    except (OSError, AttributeError):
+        pass
+
+
 @contextlib.contextmanager
 def audio_thread_priority():
     """Inside it this thread has the priority Windows gives audio threads ("Pro Audio" of the multimedia class
@@ -3254,6 +3271,7 @@ class AudioEngineManager:
     _SKIP_FADE_OUT = tuple(np.ascontiguousarray(r[::-1]) for r in _SKIP_FADE_IN)
 
     def __init__(self, config: AppConfig, on_status: Optional[Callable[[str], None]] = None):
+        keep_com_ready()
         self.config = config
         self.on_status = on_status  # called synchronously by start/stop_engine, on the caller's thread
         self.status_text = "STOPPED"
@@ -3942,6 +3960,7 @@ def run_audio_path_test(
 
     # 1. Microphone capture, with as many channels as the engine opens (up to 2): a headset that only talks on its
     # right channel is fine for the engine (it picks the live channel) and must not fail this test as "silent"
+    keep_com_ready()
     try:
         mic_channels = min(2, max(1, int(sd.query_devices(in_idx)["max_input_channels"])))
     except Exception:
