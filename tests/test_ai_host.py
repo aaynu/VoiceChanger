@@ -250,6 +250,24 @@ def test_a_frozen_process_is_ended_though_it_never_takes_the_request():
         host.close()
 
 
+def test_a_pc_that_slept_during_a_conversion_keeps_its_ai_voice():
+    """The clock goes on while the PC sleeps: right after waking, a conversion that was running looks hours late."""
+    host = ai_host.AIHost()
+    try:
+        for hours in range(1, ITERATIONS + 1):  # another conversion each time
+            host._answer_by = time.monotonic() - 3600.0 * hours
+            assert host.alive
+            time.sleep(0.01)
+            assert host.alive
+        time.sleep(ai_host.LATE_GRACE_S)
+        host._answer_by = time.monotonic() - 60.0  # and a later one is not blamed for the one before
+        assert host.alive
+        host._answer_by = 0.0  # the answer came
+        assert host.alive and host.call("hello", timeout=5.0)["pid"] == host.pid
+    finally:
+        host.close()
+
+
 def test_a_model_that_only_fails_is_reported_broken(onnx_models):
     """A GPU Windows has reset answers every conversion with an error, from a process that is still there. One failed
     conversion is not that: the next good one clears it."""

@@ -2143,12 +2143,20 @@ class ONNXVoiceStreamer:
         hop = self.DIRECT_HOP
         seen_generation = self._feed_generation
         window = ZeroRollMirrorBuffer(self.DIRECT_WINDOW)
+        fresh = True  # the next hop does not follow on from the last one played: fade it in
+
+        def behind() -> bool:
+            # The output has run dry, and what was said meanwhile waits here: played in full, it would delay everything
+            # after it. (While the output still plays from its margin, nothing is lost and all of it is converted.)
+            return self._in_ring.available_read() > hop * 4 and not self._out_ring._primed
+
         while not stop.is_set():
             generation = self._feed_generation
             if generation != seen_generation:  # a pause ended: nothing from before it is converted or played now
                 seen_generation = generation
                 self._in_ring.skip_to(self._resume_write_pos)
                 window = ZeroRollMirrorBuffer(self.DIRECT_WINDOW)
+                fresh = True
 
             avail = self._in_ring.available_read()
             if avail < 0:
@@ -2157,8 +2165,9 @@ class ONNXVoiceStreamer:
             if avail < hop:
                 time.sleep(self.POLL_S)
                 continue
-            if avail > hop * 4:
+            if behind():
                 self._in_ring.skip_to_latest(hop * 2)
+                fresh = True
                 self.fell_behind += 1
                 self._skipped_at = (*self._skipped_at[-2:], time.monotonic())
 
@@ -2177,14 +2186,19 @@ class ONNXVoiceStreamer:
                 self.error_count += 1  # (nothing is written: silence, never the raw voice)
                 self._failed_in_a_row += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
+                fresh = True
                 continue
             if stop.is_set():
                 break  # a new worker may own the rings already
             self._failed_in_a_row = 0
             self.convert_ms = (time.perf_counter() - t_convert) * 1000.0
             self._update_preroll(self.convert_ms)
-            if self._feed_generation == seen_generation:
-                self._out_ring.write(out)
+            if self._feed_generation != seen_generation or behind():
+                continue
+            if fresh:
+                fresh = False
+                out = np.concatenate([out[: self.OVERLAP_SAMPLES] * self._fade_in, out[self.OVERLAP_SAMPLES :]])
+            self._out_ring.write(out)
 
     @property
     def hop_samples(self) -> int:

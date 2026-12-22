@@ -33,6 +33,7 @@ START_TIMEOUT_S = 40.0   # Python and onnxruntime starting (a first start is slo
 LOAD_TIMEOUT_S = 180.0   # one model file (HuBERT is ~360 MB: a slow disk, an old GPU compiling its shaders)
 RUN_TIMEOUT_S = 20.0     # a test run while loading (the first one compiles the GPU's shaders)
 LIVE_TIMEOUT_S = 5.0     # a conversion once loaded; Windows resets a GPU that does not answer for ~2 s: it never will
+LATE_GRACE_S = 1.5       # how much longer than that a call may take, from when it is first seen to be late (see alive)
 EXIT_TIMEOUT_S = 3.0     # after the pipe closes, before the process is ended the hard way
 
 _live: "weakref.WeakSet[AIHost]" = weakref.WeakSet()
@@ -242,6 +243,7 @@ class AIHost:
             theirs.close()  # only the other process holds that end now: this side is told when it ends
         self._closed = False
         self._answer_by = 0.0  # time.monotonic() by which the running call must be over (0: none is running)
+        self._late = (0.0, 0.0)  # the _answer_by last found to have passed, and when that was
         _live.add(self)
         try:
             self.info = self.call("hello", timeout=START_TIMEOUT_S)
@@ -255,11 +257,16 @@ class AIHost:
 
     @property
     def alive(self) -> bool:
-        if 0.0 < self._answer_by < time.monotonic():
+        answer_by, now = self._answer_by, time.monotonic()
+        if 0.0 < answer_by < now:
             # It does not even take the request: a chunk is bigger than the pipe's buffer, and writing it has no time
-            # limit. Ending the process ends that write (V-COMMS looks here a few times a second, see broken()).
-            self._proc.kill()
-            return False
+            # limit. Ending the process ends that write (V-COMMS looks here every second, see broken()). Not at the
+            # first look: that clock goes on while the PC sleeps, and after waking the answer needs a moment.
+            if self._late[0] != answer_by:
+                self._late = (answer_by, now)
+            elif now - self._late[1] > LATE_GRACE_S:
+                self._proc.kill()
+                return False
         return not self._closed and self._proc.poll() is None
 
     def open(self, path: str, threads: int = 2, fixed: Optional[Dict[str, int]] = None) -> RemoteSession:
@@ -277,7 +284,7 @@ class AIHost:
         with self._lock:
             if self._closed:
                 raise HostGone("the AI voice's process was closed")
-            self._answer_by = time.monotonic() + timeout + 1.0
+            self._answer_by = time.monotonic() + timeout
             try:
                 self._conn.send(request)
                 if not self._conn.poll(timeout):

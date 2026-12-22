@@ -242,18 +242,80 @@ def test_a_model_that_is_not_rvc_gives_every_sample_back_in_order(onnx_models, b
         out = _paced(streamer, raw, block)
         assert streamer.error_count == 0, streamer.last_error
         # The model halves its input, which is exact, and no two samples are the same: each one played names the one it
-        # came from. (A busy PC may add a gap, with 16 faded samples on either side of it.)
+        # came from. (The first hop fades in over 960 samples. A busy PC may add a gap: another delay after it.)
         played = np.flatnonzero(out)
         assert 1024 <= played[0] <= 1024 + 960 + 3 * block + 4800, played[0]  # one hop, 20 ms, and what the PC adds
+        played = played[960:]
         order = np.argsort(raw)
         found = order[np.minimum(np.searchsorted(raw[order], out[played] * 2.0), len(raw) - 1)]
-        exact = raw[found] == out[played] * 2.0
-        assert len(played) > 0.7 * len(raw) and exact.mean() > 0.95
-        assert np.all(np.diff(found[exact]) > 0) and np.all(found[exact] <= played[exact] - 1024)
+        delays, samples = np.unique((played - found)[raw[found] == out[played] * 2.0], return_counts=True)
+        assert len(played) > 0.7 * len(raw)
+        assert samples[samples > 200].sum() > 0.95 * len(played) and delays[samples > 200].min() >= 1024
         assert 40.0 < streamer.delay_ms() < 200.0
     finally:
         streamer.unload()
     assert streamer.delay_ms() == 0.0
+
+
+class Halves:
+    """A model that is not RVC, in this process, whose conversions can be made to stall."""
+
+    def __init__(self):
+        self.stall = 0.0
+
+    def run(self, _names, feed):
+        stall, self.stall = self.stall, 0.0
+        time.sleep(stall)
+        return [next(iter(feed.values())) * 0.5]
+
+    def get_providers(self):
+        return ["CPUExecutionProvider"]
+
+
+@pytest.fixture
+def halves(onnx_models):
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["direct"]))[0]
+    streamer.session = Halves()
+    yield streamer
+    streamer.unload()
+
+
+def test_a_model_that_is_not_rvc_starts_without_a_click(halves):
+    """The voice comes back 40 ms after an unmute, when the callback's own fade-in is long over: it fades in itself."""
+    steady = 0.5 * 0.3 * 2 * np.pi * 150.0 / 48000
+    for n in range(6):  # (another point of the wave each time)
+        tone = 0.3 * np.sin(2 * np.pi * 150.0 * np.arange(12288) / 48000 + n)
+        out = _paced(halves, tone.astype(np.float32), 256)
+        first = np.flatnonzero(np.abs(out) > 1e-4)[0]
+        assert np.abs(out).max() > 0.1
+        assert np.abs(np.diff(out[: first + 1024])).max() < 1.5 * steady, "a click at the start"
+        time.sleep(eng.ONNXVoiceStreamer.STALE_OUTPUT_S + 0.05)  # muted
+
+
+def test_a_stall_the_margin_covers_loses_no_speech(halves):
+    """After a first stall the output runs late enough to hide the next one: what waits meanwhile is converted then, and
+    only skipped once the output has run dry anyway."""
+    halves._convert_peak_ms = 1000.0  # (the margin after a long stall: its maximum, 160 ms)
+    halves._update_preroll(0.0)
+    raw = np.random.default_rng(1).permutation(np.linspace(0.1, 0.9, 72000, dtype=np.float32))
+    threading.Timer(0.8, lambda: setattr(halves.session, "stall", 0.11)).start()
+    out = _paced(halves, raw, 256)
+    played = np.flatnonzero(out)
+    assert played[0] >= 1024 + 7680 - 256
+    assert halves.fell_behind == 0 and np.all(np.diff(played) == 1)  # not one sample missing
+    delay = played[0] - np.flatnonzero(raw[:2048] * 0.5 == out[played[0] + 2000])[0] + 2000
+    assert np.array_equal(out[delay + 1024 : 71000], raw[1024 : 71000 - delay] * 0.5)
+
+
+def test_after_a_stall_that_left_a_gap_the_voice_is_not_late_for_good(halves):
+    threading.Timer(0.5, lambda: setattr(halves.session, "stall", 0.6)).start()
+    raw = np.random.default_rng(2).permutation(np.linspace(0.1, 0.9, 96000, dtype=np.float32))
+    out = _paced(halves, raw, 256)
+    assert halves.fell_behind >= 1 and halves.error_count == 0
+    index = {float(v): i for i, v in enumerate(raw * 0.5)}
+    late = [i - index[float(v)] for i, v in enumerate(out) if i > 90000 and float(v) in index]
+    assert late and max(late) < 1024 * 3 + 7680 + 2048  # two hops kept, the one being filled, the longest margin
 
 
 @pytest.mark.parametrize("model", ["direct", "rvc_okada"])
