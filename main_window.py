@@ -14,6 +14,7 @@ from pathlib import Path
 from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, QRectF, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPalette, QPixmap
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
+from PyQt6 import sip
 import qfluentwidgets
 from qfluentwidgets import (
     Action,
@@ -39,6 +40,7 @@ from views.widgets import Toasts
 
 THEME_KEYS = {"auto": Theme.AUTO, "light": Theme.LIGHT, "dark": Theme.DARK}
 MICA_MIN_BUILD = 22000  # Windows 11
+HUBERT_CANCEL_WAIT_MS = 2000  # quitting mid-download: how long the download may take to stop between two chunks
 
 
 def mica_supported() -> bool:
@@ -122,6 +124,7 @@ class MainWindow(FluentWindow):
         self.toasts = Toasts(self)
         self.settings = settings
         self._quitting = False
+        self._hubert_workers: list = []  # HuBERT downloads started from this window (stopped when it quits)
         self._session_ending = False
         self._engine_live = False
         self._first_show = True
@@ -378,6 +381,7 @@ class MainWindow(FluentWindow):
         def start_download() -> None:
             dialog.set_downloading()
             worker = HuBERTDownloadWorker(parent=dialog)
+            self._hubert_workers = [w for w in self._hubert_workers if w.isRunning()] + [worker]
             dialog.cancelButton.clicked.connect(worker.cancel)
             worker.progress.connect(dialog.update_progress)
 
@@ -530,7 +534,22 @@ class MainWindow(FluentWindow):
     def shutdown_engine(self) -> None:
         """Stops audio and hotkeys. Safe to call more than once; also wired to QApplication.aboutToQuit."""
         self._stop_theme_listener()
+        self._stop_hubert_downloads()
         self.bridge.request_shutdown()
+
+    def _stop_hubert_downloads(self) -> None:
+        """A HuBERT download still running at quit: its thread belongs to the download dialog, and Qt aborts the whole
+        process when a running thread is destroyed with its parent (a crash on exit, and up to 360 MB of partial file
+        left behind). Cancel it; one stuck in a network read (up to its 25 s timeout) is let go instead of destroyed."""
+        workers, self._hubert_workers = self._hubert_workers, []
+        for worker in workers:
+            if not worker.isRunning():
+                continue
+            worker.cancel()
+            if worker.wait(HUBERT_CANCEL_WAIT_MS):
+                continue  # stopped between two chunks and deleted its partial file
+            worker.setParent(None)
+            sip.transferto(worker, None)  # nothing destroys it now: it ends on its own, or with the process
 
     def _stop_theme_listener(self) -> None:
         listener = self.themeListener

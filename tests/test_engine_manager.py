@@ -104,6 +104,25 @@ def test_start_opens_the_right_stream(fake_sd):
     assert stream.closed and not manager.is_running and statuses[-1] == "STOPPED"
 
 
+def test_start_shortens_the_gil_switch_interval(fake_sd):
+    """CPython lets a thread run Python code for 5 ms before handing the GIL to one that wants it, so the audio
+    callback could wait a whole 256-sample block behind the window or the AI voice worker. Starting the engine brings
+    that down to 0.5 ms, and never raises a shorter interval set by someone else."""
+    import sys
+
+    before = sys.getswitchinterval()
+    try:
+        sys.setswitchinterval(0.005)  # CPython's default
+        manager, _stream, _ = started_engine(fake_sd)
+        assert sys.getswitchinterval() <= eng.AUDIO_SWITCH_INTERVAL_S + 1e-9
+        manager.stop_engine()
+        sys.setswitchinterval(0.0002)
+        started_engine(fake_sd)[0].stop_engine()
+        assert abs(sys.getswitchinterval() - 0.0002) < 1e-9
+    finally:
+        sys.setswitchinterval(before)
+
+
 def test_stability_buffer_asks_for_more_latency(fake_sd):
     manager, stream, _ = started_engine(fake_sd, stability_buffer=True)
     assert stream.kwargs["latency"] == eng.STABILITY_LATENCY_S
@@ -160,9 +179,76 @@ def test_mute_bypass_and_monitor(fake_sd, seed):
     assert np.abs(got).max() > 0  # the processed voice reaches the headphones ...
     assert np.abs(got).max() <= np.abs(np.concatenate([h[0] for h in heard])).max() * cfg.monitor_volume + 1e-6  # ... at the monitor volume
     cfg.hear_myself = False
+    monitor.run_block()  # the fade-out block (see test_hear_myself_fades_in_and_out)
     assert not monitor.run_block().any()
     manager.stop_engine()
     assert monitor.closed
+
+
+def test_hear_myself_fades_in_and_out(fake_sd):
+    """The headphones used to get the voice switched in and out mid-waveform: a click in the player's ears every time
+    Hear Myself was toggled, the monitor opened, or the voice came back after the monitor ran dry."""
+    manager, stream, _ = started_engine(fake_sd, hear_myself=True, monitor_volume=1.0, bypass_effects=True)
+    dc = np.full(256, 0.5, np.float32)  # a constant: what the headphones get is the fade's envelope
+    indata = np.stack([dc, dc], axis=1)
+    up = np.arange(1, 257, dtype=np.float32) / 256
+    after_gap = up.copy()  # the ring also fades in the first 16 samples after it ran dry
+    after_gap[:16] *= eng.WaitFreeSpscRingBuffer._FADE_IN_RAMPS[16]
+    for _ in range(3):
+        stream.run_block(indata)  # past the bypass crossfade: the raw constant goes out
+    assert manager.start_monitor(HEADPHONES)  # a fresh monitor (empty ring)
+    monitor = fake_sd.streams[-1]
+    assert not monitor.run_block().any()  # nothing to play yet
+    for _ in range(3):
+        stream.run_block(indata)
+    got = monitor.run_block()
+    assert np.allclose(got[:, 0], 0.5 * up, atol=1e-6) and np.array_equal(got[:, 0], got[:, 1])  # fades in
+    stream.run_block(indata)
+    assert np.allclose(monitor.run_block()[:, 0], 0.5, atol=1e-6)
+    manager.config.hear_myself = False
+    assert np.allclose(monitor.run_block()[:, 0], 0.5 * (1.0 - up), atol=1e-6)  # fades out
+    for _ in range(12):
+        assert not monitor.run_block().any()  # and stays silent
+    manager.config.hear_myself = True  # on again: the ring is long empty, so it primes and fades in again
+    for _ in range(3):
+        stream.run_block(indata)
+    assert np.allclose(monitor.run_block()[:, 0], 0.5 * after_gap, atol=1e-6)
+    for _ in range(12):
+        monitor.run_block()  # the main stream stalls: the monitor runs dry and is faded out under its silence
+    for _ in range(3):
+        stream.run_block(indata)
+    assert np.allclose(monitor.run_block()[:, 0], 0.5 * after_gap, atol=1e-6)  # the voice comes back faded in
+    manager.stop_engine()
+
+
+def test_hear_myself_volume_changes_are_ramped(fake_sd):
+    """The headphones got the new volume from one block to the next: dragging the slider was a zipper of small steps,
+    and a big jump a click. A change now ramps across one block."""
+    manager, stream, _ = started_engine(fake_sd, hear_myself=True, monitor_volume=0.8, bypass_effects=True)
+    dc = np.full(256, 0.5, np.float32)
+    indata = np.stack([dc, dc], axis=1)
+    ring = manager.monitor_ring
+
+    def last_written():
+        end = ring._write_pos
+        return np.array([ring._buf[i & ring.mask] for i in range(end - 256, end)], np.float32)
+
+    for _ in range(3):
+        stream.run_block(indata)
+    assert np.allclose(last_written(), 0.4)
+    manager.config.monitor_volume = 0.2
+    stream.run_block(indata)
+    steps = np.arange(1, 257, dtype=np.float32) / 256
+    assert np.allclose(last_written(), 0.5 * (0.8 - 0.6 * steps), atol=1e-6)  # from 0.8 to 0.2 across the block
+    stream.run_block(indata)
+    assert np.allclose(last_written(), 0.1)
+    manager.config.hear_myself = False
+    manager.config.monitor_volume = 1.0  # changed while off: switched on, it starts there (the monitor fades in anyway)
+    stream.run_block(indata)
+    manager.config.hear_myself = True
+    stream.run_block(indata)
+    assert np.allclose(last_written(), 0.5)
+    manager.stop_engine()
 
 
 def test_monitor_never_on_the_cable(fake_sd):
@@ -207,9 +293,16 @@ def test_ai_model_only_loads_when_the_ai_voice_is_on(fake_sd, onnx_models):
     manager = eng.AudioEngineManager(eng.AppConfig(onnx_model_path=str(onnx_models["rvc_okada"]), enable_onnx=False))
     assert manager.start_engine(MIC, CABLE_IN, None)
     assert not manager.dsp.onnx_streamer.active and manager.onnx_message == ""
+    assert manager.read_telemetry()["ai_delay_ms"] == 0.0
     manager.config.enable_onnx = True
     assert manager.start_engine(MIC, CABLE_IN, None)
     assert manager.dsp.onnx_streamer.active and manager.onnx_message.startswith("RVC Loaded")
+    # the round trip on the Live page includes the AI voice's buffering (two hops queued + one chunk) and conversion
+    manager.dsp.onnx_streamer.convert_ms = 42.0
+    assert manager.read_telemetry()["ai_delay_ms"] == pytest.approx(340.0 + 42.0)
+    manager.config.enable_onnx = False  # switched back to the presets: no AI delay in the estimate
+    assert manager.read_telemetry()["ai_delay_ms"] == 0.0
+    manager.config.enable_onnx = True
     manager.config.onnx_model_path = str(onnx_models["rvc_no_hubert"])
     assert manager.start_engine(MIC, CABLE_IN, None)
     assert not manager.dsp.onnx_streamer.active and manager.onnx_message.startswith("NEED_HUBERT")
@@ -529,6 +622,59 @@ def test_a_dsp_exception_mutes_the_block_instead_of_ending_the_stream(fake_sd, m
     manager.stop_engine()
 
 
+def test_callback_silence_is_measured_from_the_last_callback(fake_sd):
+    manager, stream, _ = started_engine(fake_sd)
+    assert manager.callback_silence_s() == 0.0  # no callback yet: nothing to judge
+    stream.run_block(np.zeros((256, 2), np.float32))
+    first = manager.callback_silence_s()
+    assert 0.0 < first < 1.0 and manager.callback_silence_s() >= first
+    manager.stop_engine()
+    assert manager.callback_silence_s() == 0.0
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_invalid_mic_samples_are_taken_as_silence(fake_sd, bad):
+    """One NaN or inf sample from the driver used to poison every filter, delay line and the reverb for good: the voice
+    stayed silent (or noise) until a restart. The bad block now counts as silence, and the voice carries on as if the
+    mic had sent silence for that block."""
+    glitched, _, _ = started_engine(fake_sd)
+    clean, _, _ = started_engine(fake_sd)
+    a, b = [s for s in fake_sd.streams if s.kind == "duplex"][-2:]
+    for p in (glitched, clean):  # a preset with reverb and a pitch shift: long memories to poison
+        p.dsp.update_parameters(eng.preset_parameters(list(eng.TACTICAL_PRESETS)[0]))
+    for i in range(12):
+        mono = tone(256, 180.0 + 20 * i, amp=0.3)
+        good = np.stack([mono, mono], axis=1)
+        sent = good.copy()
+        if i == 4:
+            sent[100, 0] = sent[37, 1] = bad
+            good = np.zeros_like(good)
+        out_a, out_b = a.run_block(sent), b.run_block(good)
+        assert np.all(np.isfinite(out_a)) and np.isfinite(glitched.latest_in_db) and np.isfinite(glitched.latest_out_db)
+        assert np.allclose(out_a, out_b, atol=1e-6), f"block {i}"
+    assert np.abs(out_a).max() > 0.01  # the voice is back
+    stats = glitched.read_session_stats()
+    assert stats["callback_errors"] == 1 and "invalid samples" in stats["last_callback_error"]
+    glitched.config.bypass_effects = True  # the raw voice path never forwards them either
+    for _ in range(3):
+        mono = tone(256)
+        mono[5] = bad
+        assert np.all(np.isfinite(a.run_block(np.stack([mono, mono], axis=1))))
+    glitched.stop_engine()
+    clean.stop_engine()
+
+
+def test_invalid_effect_output_never_reaches_the_game(fake_sd, monkeypatch):
+    manager, stream, _ = started_engine(fake_sd, hear_myself=True)
+    broken = np.full(256, np.nan, np.float32)
+    monkeypatch.setattr(manager.dsp, "process_block", lambda block, use_onnx=False: broken)
+    out = stream.run_block(np.stack([tone(256)] * 2, axis=1))
+    assert not out.any() and manager.latest_out_db == -80.0
+    assert manager.callback_errors == 1 and "effects produced invalid samples" in manager.last_callback_error
+    assert np.all(np.isfinite(manager.monitor_ring._buf))
+    manager.stop_engine()
+
+
 def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
     """A mic on the left channel whose right channel carries a noise floor near the 'dead channel' threshold used to
     flip between left-only and the average block by block: a 6 dB level step every 5 ms."""
@@ -542,10 +688,33 @@ def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
         out = stream.run_block(np.stack([mono, right], axis=1))
         peaks.append(float(np.abs(out[:, 0]).max()))
     assert max(peaks[1:]) - min(peaks[1:]) < 0.01, peaks
-    # a real change (the mic moves to the right channel) is still followed, after a short hold
+    # a real change (the mic moves to the right channel) is still followed, after a short hold, and crossfaded: the
+    # block that switches fades from the old choice (the average, so half the voice) into the right channel alone
+    assert manager._mic_layout == 0
+    blocks, layouts = [], []
     for _ in range(12):
-        out = stream.run_block(np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1))
-    assert abs(float(np.abs(out[:, 0]).max()) - 0.3) < 0.01
+        blocks.append(stream.run_block(np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1))[:, 0])
+        layouts.append(manager._mic_layout)
+    assert abs(float(np.abs(blocks[-1]).max()) - 0.3) < 0.01
+    switch = layouts.index(2)
+    ramp = np.arange(1, 257) / 256
+    assert np.allclose(blocks[switch], tone(256, 220.0, amp=0.3) * (0.5 + 0.5 * ramp), atol=1e-6)
+    manager.stop_engine()
+
+
+def test_one_sided_mic_keeps_its_channel_through_digital_silence(fake_sd):
+    """Headsets with built-in noise suppression send exact zeros on both channels between words. The channel choice
+    read that as 'average both', so a right-only mic dropped to half level during every pause and the next word
+    started 6 dB down for ~43 ms before stepping up. Silence on both channels now keeps the choice."""
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)
+    right = lambda: np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1)  # noqa: E731
+    for _ in range(5):
+        stream.run_block(right())
+    for _ in range(30):  # a pause: digital silence on both channels
+        stream.run_block(np.zeros((256, 2), np.float32))
+    assert manager._mic_layout == 2
+    out = stream.run_block(right())[:, 0]
+    assert np.allclose(out, tone(256, 220.0, amp=0.3), atol=1e-6)  # the next word at full level from its first sample
     manager.stop_engine()
 
 

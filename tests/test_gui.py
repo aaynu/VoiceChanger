@@ -126,6 +126,20 @@ def test_preset_tiles_drive_the_engine(window, seed):
     assert (window.liveView._tiles[name].parent() is window.liveView.femaleGrid) == in_female
 
 
+def test_round_trip_readout_names_the_ai_voice_delay(window):
+    """The round-trip estimate left out the AI voice's buffering, so it read ~17 ms while teammates heard the AI voice
+    about 0.4 s late. The bridge now adds it, and the Live page says where it comes from."""
+    live = window.liveView
+    base = {"tag": "Deep Shadow (Omen)", "running": True, "in_db": -30.0, "out_db": -30.0, "dsp_ms": 0.3,
+            "peak_dsp_ms": 0.4, "load": 0.1, "xruns": 0, "driver_ms": 6.0, "block_ms": 5.33, "block_size": 256}
+    live._stats_at = 0.0
+    live.update_status({**base, "roundtrip_ms": 17.0, "ai_delay_ms": 0.0})
+    assert live.roundtripStat._value == "~17.0 ms" and "AI" not in live.roundtripStat._detail
+    live._stats_at = 0.0
+    live.update_status({**base, "roundtrip_ms": 417.0, "ai_delay_ms": 400.0})
+    assert live.roundtripStat._value == "~417 ms" and live.roundtripStat._detail.endswith("+ 400 ms AI voice")
+
+
 def test_ai_switch_dims_presets_without_a_permanent_effect(window):
     live = window.liveView
     assert live.tileGrid.graphicsEffect() is None  # nothing dims the tiles while the AI voice is off
@@ -211,6 +225,65 @@ def test_path_test_results_render(window, fake_sd):
     window.devicesView.testButton.click()
     assert pump(lambda: window.devicesView.resultsLayout.count() == 4, timeout=20)  # summary + 3 stages
     assert window.devicesView.testButton.isEnabled()
+
+
+def test_first_run_setup_steps(window, fake_sd, monkeypatch):
+    """The first-run setup had no test at all. Each step's text, icon and button follow what Windows reports, the mic
+    picked there is the Devices page's mic, and the test step follows the real test."""
+    import firstrun
+    import winintegration as wi
+
+    opened = []
+    monkeypatch.setattr(wi, "open_uri", lambda uri: opened.append(uri) or True)
+    monkeypatch.setattr(wi, "mic_privacy", lambda: "desktop_apps_off")
+    monkeypatch.setattr(wi, "cable_status", lambda: {"input": "ok", "output": "disabled"})
+    dialog = firstrun.FirstRunDialog(window)
+    dv = window.devicesView
+    try:
+        mics = [dialog.micCombo.itemText(i) for i in range(dialog.micCombo.count())]
+        assert mics and not [m for m in mics if "CABLE" in m.upper()]  # CABLE Output is never offered as the mic
+        dialog.micCombo.setCurrentIndex(len(mics) - 1)
+        assert dv.inputCombo.currentText() == mics[-1]  # chosen here = chosen on the Devices page
+        assert pump(lambda: window.bridge._selected["input"] is not None)
+
+        assert "desktop apps" in dialog.privacyText.text() and not dialog.privacyButton.isHidden()
+        dialog.privacyButton.click()
+        assert "turned off" in dialog.cableText.text()
+        dialog.cableButton.click()
+        monkeypatch.setattr(wi, "cable_status", lambda: {"input": "missing", "output": "missing"})
+        dialog.refresh()
+        assert "isn't installed" in dialog.cableText.text() and dialog.cableButton.text() == "Get VB-CABLE"
+        dialog.cableButton.click()
+        assert opened == [wi.PRIVACY_MIC_URI, wi.SOUND_SETTINGS_URI, wi.VB_CABLE_URL]
+        monkeypatch.setattr(wi, "mic_privacy", lambda: "ok")
+        monkeypatch.setattr(wi, "cable_status", lambda: {"input": "ok", "output": "ok"})
+        dialog.refresh()
+        assert dialog.privacyButton.isHidden() and dialog.cableText.text().startswith("CABLE Input found")
+
+        window.liveView.engineButton.click()  # the test needs the devices to itself
+        assert pump(lambda: not dialog.testButton.isEnabled())
+        assert dialog.testText.text().startswith("Stop the audio engine")
+        window.liveView.engineButton.click()
+        assert pump(lambda: dialog.testButton.isEnabled())
+
+        fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+        fake_sd.playrec_fn = lambda sent: sent * 0.9
+        before = dialog.testText.text()
+        dialog.testButton.click()
+        assert pump(lambda: dialog.testText.text().startswith("Passed"), timeout=20)
+        assert before != dialog.testText.text() and dialog.testButton.isEnabled()
+
+        # a test the bridge turns down (the engine was started from a hotkey meanwhile) never says "Testing"
+        window.liveView.engineButton.click()
+        assert pump(lambda: not dialog.testButton.isEnabled())
+        dialog._run_test()
+        pump(timeout=0.3)
+        assert not dialog.testText.text().startswith("Testing")
+        window.liveView.engineButton.click()
+        assert pump(lambda: window.liveView._state == "stopped")
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
 
 
 # ------------------------------------------------------------------------------------------------ settings page
@@ -377,6 +450,9 @@ def test_hubert_download_hands_the_model_to_the_bridge_thread(window, onnx_model
         def cancel(self):
             pass
 
+        def isRunning(self):
+            return False  # done as soon as it starts
+
         def start(self):
             self.progress.emit(100, 1.0, 1.0)
             self.finished.emit(True, "ok")
@@ -395,6 +471,45 @@ def test_hubert_download_hands_the_model_to_the_bridge_thread(window, onnx_model
     dialogs[-1].yesButton.click()
     assert pump(lambda: window.bridge.config.enable_onnx, timeout=10)
     assert load_threads == [False]  # loaded on the bridge thread, not the GUI thread
+
+
+def test_quitting_mid_download_stops_the_download_first(window, monkeypatch):
+    """Quitting during the HuBERT download destroyed the dialog with the download thread still running inside it, and
+    Qt aborts the whole process then (a crash on exit). Quitting now cancels the download; one that cannot stop in
+    time is detached from the dialog, so destroying the window cannot take it along."""
+    import main_window
+    from PyQt6.QtCore import QThread
+
+    class SlowWorker(QThread):
+        progress = pyqtSignal(int, float, float)
+        finished = pyqtSignal(bool, str)
+        hold_s = 0.0  # how long a cancel goes unnoticed (a network read that has not returned yet)
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.hold, self.cancelled = SlowWorker.hold_s, threading.Event()
+
+        def cancel(self):
+            self.cancelled.set()
+
+        def run(self):
+            self.cancelled.wait()
+            time.sleep(self.hold)
+
+    monkeypatch.setattr(main_window, "HuBERTDownloadWorker", SlowWorker)
+    monkeypatch.setattr(main_window, "HUBERT_CANCEL_WAIT_MS", 300)
+    workers = []
+    for hold in (0.0, 1.5):
+        SlowWorker.hold_s = hold
+        window.prompt_hubert_download("voice.onnx")
+        window.findChildren(main_window.HuBERTDownloadDialog)[-1].yesButton.click()
+        workers.append(window._hubert_workers[-1])
+    quick, stuck = workers
+    assert quick.isRunning() and stuck.isRunning() and stuck.parent() is not None
+    window.shutdown_engine()
+    assert quick.cancelled.is_set() and quick.isFinished()
+    assert stuck.cancelled.is_set() and stuck.isRunning() and stuck.parent() is None  # let go, not destroyed
+    assert stuck.wait(5000)  # it ends on its own (and before this test hands the window to the fixture)
 
 
 def test_second_launch_shows_the_window(window):

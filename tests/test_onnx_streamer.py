@@ -242,8 +242,10 @@ def test_worker_streams_converted_voice_and_never_leaks_the_raw_one(onnx_models,
         want = f * 2 ** (semis / 12)
         assert abs(streamed_freq(out, first[0]) - want) / want < 0.02
         assert streamer.error_count == 0, streamer.last_error
+        assert streamer.convert_ms > 0.0 and streamer.delay_ms() == pytest.approx(340.0 + streamer.convert_ms)
     finally:
         streamer.unload()
+    assert streamer.delay_ms() == 0.0 and streamer.convert_ms == 0.0
 
 
 def test_worker_goes_quiet_after_speech_and_fades(onnx_models):
