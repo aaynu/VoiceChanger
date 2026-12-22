@@ -2838,6 +2838,10 @@ class RealTimeDSPChain:
     HF_HISTORY = 8192  # > the pitch shifter's longest delay (~2000) + the largest block (2048)
     LIMIT_CEILING = 0.891  # -1.0 dBFS: the output never goes past it
     LIMIT_KNEE = 0.5       # -6 dBFS: below it the output stage is exactly linear
+    # A voice louder than this is turned down before it gets there, at once, and comes back up after a while
+    RIDE_PEAK = 0.8
+    RIDE_HOLD_S = 0.05
+    RIDE_RELEASE_S = 0.2
     # The gate opens at the preset's threshold and only closes once the level has stayed GATE_HYSTERESIS below it for
     # GATE_HOLD_S. With one threshold and no hold, a level hovering at it (a word's tail, a fan or a hum near the
     # threshold) flipped the gate open and shut block by block: the fast attack pumped the gain up a little each time
@@ -2908,7 +2912,7 @@ class RealTimeDSPChain:
         # How much of the band to restore, sample by sample at the same positions, and how late both are read
         self._restore_hist = np.zeros(self.HF_HISTORY, dtype=np.float32)
         self._restore_ramp = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
-        self._restore_rise = np.minimum(self._gate_attack_len, np.arange(1, MAX_BLOCK_SIZE + 1)).astype(np.float32)
+        self._quick_steps = np.minimum(self._gate_attack_len, np.arange(1, MAX_BLOCK_SIZE + 1)).astype(np.float32)
         self._restore_delay: int = 0
         self._restore_quiet: int = self.HF_HISTORY  # samples recorded since the last one to restore
         self._restore_fade_in = False
@@ -2922,6 +2926,8 @@ class RealTimeDSPChain:
         # (Omen on an efficiency core: 0.42 ms per block speaking, 2.1 ms after 12 s of silence; now 0.28).
         self._hush = (1e-15 * np.random.default_rng(1).standard_normal(MAX_BLOCK_SIZE)).astype(np.float32)
         self._limit_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._ride: float = 1.0        # the gain ride the last block ended on (1.0: not turned down)
+        self._ride_hold_s: float = 0.0
 
         # Atomic RCU snapshot pointer
         self._snapshot: DSPImmutableSnapshot = self._compile_snapshot(VoiceParameters())
@@ -3037,7 +3043,7 @@ class RealTimeDSPChain:
             self._restore_quiet = min(self._restore_quiet + n, self.HF_HISTORY)
             amount = prev = 0.0
         if amount > prev:
-            np.multiply(self._restore_rise[:n], (amount - prev) / float(self._restore_rise[n - 1]), out=ramp)
+            np.multiply(self._quick_steps[:n], (amount - prev) / float(self._quick_steps[n - 1]), out=ramp)
         else:
             np.multiply(self._ramp_steps[:n], (amount - prev) / n, out=ramp)
         np.add(ramp, prev, out=ramp)
@@ -3422,8 +3428,35 @@ class RealTimeDSPChain:
             np.add(scratch_a, prev_gain, out=scratch_a)
             np.multiply(x, scratch_a, out=x)
             self._applied_out_gain = gain
+        self._ride_gain(x, scratch_a)
         self._soft_limit(x, scratch_a, scratch_b)
         return x
+
+    def _ride_gain(self, x: np.ndarray, scratch: np.ndarray) -> None:
+        """In place: turns a loud voice down so that its peaks end at RIDE_PEAK, within 1 ms, and brings it back slowly
+        once it is quieter. The presets that add gain (the female ones up to 4.6 dB) sent a shout far into the soft
+        limiter below, which bends every peak: 14 to 21% distortion with a steady voice whose peaks are at 0.95, harsh
+        and buzzy. Normal speech never gets there and is left untouched. No allocation."""
+        n = len(x)
+        np.abs(x, out=scratch)
+        peak = float(scratch.max())
+        gain, wanted = self._ride, self.RIDE_PEAK / peak if peak > self.RIDE_PEAK else 1.0
+        if wanted >= 1.0 and gain >= 1.0:
+            return
+        if wanted <= gain:
+            new, self._ride_hold_s = wanted, self.RIDE_HOLD_S
+            np.multiply(self._quick_steps[:n], (new - gain) / float(self._quick_steps[n - 1]), out=scratch)
+        else:
+            self._ride_hold_s -= n / self.sr
+            new = gain
+            if self._ride_hold_s <= 0.0:
+                new = min(wanted, 1.0 - (1.0 - gain) * math.exp(-n / (self.RIDE_RELEASE_S * self.sr)))
+                if new > 0.999:
+                    new = 1.0
+            np.multiply(self._ramp_steps[:n], (new - gain) / n, out=scratch)
+        np.add(scratch, gain, out=scratch)
+        np.multiply(x, scratch, out=x)
+        self._ride = new
 
     def _soft_limit(self, x: np.ndarray, s_a: np.ndarray, s_b: np.ndarray) -> None:
         """In place: exactly linear up to LIMIT_KNEE, then the excess is bent smoothly (slope 1 at the knee, a Pade

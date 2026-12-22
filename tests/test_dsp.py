@@ -1820,3 +1820,49 @@ def test_the_restore_follows_a_switch_to_a_voice_without_pitch():
     under = signal.sosfilt(signal.butter(8, [200 / 24000, 3500 / 24000], "bandpass", output="sos"), np.concatenate(out))
     blocks = np.sqrt(np.mean(under[: len(under) // 256 * 256].reshape(-1, 256) ** 2, axis=1))
     assert max(blocks[58:64].max(), blocks[118:124].max()) < 0.12 * np.sqrt(np.mean(s**2))
+
+
+@pytest.mark.parametrize("name", ["Pitch Clean (Up / Helium-Lite)", "Female Natural (Clear)", "Female Cute (Airy)"])
+def test_a_shout_is_turned_down_instead_of_bent(name):
+    """The female presets add up to 4.6 dB: a shout went far into the soft limiter, which bent every peak (8 to 10%
+    distortion). It is turned down first now, at once, and comes back up when it is over."""
+    level = 0.75 + 0.25 * np.sin(2 * np.pi * 3 * np.arange(2 * SR) / SR)
+    shout = (spoken(190.0, 2.0) * level).astype(np.float32)
+    shout *= 0.95 / np.abs(shout).max()
+    params = eng.VoiceParameters(**{**asdict(eng.TACTICAL_PRESETS[name]), "reverb_mix": 0.0})
+    outs = []
+    for limited in (True, False):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(params)
+        if not limited:
+            chain._soft_limit = chain._ride_gain = lambda *a: None
+        outs.append(np.concatenate([chain.process_block(shout[i : i + 256]).copy() for i in range(0, len(shout) - 255, 256)]))
+        if limited:
+            assert chain._ride < 0.9
+            for i in range(0, SR, 256):  # a second later: as before
+                chain.process_block((0.1 * shout[i : i + 256]).astype(np.float32))
+            assert chain._ride > 0.99
+    a, b = (y[SR // 2 :][: SR // 960 * 960].reshape(-1, 960) for y in outs)
+    gain = np.sum(a * b, axis=1, keepdims=True) / np.sum(b * b, axis=1, keepdims=True)  # (a slow change is no distortion)
+    assert np.sqrt(np.sum((a - gain * b) ** 2) / np.sum(a**2)) < 0.04
+    assert np.abs(outs[0]).max() < 0.86
+
+
+def test_the_gain_ride_leaves_normal_speech_alone_and_never_steps():
+    chain = eng.RealTimeDSPChain(SR)
+    x = (0.79 * np.sin(2 * np.pi * 200 * np.arange(4096) / SR)).astype(np.float32)
+    for i in range(0, 4096, 256):
+        y = x[i : i + 256].copy()
+        chain._ride_gain(y, np.zeros(256, np.float32))
+        assert np.array_equal(y, x[i : i + 256])
+    gains = []
+    rng = np.random.default_rng(1)
+    for k in range(400):  # loud and quiet blocks in any order: the gain follows without a step
+        n = int(rng.choice([32, 128, 256, 1024]))
+        y = np.full(n, float(rng.uniform(0.2, 3.0) if k < 200 else 0.2), np.float32)
+        level = y[0]
+        chain._ride_gain(y, np.zeros(n, np.float32))
+        gains.append(y / level)
+        assert abs(y[-1] / level - chain._ride) < 1e-6 and y[-1] <= 0.8 + 1e-5
+    gains = np.concatenate([np.ones(1), *gains])
+    assert np.abs(np.diff(gains)).max() < 0.8 / 32 + 1e-6 and chain._ride == 1.0
