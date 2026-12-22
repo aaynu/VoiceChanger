@@ -92,6 +92,23 @@ def key(widget, qt_key, mods=Qt.KeyboardModifier.NoModifier, vk=0, release=False
 
 
 # ------------------------------------------------------------------------------------------------ lifecycle
+def test_a_windows_whose_theme_cannot_be_read_is_no_error(qapp, monkeypatch, slot_exceptions):
+    """On Windows Server darkdetect has no listener: every start logged an error and showed a message about it."""
+    import darkdetect
+
+    import main_window
+
+    def missing(*_):
+        raise NotImplementedError()
+
+    monkeypatch.setattr(darkdetect, "listener", missing)
+    monkeypatch.setattr(darkdetect, "theme", missing)
+    listener = main_window.ThemeListener()
+    listener.start()
+    assert listener.wait(5000)
+    assert slot_exceptions == []
+
+
 def test_window_builds_and_quits_repeatedly(isolated_home, fake_sd, qapp):
     from qfluentwidgets.common.style_sheet import styleSheetManager
 

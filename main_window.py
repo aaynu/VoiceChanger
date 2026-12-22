@@ -63,6 +63,17 @@ def trim_working_set() -> None:
         pass
 
 
+class ThemeListener(SystemThemeListener):
+    """Follows Windows' light or dark mode where that can be read. darkdetect does not know Windows Server and raised
+    there at every start, which showed up as an error of V-COMMS in the log and as a message in the window."""
+
+    def run(self) -> None:
+        try:
+            super().run()
+        except NotImplementedError:
+            pass
+
+
 def make_app_icon() -> QIcon:
     """Rounded red square with a five-bar voice waveform, drawn at every size the shell asks for."""
     candidates = [
@@ -147,7 +158,7 @@ class MainWindow(FluentWindow):
         self._trim_timer.timeout.connect(self._trim_memory)
 
         self.bridge = EngineBridge()
-        self.themeListener = SystemThemeListener(self)
+        self.themeListener = ThemeListener(self)
         self.liveView = LiveView(self)
         self.voiceView = VoiceView(self)
         self.devicesView = DevicesView(self)
