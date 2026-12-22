@@ -241,6 +241,7 @@ class AIHost:
         finally:
             theirs.close()  # only the other process holds that end now: this side is told when it ends
         self._closed = False
+        self._answer_by = 0.0  # time.monotonic() by which the running call must be over (0: none is running)
         _live.add(self)
         try:
             self.info = self.call("hello", timeout=START_TIMEOUT_S)
@@ -254,6 +255,11 @@ class AIHost:
 
     @property
     def alive(self) -> bool:
+        if 0.0 < self._answer_by < time.monotonic():
+            # It does not even take the request: a chunk is bigger than the pipe's buffer, and writing it has no time
+            # limit. Ending the process ends that write (V-COMMS looks here a few times a second, see broken()).
+            self._proc.kill()
+            return False
         return not self._closed and self._proc.poll() is None
 
     def open(self, path: str, threads: int = 2, fixed: Optional[Dict[str, int]] = None) -> RemoteSession:
@@ -271,6 +277,7 @@ class AIHost:
         with self._lock:
             if self._closed:
                 raise HostGone("the AI voice's process was closed")
+            self._answer_by = time.monotonic() + timeout + 1.0
             try:
                 self._conn.send(request)
                 if not self._conn.poll(timeout):
@@ -279,6 +286,8 @@ class AIHost:
                 ok, answer = self._conn.recv()
             except (EOFError, OSError) as exc:
                 raise HostGone(f"the AI voice's process ended{self._exit_reason()}") from exc
+            finally:
+                self._answer_by = 0.0
         if ok:
             return answer
         raise _model_error(*answer)

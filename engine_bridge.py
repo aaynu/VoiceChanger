@@ -1843,7 +1843,7 @@ class EngineBridge(QObject):
             "runs_on": streamer.runs_on() if streamer.active else "",
             "own_process": streamer.hosted,
             "convert_ms": streamer.convert_ms,
-            "hop_ms": streamer.HOP_SAMPLES * 1000.0 / streamer.sr,
+            "hop_ms": streamer.hop_samples * 1000.0 / streamer.sr,
             "delay_ms": streamer.delay_ms(),
             "fell_behind": streamer.fell_behind,
             "restarts": self._ai_restarts,

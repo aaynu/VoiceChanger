@@ -1591,6 +1591,9 @@ class ONNXVoiceStreamer:
     HUBERT_LENGTH_NAME = "sample_length"  # its input's free dimension, in the vec-768-layer-12.onnx everyone uses
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
+    DIRECT_HOP = 1024        # a model that is not RVC converts this much at a time (21 ms at 48 kHz)
+    DIRECT_WINDOW = 4096     # and hears this much of the newest sound for it
+    DIRECT_PREROLL_MIN_MS = 20.0  # and its output starts this long after the first of them, at least
     STALE_OUTPUT_S = 0.25    # a gap this long between callback feeds means queued output is from before a pause
     RVC_SAMPLE_RATE = 48000  # the only engine rate the RVC pipeline's sizes (and its 3:1 decimation) are made for
     # The output starts PREROLL_FACTOR x the slowest recent conversion + PREROLL_EXTRA_MS after the first hop is queued,
@@ -1620,7 +1623,6 @@ class ONNXVoiceStreamer:
         self.session = None
         self.hubert_session = None
         self._host: Optional[ai_host.AIHost] = None  # the process the models run in (None: in this one, or no model)
-        self.mirror_buf = ZeroRollMirrorBuffer(window_size=4096)
         self.active = False
         self.is_rvc = False
         self.input_name = ""
@@ -1727,11 +1729,13 @@ class ONNXVoiceStreamer:
         self._stop_worker()
         self._in_ring.reset()
         self._out_ring.reset()
+        self._out_ring._target_cushion = self.hop_samples
         self._reset_stream_state()
         stop = threading.Event()
         self._stop_event = stop
         self._worker_thread = threading.Thread(
-            target=self._rvc_worker_loop, args=(stop,), daemon=True, name="vcomms-rvc-worker"
+            target=self._rvc_worker_loop if self.is_rvc else self._direct_worker_loop,
+            args=(stop,), daemon=True, name="vcomms-rvc-worker",
         )
         self._worker_thread.start()
 
@@ -2132,10 +2136,65 @@ class ONNXVoiceStreamer:
                 self._failed_in_a_row += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
 
+    def _direct_worker_loop(self, stop: threading.Event) -> None:
+        """A model that is not RVC: every hop goes through it with the sound before it (its window of 4096 samples), and
+        the end of its answer, that same hop, is played. This ran inside the audio callback. With the models in a
+        process of their own the callback then waited for that process on every block, and for as long as it hung."""
+        hop = self.DIRECT_HOP
+        seen_generation = self._feed_generation
+        window = ZeroRollMirrorBuffer(self.DIRECT_WINDOW)
+        while not stop.is_set():
+            generation = self._feed_generation
+            if generation != seen_generation:  # a pause ended: nothing from before it is converted or played now
+                seen_generation = generation
+                self._in_ring.skip_to(self._resume_write_pos)
+                window = ZeroRollMirrorBuffer(self.DIRECT_WINDOW)
+
+            avail = self._in_ring.available_read()
+            if avail < 0:
+                self._in_ring.discard_unread()  # (as in the RVC loop)
+                continue
+            if avail < hop:
+                time.sleep(self.POLL_S)
+                continue
+            if avail > hop * 4:
+                self._in_ring.skip_to_latest(hop * 2)
+                self.fell_behind += 1
+                self._skipped_at = (*self._skipped_at[-2:], time.monotonic())
+
+            chunk = self._in_ring.peek_chunk(hop)
+            self._in_ring.advance_read(hop)
+            try:
+                t_convert = time.perf_counter()
+                view = window.push_and_get_view(chunk)
+                out = self.session.run(None, {self.input_name: view.reshape(1, -1)})[0]
+                out = np.asarray(out, dtype=np.float32).ravel()[-hop:]
+                if len(out) != hop or not np.isfinite(out).all():
+                    raise ValueError("the model returned no usable sound (too short, or NaN/Inf)")
+            except Exception as exc:
+                if stop.is_set():
+                    break
+                self.error_count += 1  # (nothing is written: silence, never the raw voice)
+                self._failed_in_a_row += 1
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                continue
+            if stop.is_set():
+                break  # a new worker may own the rings already
+            self._failed_in_a_row = 0
+            self.convert_ms = (time.perf_counter() - t_convert) * 1000.0
+            self._update_preroll(self.convert_ms)
+            if self._feed_generation == seen_generation:
+                self._out_ring.write(out)
+
+    @property
+    def hop_samples(self) -> int:
+        """How much of the voice the loaded model converts at a time."""
+        return self.HOP_SAMPLES if self.is_rvc else self.DIRECT_HOP
+
     def too_slow(self) -> str:
         """Why the AI voice has gaps, or "" while it keeps up (or only falls behind now and then: the PC woke from sleep,
         a game loaded a map)."""
-        slow, hop_ms = self.convert_ms, self.HOP_SAMPLES * 1000.0 / self.sr
+        slow, hop_ms = self.convert_ms, self.hop_samples * 1000.0 / self.sr
         skipped = self._skipped_at
         if not self.active or slow <= hop_ms or len(skipped) < 3 or time.monotonic() - skipped[0] > self.GAPS_WITHIN_S:
             return ""
@@ -2162,7 +2221,7 @@ class ONNXVoiceStreamer:
         that turns out short costs one gap, after which the reader runs that much later and the margin holds."""
         self._convert_peak_ms = max(float(convert_ms), self._convert_peak_ms * self.PEAK_DECAY)
         margin = self.PREROLL_FACTOR * self._convert_peak_ms + self.PREROLL_EXTRA_MS
-        margin = min(max(margin, self.PREROLL_MIN_MS), self.PREROLL_MAX_MS)
+        margin = min(max(margin, self.PREROLL_MIN_MS if self.is_rvc else self.DIRECT_PREROLL_MIN_MS), self.PREROLL_MAX_MS)
         self._out_ring.preroll = int(margin * self.sr / 1000.0)
 
     def _join_head(self, prev_tail: Optional[np.ndarray], head: np.ndarray) -> np.ndarray:
@@ -2445,6 +2504,8 @@ class ONNXVoiceStreamer:
                 if problem:
                     self.unload()
                     return False, problem
+                self._update_preroll(0.0)
+                self._start_worker()  # (before the callback is let in, as above)
                 self._expect_quick_answers()
                 self.active = True
                 self.loaded_path = model_path
@@ -2468,12 +2529,12 @@ class ONNXVoiceStreamer:
                 session.timeout = ai_host.LIVE_TIMEOUT_S
 
     def _check_direct_model(self) -> Optional[str]:
-        """A model that is not RVC runs in the callback, on the newest 4096 samples. One silent window goes through it
-        the same way before it is accepted: any ONNX file with one or two inputs (HuBERT itself, picked by mistake as
+        """A model that is not RVC runs on the newest 4096 samples (see _direct_worker_loop). One silent window goes
+        through it the same way before it is accepted: any ONNX file with one or two inputs (HuBERT itself, picked by mistake as
         the voice) loaded as "Direct Model Loaded", then failed on every block, and the AI voice stayed silent with
         the success message on screen; a model that returns something other than one waveform (features) would
         have played numbers as sound. Returns why it cannot be used, or None."""
-        window = np.zeros((1, self.mirror_buf.W), dtype=np.float32)
+        window = np.zeros((1, self.DIRECT_WINDOW), dtype=np.float32)
         try:
             out = np.asarray(self.session.run(None, {self.input_name: window})[0])
         except Exception as exc:
@@ -2497,16 +2558,17 @@ class ONNXVoiceStreamer:
         """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms), and the
         output starts the pre-roll after the first hop is queued, so the first sample of each hop comes out
         (CHUNK + pre-roll) / rate later (240 ms at 48 kHz with a fast model: 60 ms of pre-roll), plus the conversion
-        itself. 0 when no RVC model runs (a direct model converts inside the callback)."""
-        if not (self.active and self.is_rvc):
+        itself. A model that is not RVC converts 21 ms at a time instead (about 45 ms with a fast one)."""
+        if not self.active:
             return 0.0
-        return (self.CHUNK_SAMPLES + self._out_ring.preroll) * 1000.0 / self.sr + self.convert_ms
+        chunk = self.CHUNK_SAMPLES if self.is_rvc else self.DIRECT_HOP
+        return (chunk + self._out_ring.preroll) * 1000.0 / self.sr + self.convert_ms
 
     def restart_stream(self) -> str:
         """The loaded model goes on in a new audio stream (the engine restarted): the rings and the stream state start
         fresh and the worker is restarted, as after a load, without loading anything. Only while no callback feeds
         this streamer. Returns what the load of the model said."""
-        if self.active and self.is_rvc:
+        if self.active:
             self._start_worker()
         return self.load_message
 
@@ -2620,30 +2682,7 @@ class ONNXVoiceStreamer:
     def process_into(self, x: np.ndarray) -> None:
         if not self.active or self.session is None:
             return
-        n = len(x)
-        if not self.is_rvc:
-            # Direct Waveform Model: O(N) mirror write + O(1) contiguous 4096-sample view
-            context_view = self.mirror_buf.push_and_get_view(x)
-            try:
-                inp = context_view.reshape(1, -1)
-                out = self.session.run(None, {self.input_name: inp})[0]
-                out_flat = np.asarray(out, dtype=np.float32).ravel()
-                self._failed_in_a_row = 0
-                if len(out_flat) >= n:
-                    x[:] = out_flat[-n:]
-                else:
-                    x.fill(0.0)
-            except Exception as exc:
-                x.fill(0.0)  # silence, never the raw voice
-                # counted like the RVC worker's failures, so the AI-model state and a problem report show it (the
-                # message is formatted once, not on every failing block of the callback)
-                self.error_count += 1
-                self._failed_in_a_row += 1
-                if self.error_count == 1:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
-            return
-
-        # RVC Model Pipeline: asynchronous inference via wait-free SPSC ring buffers
+        # The model runs on the worker thread, whatever kind it is: wait-free SPSC ring buffers to it and back
         # 0. The callback stopped feeding us for a while (mic muted, bypass, AI voice switched off): whatever is still
         #    queued for output is speech from before that pause. Drop it instead of playing it on resume.
         now = time.perf_counter()

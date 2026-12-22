@@ -219,17 +219,71 @@ def test_rvc_exports_convert_at_the_right_pitch(onnx_models, model):
         streamer.unload()
 
 
-def test_direct_model_runs_in_the_callback(onnx_models):
+def _paced(streamer, raw, block):
+    """``raw`` through the streamer at the pace of a sound card (no drift: each block has its own due time)."""
+    out = np.zeros_like(raw)
+    start = time.perf_counter()
+    for i in range(0, len(raw) - block + 1, block):
+        time.sleep(max(0.0, start + i / 48000 - time.perf_counter()))
+        x = raw[i : i + block].copy()
+        streamer.process_into(x)
+        out[i : i + block] = x
+    return out
+
+
+@pytest.mark.parametrize("block", [64, 256, 480, 1000, 2048])
+def test_a_model_that_is_not_rvc_gives_every_sample_back_in_order(onnx_models, block):
+    """It runs on the worker thread like an RVC voice, 21 ms at a time, and not in the audio callback any more."""
     streamer = eng.ONNXVoiceStreamer(48000)
     ok, msg = streamer.load_model(str(onnx_models["direct"]))
     assert ok and not streamer.is_rvc and msg.startswith("Direct")
-    rng = np.random.default_rng(0)
-    for _ in range(ITERATIONS):
-        x = rng.standard_normal(256).astype(np.float32)
-        expected = x * 0.5
-        streamer.process_into(x)
-        assert np.allclose(x, expected, atol=1e-6)  # the model halves its input; the newest 256 samples come back
-    streamer.unload()
+    try:
+        raw = np.random.default_rng(block).permutation(np.linspace(0.1, 0.9, 48000, dtype=np.float32))
+        out = _paced(streamer, raw, block)
+        assert streamer.error_count == 0, streamer.last_error
+        # The model halves its input, which is exact, and no two samples are the same: each one played names the one it
+        # came from. (A busy PC may add a gap, with 16 faded samples on either side of it.)
+        played = np.flatnonzero(out)
+        assert 1024 <= played[0] <= 1024 + 960 + 3 * block + 4800, played[0]  # one hop, 20 ms, and what the PC adds
+        order = np.argsort(raw)
+        found = order[np.minimum(np.searchsorted(raw[order], out[played] * 2.0), len(raw) - 1)]
+        exact = raw[found] == out[played] * 2.0
+        assert len(played) > 0.7 * len(raw) and exact.mean() > 0.95
+        assert np.all(np.diff(found[exact]) > 0) and np.all(found[exact] <= played[exact] - 1024)
+        assert 40.0 < streamer.delay_ms() < 200.0
+    finally:
+        streamer.unload()
+    assert streamer.delay_ms() == 0.0
+
+
+@pytest.mark.parametrize("model", ["direct", "rvc_okada"])
+def test_a_model_that_hangs_never_holds_up_the_audio(onnx_models, model):
+    """A model that is not RVC ran in the audio callback, which waited for the AI voice's process with every block, and
+    without end while that process was stuck: mute, presets and Hear Myself all stood still with it."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models[model]))[0]
+    go, busy = threading.Event(), threading.Event()
+
+    class Hangs:
+        def run(self, *_args, **_kwargs):
+            busy.set()
+            go.wait(20.0)
+            raise RuntimeError("device hung")
+
+    streamer.session = Hangs()
+    try:
+        with eng.audio_thread_priority():
+            for i in range(300):
+                x = (0.3 * np.sin(2 * np.pi * 150.0 * np.arange(i * 256, i * 256 + 256) / 48000)).astype(np.float32)
+                t0 = time.perf_counter()
+                streamer.process_into(x)
+                assert time.perf_counter() - t0 < 0.1
+                assert not x.any()  # silence, never the microphone
+                time.sleep(0.001)
+        assert busy.is_set()
+    finally:
+        go.set()
+        streamer.unload()
 
 
 def test_a_model_that_cannot_convert_a_block_is_refused_at_load(onnx_models, tmp_path):
@@ -271,11 +325,13 @@ def test_direct_model_failures_are_counted_and_silent(onnx_models):
             raise RuntimeError("device removed")
 
     streamer.session = Broken()
-    for _ in range(5):
-        x = np.full(256, 0.3, np.float32)
-        streamer.process_into(x)
-        assert not x.any()  # silence, never the microphone
+    out = _paced(streamer, np.full(5 * 1024, 0.3, np.float32), 256)
+    assert not out.any()  # silence, never the microphone
+    deadline = time.monotonic() + 5.0
+    while streamer.error_count < 5 and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert streamer.error_count == 5 and streamer.last_error == "RuntimeError: device removed"
+    assert streamer.broken() == streamer.last_error  # V-COMMS loads it again (see _check_ai_alive)
     assert streamer.load_model(str(onnx_models["direct"]))[0]  # a fresh load starts a clean error record
     assert streamer.error_count == 0 and streamer.last_error == ""
     streamer.unload()

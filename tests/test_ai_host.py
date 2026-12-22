@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -213,6 +214,39 @@ def test_a_call_that_never_returns_ends_the_process(onnx_models):
         with pytest.raises(ai_host.HostGone):
             host.call("hello", timeout=1.0)
     finally:
+        host.close()
+
+
+def test_a_frozen_process_is_ended_though_it_never_takes_the_request():
+    """Only the wait for the answer had a time limit. A chunk of speech is bigger than the pipe's buffer, so handing it
+    to a process that is stuck waited without end, and the AI voice stayed silent without ever being loaded again."""
+    host = ai_host.AIHost()
+    errors = []
+
+    def convert():
+        try:
+            host.call("run", 0, None, {"audio": np.zeros(1 << 20, np.float32)}, timeout=0.3)
+        except ai_host.HostGone as exc:
+            errors.append(str(exc))
+
+    caller = threading.Thread(target=convert, daemon=True)
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            assert ctypes.WinDLL("ntdll").NtSuspendProcess(ctypes.c_void_p(int(host._proc._handle))) == 0
+        else:
+            os.kill(host.pid, signal.SIGSTOP)
+        caller.start()
+        time.sleep(0.6)
+        assert host.alive and caller.is_alive()  # late, but not yet given up
+        deadline = time.monotonic() + 10.0
+        while host.alive and time.monotonic() < deadline:  # (the app asks this a few times a second)
+            time.sleep(0.05)
+        caller.join(5.0)
+        assert not host.alive and len(errors) == 1 and gone(host.pid)
+    finally:
+        host._proc.kill()
         host.close()
 
 
