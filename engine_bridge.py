@@ -225,6 +225,7 @@ class EngineBridge(QObject):
         self._ai_restarted_at = -math.inf  # time.monotonic() when a broken AI voice was last loaded again
         self._ai_voice_kept = False  # the AI voice was on when V-COMMS last closed (see _resume_ai_voice)
         self._recover_tries = 0
+        self._dead_starts = 0  # starts in a row whose streams opened but never delivered any sound
         self._recover_at = 0.0  # time.monotonic() of the next try
         self._monitor_strikes = 0  # the same for the Hear Myself stream
         self._inputs: List = []
@@ -761,6 +762,7 @@ class EngineBridge(QObject):
             self._notify("warning", "Test in progress", "Wait for the audio path test to finish.")
             return
         self._recovering = False  # a Start by hand: no start of its own after it
+        self._dead_starts = 0
         if self.engine.is_running:
             # a model still loading is left to finish (nothing else may touch its streamer): the next Start has it ready
             self.engine.stop_engine(keep_ai_model=self._ai_load is not None)
@@ -805,21 +807,46 @@ class EngineBridge(QObject):
         silent = engine.callback_silence_s() if engine is not None else 0.0  # 0 while stopped
         if silent < AUDIO_LOST_AFTER_S:
             self._audio_strikes = 0
+            if self._dead_starts and engine is not None and engine.has_called_back:
+                self._dead_starts = 0
+                self._voice_is_back()
             return
         # Twice in a row: the first check after the PC wakes from sleep can come before the stream has resumed
         self._audio_strikes += 1
         if self._audio_strikes < 2:
             return
         self._audio_strikes = 0
-        applog.get_logger().warning("The audio stream stopped calling back (%.1f s); engine stopped", silent)
+        worked = engine.has_called_back
         engine.stop_engine(keep_ai_model=True)  # starting again must not reload the AI voice's model for seconds
         self._wait_for_devices()
+        if not worked:
+            self._no_sound_came()
+            return
+        self._dead_starts = 0
+        applog.get_logger().warning("The audio stream stopped calling back (%.1f s); engine stopped", silent)
         self._notify(
             "error",
             "Your audio device stopped",
             "The microphone or the virtual cable stopped responding (unplugged, or in use by another app). "
             "V-COMMS starts the audio engine again by itself as soon as they are back.",
         )
+
+    def _no_sound_came(self) -> None:
+        """The streams opened without an error, and not one block of sound came: the window said Live and the game heard
+        nothing, for good. Often opening them again helps (a Bluetooth headset between two devices, a driver just
+        updated). Tried less and less often, and said once: every such start looks like a good one at first."""
+        self._dead_starts += 1
+        self._recover_tries = min(self._dead_starts, len(AUDIO_RETRY_S)) - 1
+        self._recover_at = time.monotonic() + AUDIO_RETRY_S[self._recover_tries]
+        applog.get_logger().warning("The audio streams opened but never called back (start %d); engine stopped",
+                                    self._dead_starts)
+        if self._dead_starts == 1:
+            self._notify(
+                "error",
+                "No sound comes from your devices",
+                "The microphone and the virtual cable opened, but Windows delivers no sound through them. V-COMMS keeps "
+                "trying. If this stays, replug the headset or pick another microphone on the Devices page.",
+            )
 
     def _recover_audio(self) -> None:
         """One try at starting the engine again after its devices stopped (see _check_audio_alive), at the times in
@@ -857,10 +884,14 @@ class EngineBridge(QObject):
                                      engine.last_error or engine.status_text)
             return
         applog.get_logger().info("Audio engine started after its devices came back (try %d)", self._recover_tries)
-        mic = re.sub(r"\s*\[[^\]]*\]$", "", self._label_for("input")) or "your microphone"  # no " [Windows WASAPI]"
-        self._notify("success", "Your voice is back", f"The audio engine started on {mic}.")
+        if not self._dead_starts:  # after streams that opened without sound: said once sound comes (_check_audio_alive)
+            self._voice_is_back()
         self._check_monitor()
         self._check_ai_model()
+
+    def _voice_is_back(self) -> None:
+        mic = re.sub(r"\s*\[[^\]]*\]$", "", self._label_for("input")) or "your microphone"  # no " [Windows WASAPI]"
+        self._notify("success", "Your voice is back", f"The audio engine started on {mic}.")
 
     def _check_monitor_alive(self) -> None:
         """The headphones of Hear Myself unplugged (or taken by another app): their stream stops calling back like the

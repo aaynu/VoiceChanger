@@ -1199,12 +1199,14 @@ def test_a_dsp_exception_mutes_the_block_instead_of_ending_the_stream(fake_sd, m
 
 def test_callback_silence_is_measured_from_the_last_callback(fake_sd):
     manager, stream, _ = started_engine(fake_sd)
-    assert manager.callback_silence_s() == 0.0  # no callback yet: nothing to judge
+    assert manager.callback_silence_s() == 0.0 and not manager.has_called_back  # a device may take a moment to start
+    manager._stream_opened_at -= manager.FIRST_CALLBACK_GRACE_S + 4.0
+    assert 4.0 <= manager.callback_silence_s() < 5.0  # but not for ever
     stream.run_block(np.zeros((256, 2), np.float32))
     first = manager.callback_silence_s()
-    assert 0.0 < first < 1.0 and manager.callback_silence_s() >= first
+    assert 0.0 < first < 1.0 and manager.callback_silence_s() >= first and manager.has_called_back
     manager.stop_engine()
-    assert manager.callback_silence_s() == 0.0
+    assert manager.callback_silence_s() == 0.0 and not manager.has_called_back
 
 
 @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])

@@ -3229,6 +3229,8 @@ class AudioEngineManager:
         self.callback_errors: int = 0         # blocks the DSP chain raised on (sent as silence instead of ending the stream)
         self.last_callback_error: str = ""    # the first of them since the engine started
         self._last_cb_t0: float = 0.0
+        self._stream_opened_at: float = 0.0  # time.perf_counter() when the running streams were opened
+        self._monitor_opened_at: float = 0.0
         self._last_mon_t0: float = 0.0  # when the Hear Myself callback last ran (0: not since the stream opened)
         self.stall_threshold_s: float = 0.040   # re-derived from the stream's own output buffer when it starts
         # totals since the engine was last started (for problem reports); three plain numbers, written by the callback
@@ -3297,19 +3299,23 @@ class AudioEngineManager:
         return self._stream_rate
 
     def callback_silence_s(self) -> float:
-        """Seconds since the main stream's callback last ran (0 while stopped, and before its first call)."""
-        last = self._last_cb_t0
-        if not self.is_running or not last:
-            return 0.0
-        return time.perf_counter() - last
+        """Seconds since the audio callback last ran (0 while the engine is stopped). A stream that opened and then
+        never called back once (a Bluetooth headset stuck between two devices, a broken driver) counts from
+        FIRST_CALLBACK_GRACE_S after its start: the window said Live for good, and the game heard nothing."""
+        return self._silent_for(self._last_cb_t0, self._stream_opened_at) if self.is_running else 0.0
 
     def monitor_silence_s(self) -> float:
-        """Seconds since the Hear Myself stream's callback last ran (0 without a monitor stream, and before its first
-        call)."""
-        last = self._last_mon_t0
-        if self.monitor_stream is None or not last:
-            return 0.0
-        return time.perf_counter() - last
+        """The same for the Hear Myself stream (0 without one)."""
+        return self._silent_for(self._last_mon_t0, self._monitor_opened_at) if self.monitor_stream is not None else 0.0
+
+    def _silent_for(self, last_call: float, opened_at: float) -> float:
+        since = last_call or opened_at + self.FIRST_CALLBACK_GRACE_S
+        return max(0.0, time.perf_counter() - since)
+
+    @property
+    def has_called_back(self) -> bool:
+        """Sound has gone through the running streams at least once."""
+        return self.is_running and self._last_cb_t0 != 0.0
 
     def read_session_stats(self) -> Dict[str, float]:
         """DSP timing totals since the engine was last started, for the diagnostics of a problem report."""
@@ -3683,6 +3689,7 @@ class AudioEngineManager:
                 # callbacks also holds one ordinary period, so 90% of the buffer is where the alarm sounds
                 self.stall_threshold_s = max(0.025, 0.9 * self.stream_latency_ms[1] / 1000.0)
 
+            self._stream_opened_at = time.perf_counter()
             self.is_running = True
             block_ms = (self.config.block_size / self.config.sample_rate) * 1000.0
             self._set_status(
@@ -3714,6 +3721,7 @@ class AudioEngineManager:
             self.monitor_ring.reset()
             self._monitor_gain = 0.0  # the new stream fades in (no monitor callback runs here: the old stream is closed)
             self._last_mon_t0 = 0.0
+            self._monitor_opened_at = time.perf_counter()
             # The main stream's own block size and rate, not the settings': a buffer size picked on the Devices page (or
             # a profile loaded) while the engine runs applies at the next start, and Hear Myself switched on meanwhile
             # opened the headphones with it. Fed 256 samples at a time while reading 2048, the headphone ring (which
@@ -3746,6 +3754,7 @@ class AudioEngineManager:
         self.monitor_ring.reset()
         self._monitor_gain = 0.0
 
+    FIRST_CALLBACK_GRACE_S = 5.0  # a Bluetooth headset takes seconds to switch its microphone on
     AI_SWITCH_WAIT_S = 0.25  # how long a model switch waits for the callback to take the new model over
 
     def load_ai_model(self, model_path: str) -> Tuple[bool, str]:

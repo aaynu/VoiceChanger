@@ -383,6 +383,40 @@ def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home
         b.close()
 
 
+def test_streams_that_open_and_never_deliver_sound_are_opened_again(isolated_home, fake_sd, qapp, watched_by_hand,
+                                                                    monkeypatch):
+    """A Bluetooth headset between two devices, a driver that was just updated: the streams open without an error and
+    never call back. The window said Live and the game heard nothing, for good. The engine opens them again until sound
+    comes, says so once, and says the voice is back only when it is."""
+    monkeypatch.setattr(eng.AudioEngineManager, "FIRST_CALLBACK_GRACE_S", 0.1)
+    b = Bridge()
+
+    def check():
+        b.call("_check_audio_alive")
+        pump(timeout=0.05)
+
+    try:
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        for start in range(1, 4):
+            assert b.obj.engine.is_running and len([s for s in fake_sd.streams if s.kind == "duplex"]) == start
+            check()
+            assert b.obj.engine.is_running  # it may still be starting
+            time.sleep(0.35)
+            check()
+            check()  # two silent checks in a row
+            assert not b.obj.engine.is_running and b.last("engine_state_changed")["state"] == "waiting"
+            assert len(b.notes("error")) == 1 and b.notes("success") == []  # said once
+            check()  # and tried again
+        assert b.notes("error")[0]["title"] == "No sound comes from your devices"
+        [s for s in fake_sd.streams if s.kind == "duplex"][-1].run_block(np.zeros((256, 2), np.float32))
+        check()
+        assert [n["title"] for n in b.notes("success")] == ["Your voice is back"] and b.obj._dead_starts == 0
+        assert b.obj.engine.is_running
+    finally:
+        b.close()
+
+
 def test_a_problem_report_says_the_engine_waits_for_its_device_and_why_a_start_failed(isolated_home, fake_sd, qapp,
                                                                                        watched_by_hand):
     """A report sent while V-COMMS waited for an unplugged device said "Audio engine: stopped", and none said why the
