@@ -147,7 +147,6 @@ class MainWindow(FluentWindow):
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(make_app_icon())
-        self.setMinimumSize(880, 620)
         self._place_window()
 
         self._init_navigation()
@@ -160,12 +159,18 @@ class MainWindow(FluentWindow):
 
     # ------------------------------------------------------------------ construction
     def _place_window(self) -> None:
+        """Where it was, or in the middle of the screen, and always whole on it. A 1080p laptop at 150 to 200 percent has
+        only 960 x 492 to 1280 x 672 to give: the first window was taller than that and centred all the same, so its
+        title bar, with every button that moves or closes it, was above the top of the screen."""
+        areas = [s.availableGeometry() for s in QApplication.screens()]
+        self.setMinimumSize(min([880, *(a.width() for a in areas)]), min([620, *(a.height() for a in areas)]))
         geometry = self.settings.value("window/geometry")
         if geometry is not None and self.restoreGeometry(geometry):
             return
-        self.resize(1100, 780)
-        screen = QApplication.primaryScreen().availableGeometry()
-        self.move(screen.center().x() - self.width() // 2, screen.center().y() - self.height() // 2)
+        area = QApplication.primaryScreen().availableGeometry()
+        width, height = min(1100, area.width()), min(780, area.height())
+        self.resize(width, height)
+        self.move(area.x() + (area.width() - width) // 2, area.y() + (area.height() - height) // 2)
 
     def _init_navigation(self) -> None:
         self.addSubInterface(self.liveView, FluentIcon.MICROPHONE, "Live")

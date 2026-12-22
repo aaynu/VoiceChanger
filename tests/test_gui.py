@@ -671,3 +671,33 @@ def test_second_launch_shows_the_window(window):
     assert pump(lambda: answers, timeout=10)
     t.join()
     assert answers == [True] and pump(lambda: window.isVisible())
+
+
+# ------------------------------------------------------------------------------------------------ iterations 141-160
+@pytest.mark.parametrize("scale, area", [(100, (0, 0, 1920, 1032)), (125, (0, 0, 1536, 816)), (150, (0, 0, 1280, 672)),
+                                         (175, (0, 48, 1097, 501)), (200, (0, 0, 960, 492))])
+def test_the_first_window_is_whole_on_the_screen(isolated_home, qapp, monkeypatch, scale, area):
+    """A 1080p laptop at 150 percent and more: the window was centred with a height the screen does not have, and the
+    title bar, with its close and minimize buttons, was above the top edge."""
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtWidgets import QWidget
+
+    import main_window
+
+    class Screen:
+        def availableGeometry(self):
+            return QRect(*area)
+
+    class App:
+        primaryScreen = staticmethod(Screen)
+        screens = staticmethod(lambda: [Screen()])
+
+    class Window(QWidget):
+        settings = appdata.qsettings()
+
+    monkeypatch.setattr(main_window, "QApplication", App)
+    w = Window()
+    main_window.MainWindow._place_window(w)
+    assert QRect(*area).contains(QRect(w.pos(), w.size())), (w.pos(), w.size())
+    assert w.width() == min(1100, area[2]) and w.minimumHeight() <= area[3]
+    w.deleteLater()
