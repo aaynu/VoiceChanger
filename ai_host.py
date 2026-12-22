@@ -127,6 +127,18 @@ def use_every_cpu() -> int:
     return min(6, max(2, (os.cpu_count() or 4) // 2))
 
 
+def release_memory() -> None:
+    """Hands the physical memory of this process back to Windows; what is used again comes back by itself."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.K32EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+        kernel32.K32EmptyWorkingSet(kernel32.GetCurrentProcess())
+
+
 def describe_nodes(args) -> List[tuple]:
     """Plain tuples (a Node made in the other process, where this module is __main__, would not unpickle here)."""
     return [(a.name, a.type, list(a.shape or [])) for a in args]
@@ -248,6 +260,12 @@ class AIHost:
         key = self._next_key
         self._next_key += 1
         return RemoteSession(self, key, self.call("open", key, path, threads, fixed, timeout=LOAD_TIMEOUT_S))
+
+    def loaded(self) -> None:
+        """All models are loaded and have run once. On a GPU their weights are in its memory now: the copies here are never
+        read again, and held 730 MB of the PC's memory (real models on an RTX 5060: 750 MB after loading, 22 MB needed)
+        that the game can use."""
+        self.call("loaded", timeout=START_TIMEOUT_S)
 
     def call(self, *request, timeout: float):
         with self._lock:
@@ -374,6 +392,10 @@ def serve(conn, rt) -> None:
                     "outputs": describe_nodes(session.get_outputs()),
                     "providers": list(session.get_providers()),
                 }
+            elif kind == "loaded":
+                if not cpu_threads:  # (on the CPU the weights are read for every conversion)
+                    release_memory()
+                answer = None
             elif kind == "hello":
                 answer = {"pid": os.getpid(), "onnxruntime": rt.__version__}
             else:

@@ -2427,6 +2427,8 @@ class ONNXVoiceStreamer:
                 # empty, and the AI voice stayed silent for as long as the stream had run before the switch.
                 self._start_worker()
                 self._expect_quick_answers()
+                if self._host is not None:
+                    self._host.loaded()
                 self.active = True
                 self.loaded_path = model_path
                 self.load_message = f"RVC Loaded on {self.runs_on()}"

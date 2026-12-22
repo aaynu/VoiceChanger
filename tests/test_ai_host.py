@@ -114,6 +114,38 @@ def test_a_model_on_the_cpu_gets_more_than_the_apps_few_cores(onnx_models, gpu):
         assert opened == f"[1, {threads}, {threads}]" and allowed == cpus
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="working sets")
+def test_the_memory_of_a_loaded_model_goes_back_to_the_game(onnx_models):
+    """750 MB of the PC's memory stayed with the AI process after loading a real voice, and it needs 22 to convert with
+    the GPU: the rest is the weights' copies from which the GPU got its own."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD), ("peak", ctypes.c_size_t), ("now", ctypes.c_size_t),
+                    ("rest", ctypes.c_size_t * 6)]
+
+    def memory(host) -> Counters:
+        c = Counters(cb=ctypes.sizeof(Counters))
+        get = ctypes.WinDLL("kernel32").K32GetProcessMemoryInfo
+        get.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+        assert get(int(host._proc._handle), ctypes.byref(c), c.cb)
+        return c
+
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        streamer._stop_worker()
+        c = memory(streamer._host)
+        if streamer.runs_on() == "CPU":
+            assert c.now > 0.5 * c.peak  # there the weights are read all the time
+        else:
+            assert c.now < 0.4 * c.peak, (c.now, c.peak)
+        assert np.abs(streamer._convert(VOICED)).max() > 0.05
+    finally:
+        streamer.unload()
+
+
 def test_loading_and_dropping_a_model_leaves_the_playing_one_alone(onnx_models):
     """In one process, a second DirectML model loading beside the playing one, or a candidate released after it failed,
     crashed V-COMMS (an access violation inside onnxruntime, every time on an RTX 5060)."""
