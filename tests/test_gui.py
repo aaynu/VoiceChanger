@@ -890,3 +890,48 @@ def test_a_path_test_without_the_cable_never_says_valorant_hears_you(window, fak
     finally:
         dialog.done(0)
         dialog.deleteLater()
+
+
+def test_the_setup_looks_again_when_the_player_comes_back_to_it(window, fake_sd, monkeypatch):
+    """The setup sends the player to Windows' settings and tells them to plug in a mic, and then went on saying what it had
+    said before: there was nothing to press for the microphone access, and "Rescan" was on a page behind the dialog."""
+    import firstrun
+    import winintegration as wi
+
+    state = {"privacy": "desktop_apps_off", "cable": {"input": "disabled", "output": "ok"}}
+    monkeypatch.setattr(wi, "mic_privacy", lambda: state["privacy"])
+    monkeypatch.setattr(wi, "cable_status", lambda: state["cable"])
+    mics = [i for i, d in enumerate(fake_sd.devices) if d["max_input_channels"] and "CABLE" not in d["name"].upper()]
+    channels = {i: fake_sd.devices[i]["max_input_channels"] for i in mics}
+    for i in mics:
+        fake_sd.devices[i]["max_input_channels"] = 0
+    window.devicesView.rescanButton.click()
+    assert pump(lambda: window.devicesView.inputCombo.count() == 1)  # only CABLE Output is left
+    messages = []
+    window.bridge.notify.connect(messages.append)
+    pump(timeout=0.1)
+    messages.clear()
+    dialog = firstrun.FirstRunDialog(window)
+    came_back = lambda: QCoreApplication.instance().applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)  # noqa: E731
+    try:
+        assert dialog.micCombo.count() == 0 and "No microphone found" in dialog.micText.text()
+        assert not dialog.privacyButton.isHidden() and "turned off" in dialog.cableText.text()
+        QCoreApplication.instance().applicationStateChanged.emit(Qt.ApplicationState.ApplicationInactive)
+        state.update(privacy="ok", cable={"input": "ok", "output": "ok"})
+        for i in mics:
+            fake_sd.devices[i]["max_input_channels"] = channels[i]
+        pump(timeout=0.1)
+        assert dialog.micCombo.count() == 0 and not dialog.privacyButton.isHidden()  # not while they are in the settings
+        came_back()
+        assert dialog.privacyButton.isHidden() and dialog.cableText.text().startswith("CABLE Input found")
+        assert pump(lambda: dialog.micCombo.count() > 0) and "No microphone" not in dialog.micText.text()
+        dialog.micCombo.setCurrentIndex(dialog.micCombo.count() - 1)
+        picked = dialog.micCombo.currentText()
+        assert pump(lambda: window.bridge.config.input_device_name == picked)
+        came_back()  # nothing new: the choice stays, and nothing is said
+        pump(timeout=0.2)
+        assert dialog.micCombo.currentText() == picked == window.devicesView.inputCombo.currentText() and messages == []
+    finally:
+        dialog.done(0)
+        came_back()  # closed: it no longer listens
+        dialog.deleteLater()

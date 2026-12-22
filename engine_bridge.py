@@ -837,6 +837,17 @@ class EngineBridge(QObject):
             self._remember("block_size")
 
     @pyqtSlot()
+    def rescan_quietly(self) -> None:
+        """For the first-run setup, whenever the player comes back to it: says nothing, and does nothing while the devices
+        are in use."""
+        if self.engine is None or self.engine.is_running or self._path_test_running or self._recovering:
+            return
+        before = (self._inputs, self._outputs, dict(self._selected))
+        self._scan_devices(refresh=True)
+        if (self._inputs, self._outputs, self._selected) != before:
+            self.devices_changed.emit(self._devices_payload())
+
+    @pyqtSlot()
     def rescan_devices(self) -> None:
         if self.engine and self.engine.is_running or self._path_test_running:
             self._notify("warning", "Stop first", "Stop the audio engine before rescanning devices.")

@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QGridLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -55,6 +56,8 @@ def _windows_default_mic() -> str:
 
 
 class FirstRunDialog(FastMessageBox):
+    rescanRequested = pyqtSignal()  # look for devices plugged in or switched on since, without a word about it
+
     def __init__(self, window, parent: Optional[QWidget] = None):
         super().__init__(parent or window)
         self._window = window
@@ -114,6 +117,9 @@ class FirstRunDialog(FastMessageBox):
         bridge.path_test_finished.connect(self._test_finished)
         bridge.path_test_state.connect(self._test_state)
         bridge.engine_state_changed.connect(self._engine_state)
+        bridge.devices_changed.connect(self._devices_changed)  # (after the Devices page, whose list this one shows)
+        self.rescanRequested.connect(bridge.rescan_quietly)
+        QGuiApplication.instance().applicationStateChanged.connect(self._app_state)
         self.finished.connect(self._disconnect)
 
         self._fill_mics()
@@ -144,6 +150,17 @@ class FirstRunDialog(FastMessageBox):
             state, InfoBarIcon.INFORMATION))
 
     # ------------------------------------------------------------------ checks
+    def _app_state(self, state: Qt.ApplicationState) -> None:
+        """The player is back from Windows' settings, or has just plugged the mic in. The steps still said what they had
+        said before, "Microphone access is off", with nothing to press that would look again."""
+        if state == Qt.ApplicationState.ApplicationActive:
+            self.refresh()
+            self.rescanRequested.emit()
+
+    def _devices_changed(self, _data: dict) -> None:
+        self._fill_mics()
+        self.refresh()
+
     def refresh(self) -> None:
         privacy = wi.mic_privacy()
         self.privacyText.setText(PRIVACY_TEXT.get(privacy, PRIVACY_TEXT["unknown"]))
@@ -201,7 +218,7 @@ class FirstRunDialog(FastMessageBox):
             self.micText.setText("Pick the microphone you talk into. A [Windows WASAPI] entry gives the lowest delay.")
             self._set_icon(self.micIcon, "ok")
         else:
-            self.micText.setText("No microphone found. Plug one in, then press Rescan on the Devices page.")
+            self.micText.setText("No microphone found. Plug one in, then click this window.")
             self._set_icon(self.micIcon, "error")
 
     def _mic_chosen(self, index: int) -> None:
@@ -254,7 +271,9 @@ class FirstRunDialog(FastMessageBox):
     def _disconnect(self, *_args) -> None:
         bridge = self._window.bridge
         for signal, slot in ((bridge.path_test_finished, self._test_finished), (bridge.path_test_state, self._test_state),
-                             (bridge.engine_state_changed, self._engine_state)):
+                             (bridge.engine_state_changed, self._engine_state),
+                             (bridge.devices_changed, self._devices_changed),
+                             (QGuiApplication.instance().applicationStateChanged, self._app_state)):
             try:
                 signal.disconnect(slot)
             except TypeError:
