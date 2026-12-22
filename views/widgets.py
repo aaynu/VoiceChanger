@@ -998,6 +998,11 @@ class ElidedComboBox(ComboBox):
         QPushButton.setText(self, shown)
         self.setToolTip(plain_tip(self._full) if shown != self._full else "")
 
+    def show_unlisted(self, text: str) -> None:
+        """Shows a text that is none of the entries: none is selected, so that each of them can be picked."""
+        self._currentIndex = -1
+        self.setText(text)
+
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
         self._elide()

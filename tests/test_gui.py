@@ -839,3 +839,19 @@ def test_stop_and_exit_stay_on_the_live_page_whatever_the_model_is_called(window
         assert (pill._shown == pill._text) == (pill.width() >= pill.sizeHint().width()) == (pill.toolTip() == "")
     assert width < 880 or pill._shown == pill._text  # a short name has its full room again
     live.deleteLater()
+
+
+def test_headphones_that_are_missing_are_shown_as_such_and_any_other_can_be_picked(window, fake_sd):
+    """The box showed the first output, as if Hear Myself played there; picking that very one did nothing."""
+    dv = window.devicesView
+    data = dict(window.bridge._devices_payload())
+    gone = "Headphones (USB Headset) [Windows WASAPI]"
+    data["selected"], data["missing"] = {**data["selected"], "monitor": None}, {"monitor": gone}
+    dv.apply_devices(data)
+    combo, picked = dv.monitorCombo, []
+    assert combo.currentIndex() == -1 and combo._full == f"{gone} (not connected)"
+    assert dv.inputCombo.currentIndex() >= 0 and dv.outputCombo.currentIndex() >= 0
+    dv.deviceSelected.connect(lambda role, i: picked.append((role, i)))
+    combo._onItemClicked(0)
+    assert picked == [("monitor", combo.itemData(0))] and combo._full == combo.itemText(0)
+    assert pump(lambda: window.bridge._selected["monitor"] == combo.itemData(0))

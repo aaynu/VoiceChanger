@@ -620,6 +620,74 @@ def test_a_default_headset_that_connects_after_launch_is_waited_for_too(isolated
     assert not appdata.qsettings().contains("engine/last_input")
 
 
+def test_a_start_without_the_chosen_headset_says_what_is_used_instead(isolated_home, fake_sd, qapp, watched_by_hand):
+    """Start with the chosen headset unplugged ran on the first microphone in the list without a word, and took that one
+    over as the choice: with the headset back, it had to be picked again."""
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)
+        assert pump(lambda: b.obj.config.input_device_name == HEADSET_MIC_LABEL)
+        fake_sd.devices[5]["max_input_channels"] = 0  # unplugged, and the list on screen still has it
+        b.call("rescan_devices")
+        b.wait("notify", where=lambda n: n["title"] == "Devices rescanned")
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["level"] == "warning")
+        assert note["title"] == "Your microphone isn't connected"
+        assert "is using Microphone (Realtek Audio) instead of Headset Microphone (USB Headset)" in note["text"]
+        assert b.obj.engine.is_running and b.obj.config.input_device_name == HEADSET_MIC_LABEL  # still the choice
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (0, 2)
+        _lose_the_device(b, fake_sd)  # the one in use drops out for a moment: back on that one, the headset is still away
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (0, 2)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped", count=1)
+        assert pump(lambda: not b.obj.engine.is_running)
+        fake_sd.devices[5]["max_input_channels"] = 1  # plugged in again: Start finds it by itself
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (5, 2)
+        assert len(b.notes("warning")) == 1 and b.last("devices_changed")["selected"]["input"] == 5
+        b.call("toggle_engine")
+        assert pump(lambda: not b.obj.engine.is_running)
+    finally:
+        b.close()
+
+
+def test_hear_myself_never_moves_to_the_speakers(isolated_home, fake_sd, qapp):
+    """The chosen headphones are away: Hear Myself opened Windows' default output instead, the speakers, and the player's
+    own voice went from there back into the microphone."""
+    outputs = {1: "speakers", 4: "headphones"}
+    fake_sd.hostapis[0]["default_output_device"] = 1
+    label = next(name for i, name in eng.AudioEngineManager.list_audio_devices()[1] if i == 4)
+    b = Bridge()
+    try:
+        b.call("select_device", "monitor", 4)
+        b.call("set_flag", "hear_myself", True)
+        assert pump(lambda: b.obj.config.hear_myself and b.obj.config.monitor_device_name == label)
+        channels, fake_sd.devices[4]["max_output_channels"] = fake_sd.devices[4]["max_output_channels"], 0
+        b.call("rescan_devices")
+        b.wait("notify", where=lambda n: n["title"] == "Devices rescanned")
+        assert b.last("devices_changed")["selected"]["monitor"] is None
+        assert b.last("devices_changed")["missing"] == {"monitor": label}
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["level"] == "warning")
+        assert note["title"] == "Your headphones aren't connected" and "Hear Myself is silent" in note["text"]
+        assert b.obj.engine.is_running and b.obj.engine.monitor_stream is None
+        b.call("set_flag", "hear_myself", False)
+        b.call("set_flag", "hear_myself", True)
+        b.wait("notify", count=2, where=lambda n: n["title"] == "Your headphones aren't connected")
+        assert b.obj.engine.monitor_stream is None and b.obj.config.monitor_device_name == label
+        b.call("select_device", "monitor", 1)  # the player wants the speakers: that is their choice
+        assert pump(lambda: b.obj.engine.monitor_stream is not None) and outputs[b.obj._selected["monitor"]] == "speakers"
+        b.call("select_device", "monitor", 1)
+        b.call("toggle_engine")
+        assert pump(lambda: not b.obj.engine.is_running)
+        fake_sd.devices[4]["max_output_channels"] = channels
+    finally:
+        b.close()
+
+
 def test_a_device_picked_while_waiting_is_tried_at_once_and_a_reset_ends_the_wait(isolated_home, fake_sd, qapp,
                                                                                  watched_by_hand, monkeypatch):
     """While the engine waits for an unplugged headset, the player picking another mic is tried at the next check,

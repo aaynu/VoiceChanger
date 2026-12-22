@@ -211,7 +211,11 @@ class DevicesView(PageBase):
                     combo.addItem(label, userData=device_id)
                 wanted = data["selected"].get(role)
                 index = combo.findData(wanted) if wanted is not None else -1
-                combo.setCurrentIndex(index if index >= 0 else (0 if combo.count() else -1))
+                missing = data.get("missing", {}).get(role)
+                if missing:
+                    combo.show_unlisted(f"{missing} (not connected)")
+                else:
+                    combo.setCurrentIndex(index if index >= 0 else (0 if combo.count() else -1))
 
             self.blockCombo.clear()
             for samples in data["block_sizes"]:
