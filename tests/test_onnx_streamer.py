@@ -250,9 +250,11 @@ def test_direct_model_failures_are_counted_and_silent(onnx_models):
 
 
 def test_session_threads_follow_the_allowed_cores():
-    rt = eng._load_onnxruntime()
-    opts = eng.ONNXVoiceStreamer._session_options(rt)
-    assert opts.intra_op_num_threads == min(8, max(2, eng.allowed_cpu_count()))
+    import ai_host
+
+    threads = eng.ONNXVoiceStreamer._session_threads()
+    assert threads == min(8, max(2, eng.allowed_cpu_count()))
+    assert ai_host.session_options(eng._load_onnxruntime(), threads).intra_op_num_threads == threads
     assert eng.allowed_cpu_count() >= 1
 
 

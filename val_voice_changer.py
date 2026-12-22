@@ -6,6 +6,7 @@ Launcher:  python val_voice_changer.py            (Fluent GUI)
 
 Layout:
   engine.py          audio engine, DSP, hotkeys, profiles, self-test. No Qt anywhere.
+  ai_host.py         the process the AI voice's models run in, and the engine's line to it.
   engine_bridge.py   EngineBridge (QObject): the only door between the UI and the engine (signals and slots).
   main_window.py     FluentWindow shell: navigation, Mica, tray.
   views/             one module per page (Live, Voice, Devices, Settings) plus shared widgets.

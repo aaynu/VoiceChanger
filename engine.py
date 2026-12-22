@@ -23,7 +23,6 @@ import importlib.util
 import json
 import math
 import os
-import platform
 import queue
 import sys
 from collections import OrderedDict
@@ -35,6 +34,8 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 
+import ai_host
+import applog
 import hotkeys as hk
 
 # NumPy and SciPy start a BLAS thread pool per logical CPU and reserve about 60 MB of address space for each: over 700 MB
@@ -113,8 +114,8 @@ def settle_garbage_collector() -> None:
     gc.collect()
     gc.freeze()
 
-# onnxruntime is only needed once an AI model is loaded, and importing it costs tens of megabytes, so it is looked for
-# here but imported on first use (see _load_onnxruntime).
+# onnxruntime is only looked for here. The AI voice's models run in a process of their own (see ai_host), and only when
+# that process cannot be started is it imported into this one (see _load_onnxruntime): it costs tens of megabytes.
 ONNX_AVAILABLE = importlib.util.find_spec("onnxruntime") is not None
 ort = None
 
@@ -1525,6 +1526,7 @@ class ONNXVoiceStreamer:
         self.sr = sample_rate
         self.session = None
         self.hubert_session = None
+        self._host: Optional[ai_host.AIHost] = None  # the process the models run in (None: in this one, or no model)
         self.mirror_buf = ZeroRollMirrorBuffer(window_size=4096)
         self.active = False
         self.is_rvc = False
@@ -2186,19 +2188,32 @@ class ONNXVoiceStreamer:
         return None
 
     @staticmethod
-    def _session_options(rt):
-        sess_opts = rt.SessionOptions()
-        sess_opts.graph_optimization_level = rt.GraphOptimizationLevel.ORT_ENABLE_ALL
-        # As many threads as the cores this process may use (it is pinned to a few on bigger PCs), at most 8. They
-        # must not spin-wait between runs: a spinning pool would burn those same cores and starve the audio thread.
-        sess_opts.intra_op_num_threads = min(8, max(2, allowed_cpu_count()))
-        sess_opts.inter_op_num_threads = 1
-        try:
-            sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
-            sess_opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
-        except Exception:
-            pass
-        return sess_opts
+    def _session_threads() -> int:
+        """As many threads as the cores this process may use (it is pinned to a few on bigger PCs), at most 8."""
+        return min(8, max(2, allowed_cpu_count()))
+
+    @property
+    def hosted(self) -> bool:
+        """The loaded model runs in a process of its own (see ai_host), so another one can load beside it."""
+        return self._host is not None
+
+    def _open_session(self, model_path: str):
+        """Loads one model file: in this streamer's AI process, or in this process when that one cannot be started (an
+        antivirus blocking it). There the voice stops while it loads, and a second model must never load beside a
+        playing one (see ai_host and AudioEngineManager.load_ai_model)."""
+        if self._host is None and self.session is None:
+            try:
+                self._host = ai_host.AIHost()
+            except ai_host.HostUnavailable as exc:
+                applog.get_logger().warning("The AI voice runs inside V-COMMS itself: %s", exc)
+        if self._host is not None:
+            return self._host.open(model_path, self._session_threads())
+        rt = _load_onnxruntime()
+        return rt.InferenceSession(
+            model_path,
+            sess_options=ai_host.session_options(rt, self._session_threads()),
+            providers=ai_host.provider_order(rt.get_available_providers()),
+        )
 
     @staticmethod
     def _format_provider(raw_prov: str) -> str:
@@ -2221,29 +2236,7 @@ class ONNXVoiceStreamer:
         self.error_count = 0
         self.last_error = ""
         try:
-            rt = _load_onnxruntime()
-            # Hardware Execution Provider Selection:
-            # - On ARM64 (Qualcomm Snapdragon X Elite): Qualcomm Oryon 12-core CPU with NEON SIMD
-            #   runs ~10x faster than DirectML HLSL shader emulation on Adreno GPU.
-            # - On x86_64: Prioritize NVIDIA RTX GPU acceleration via CUDA/TensorRT, then DirectML for DirectX 12 GPUs, then CPU.
-            is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
-            if is_arm64:
-                providers = [
-                    "CUDAExecutionProvider",
-                    "TensorrtExecutionProvider",
-                    "CPUExecutionProvider",
-                    "DmlExecutionProvider",
-                ]
-            else:
-                providers = [
-                    "CUDAExecutionProvider",
-                    "TensorrtExecutionProvider",
-                    "DmlExecutionProvider",
-                    "CPUExecutionProvider",
-                ]
-            available = [p for p in providers if p in rt.get_available_providers()]
-            sess_opts = self._session_options(rt)
-            self.session = rt.InferenceSession(model_path, sess_options=sess_opts, providers=available)
+            self.session = self._open_session(model_path)
             inputs = self.session.get_inputs()
             input_names = [inp.name.lower() for inp in inputs]
 
@@ -2291,7 +2284,7 @@ class ONNXVoiceStreamer:
                     self.unload()  # do not keep the generator (hundreds of MB) resident while the download is offered
                     return False, "NEED_HUBERT:RVC model detected! HuBERT base model (vec-768-layer-12.onnx) is required."
 
-                self.hubert_session = rt.InferenceSession(hubert_path, sess_options=sess_opts, providers=available)
+                self.hubert_session = self._open_session(hubert_path)
                 h_inps = self.hubert_session.get_inputs()
                 self.hubert_input_name = h_inps[0].name if h_inps else "source"
                 self._hubert_dtype = _ORT_DTYPES.get(getattr(h_inps[0], "type", ""), np.float32) if h_inps else np.float32
@@ -2390,6 +2383,9 @@ class ONNXVoiceStreamer:
         self.load_message = ""
         self.session = None
         self.hubert_session = None
+        host, self._host = self._host, None
+        if host is not None:
+            host.close()
         self.is_rvc = False
         self.input_name = ""
         self._rvc_inputs = []
@@ -3697,9 +3693,10 @@ class AudioEngineManager:
         current one, which keeps playing, and takes over once it is ready; if it fails to load the current one simply
         goes on. Loading in place cut the voice to silence for the whole load (seconds: HuBERT alone is ~360 MB), and a
         model that then failed left the player with no AI voice at all. Otherwise (stopped, or the AI voice off)
-        nothing is playing it, and the model loads in place."""
+        nothing is playing it, and the model loads in place. So does a model that runs inside this process (its own
+        could not be started): two DirectML models in one process crash it (see ai_host)."""
         old = self.dsp.onnx_streamer
-        if not (self.is_running and self.config.enable_onnx and old.active):
+        if not (self.is_running and self.config.enable_onnx and old.active and old.hosted):
             return old.load_model(model_path)
         new = ONNXVoiceStreamer(old.sr)
         ok, message = new.load_model(model_path)

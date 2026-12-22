@@ -707,6 +707,8 @@ def test_switching_ai_models_fades_the_old_voice_out_instead_of_cutting_it(fake_
         blocks[0] += 1
         return stream.run_block(np.stack([block] * 2, axis=1))[:, 0].copy()
 
+    new = eng.ONNXVoiceStreamer(48000)
+    assert new.load_model(webui)[0]  # before the blocks run: no block for 0.25 s counts as a pause and drops the voice
     heard = []
     deadline = time.perf_counter() + 10.0
     while time.perf_counter() < deadline:  # until the AI voice plays at full level
@@ -717,8 +719,6 @@ def test_switching_ai_models_fades_the_old_voice_out_instead_of_cutting_it(fake_
     last = heard[-1]
     assert np.abs(last).max() > 0.05, "the AI voice never played"
 
-    new = eng.ONNXVoiceStreamer(48000)
-    assert new.load_model(webui)[0]
     manager.dsp.switch_ai_streamer(new)
     assert manager.dsp.onnx_streamer is old  # nothing changes until the callback takes it
     swap = run_block()
