@@ -419,9 +419,9 @@ def test_streams_that_open_and_never_deliver_sound_are_opened_again(isolated_hom
     monkeypatch.setattr(eng.AudioEngineManager, "FIRST_CALLBACK_GRACE_S", 0.1)
     b = Bridge()
 
-    def check():
-        b.call("_check_audio_alive")
-        pump(timeout=0.05)
+    def check():  # returns once the bridge is through with it, however busy the PC is
+        QMetaObject.invokeMethod(b.obj, "_check_audio_alive", Qt.ConnectionType.BlockingQueuedConnection)
+        QCoreApplication.processEvents()
 
     try:
         b.call("toggle_engine")
@@ -431,6 +431,7 @@ def test_streams_that_open_and_never_deliver_sound_are_opened_again(isolated_hom
             check()
             assert b.obj.engine.is_running  # it may still be starting
             time.sleep(0.35)
+            b.obj._audio_strikes = 0  # (on a busy PC the check above can already have counted)
             check()
             check()  # two silent checks in a row
             assert not b.obj.engine.is_running and b.last("engine_state_changed")["state"] == "waiting"

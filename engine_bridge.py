@@ -228,7 +228,7 @@ class EngineBridge(QObject):
         self._ai_load: Optional[_AiLoad] = None  # the AI voice model being loaded
         self._ai_load_next: Optional[_AiLoad] = None  # picked while that one was loading
         self._ai_slow_said = ""  # the model this PC was reported to be too slow for
-        self._ai_restarts = 0  # how often that happened (for the problem report)
+        self._ai_restarts = 0  # how often a broken AI voice was loaded again (for the problem report)
         self._ai_restarted_at = -math.inf  # time.monotonic() when a broken AI voice was last loaded again
         self._ai_voice_kept = False  # the AI voice was on when V-COMMS last closed (see _resume_ai_voice)
         self._recover_tries = 0

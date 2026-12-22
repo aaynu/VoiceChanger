@@ -617,6 +617,8 @@ def test_parameter_swap_mid_stream(seed):
 
 
 def test_dsp_chain_is_fast_enough():
+    """At the priority the audio callback has: on an ordinary thread the slowest blocks (5 to 6 ms on a PC with a game
+    open, where a block takes 0.4) were the time spent waiting for other programs."""
     chain = eng.RealTimeDSPChain(SR)
     x = tone(140, 256)
     import time
@@ -627,10 +629,11 @@ def test_dsp_chain_is_fast_enough():
         for _ in range(20):
             chain.process_block(x)
         times = []
-        for _ in range(200):
-            t0 = time.perf_counter()
-            chain.process_block(x)
-            times.append(time.perf_counter() - t0)
+        with eng.audio_thread_priority():
+            for _ in range(200):
+                t0 = time.perf_counter()
+                chain.process_block(x)
+                times.append(time.perf_counter() - t0)
         worst.append(np.percentile(times, 99) * 1000)
     assert max(worst) < 256 / SR * 1000  # inside the 5.33 ms deadline even on a loaded CI box
 
