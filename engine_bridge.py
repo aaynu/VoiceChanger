@@ -349,8 +349,10 @@ class EngineBridge(QObject):
         if self.engine is not None:
             self.engine.stop_engine(keep_ai_model=self._ai_load is not None)  # a load in progress ends with the app
         if self._settings is not None:
-            if self._ai_load is not None and self._ai_load.path == self.config.onnx_model_path:
-                self._settings.setValue(AI_VOICE_KEY, self._ai_load.wanted)  # quit while it was coming on: on next time
+            if self._ai_load is not None:  # quit while it was coming on: on next time
+                self.config.onnx_model_path, on = self._ai_choice()
+                self._remember("onnx_model_path")
+                self._settings.setValue(AI_VOICE_KEY, on)
             self._settings.sync()
         QThread.currentThread().quit()
 
@@ -1120,7 +1122,10 @@ class EngineBridge(QObject):
         if name not in FLAG_NAMES:
             return
         streamer = self.engine.dsp.onnx_streamer if self.engine else None
-        ready = streamer is not None and streamer.active and not streamer.broken()
+        ready = (
+            streamer is not None and streamer.active and not streamer.broken()
+            and self.config.onnx_model_path in ("", streamer.loaded_path)  # (else a profile named another one since)
+        )
         if name == "enable_onnx" and self._ai_load is not None:
             self._ai_load.wanted = bool(value)  # switched while a model loads: applies once it has loaded
             if self._ai_load_next is not None:
@@ -1172,9 +1177,18 @@ class EngineBridge(QObject):
 
     def _ai_wanted(self) -> bool:
         """The AI voice is on, or comes on by itself once its model has loaded."""
-        return self.config.enable_onnx or (self._ai_load is not None and self._ai_load.wanted)
+        job = self._ai_load_next or self._ai_load  # the model picked last decides
+        return self.config.enable_onnx or (job is not None and job.wanted)
 
-    def _start_ai_load(self, path: str, done: Callable[[_AiLoad, bool, str], None]) -> None:
+    def _ai_choice(self) -> tuple:
+        """(model, whether the AI voice is on) as the player left them. The config only has a model that is still loading
+        once it has loaded: a profile saved meanwhile named the old one with the AI voice off, and quitting forgot the
+        one just picked."""
+        job = self._ai_load_next or self._ai_load
+        overtaken = job is None or job.done == self._ai_load_overtaken
+        return (self.config.onnx_model_path if overtaken else job.path), self._ai_wanted()
+
+    def _start_ai_load(self, path: str, done: Callable[[_AiLoad, bool, str], None], wanted: bool = True) -> None:
         """
         Loads an AI voice model on a thread of its own; ``done`` gets the result on this one. It used to load right
         here: for those seconds (3 on a fast PC, more on a slow disk) every hotkey waited in this thread's queue, so a
@@ -1182,9 +1196,10 @@ class EngineBridge(QObject):
         another one loads, the model waits its turn; of several picked meanwhile only the last one loads.
         """
         job = _AiLoad(path, done)
+        job.wanted = wanted
         if self._ai_load is not None:
             if path == self._ai_load.path:  # it is the one being loaded: no need to load it twice
-                self._ai_load.done, self._ai_load.wanted, job = done, True, None
+                self._ai_load.done, self._ai_load.wanted, job = done, wanted, None
             self._ai_load_next = job
             self.flags_changed.emit(self._flags_payload())
             return
@@ -1212,8 +1227,7 @@ class EngineBridge(QObject):
         job.done(job, *job.result)
         following, self._ai_load_next = self._ai_load_next, None
         if following is not None:
-            self._start_ai_load(following.path, following.done)
-            self._ai_load.wanted = following.wanted
+            self._start_ai_load(following.path, following.done, following.wanted)
 
     def _finish_ai_load(self) -> None:
         """Waits for a model that is still loading. Before starting the engine: a start makes a new DSP chain, and takes
@@ -1221,6 +1235,14 @@ class EngineBridge(QObject):
         while self._ai_load is not None:
             self._ai_load.thread.join()
             self._on_ai_loaded(self._ai_load)
+
+    def _ai_load_overtaken(self, job: _AiLoad, ok: bool, message: str) -> None:
+        """A profile was loaded while this model was loading: the model and the switch are the profile's."""
+        if job.wanted:  # switched on by hand since then
+            self.set_flag("enable_onnx", True)
+            return
+        self.flags_changed.emit(self._flags_payload())
+        self.onnx_changed.emit(self._onnx_payload())
 
     def _switch_ai_voice_on(self, job: _AiLoad, ok: bool, message: str) -> None:
         """The AI voice's switch, once its model has loaded."""
@@ -1694,7 +1716,8 @@ class EngineBridge(QObject):
     def save_profile(self, path: str) -> None:
         self._sync_device_names()
         try:
-            eng.save_profile(self.config, Path(path))
+            model, on = self._ai_choice()
+            eng.save_profile(dataclasses.replace(self.config, onnx_model_path=model, enable_onnx=on), Path(path))
         except Exception as exc:
             self._notify("error", "Couldn't save the profile", str(exc))
             return
@@ -1707,9 +1730,9 @@ class EngineBridge(QObject):
             self._notify("error", "Couldn't load the profile", f"{Path(path).name} is not a valid V-COMMS profile.")
             return
         self._pending.clear()
-        for job in (self._ai_load, self._ai_load_next):
-            if job is not None:
-                job.wanted = self.config.enable_onnx    # a model still loading comes on only if the profile says so
+        self._ai_load_next = None
+        if self._ai_load is not None:                   # the profile's model and switch win over one still loading
+            self._ai_load.done, self._ai_load.wanted = self._ai_load_overtaken, False
         self._scan_devices()
         self._remember_all()                            # what the profile set is the player's latest choice
         self._apply_lite()
@@ -1739,6 +1762,7 @@ class EngineBridge(QObject):
         streamer = self.engine.dsp.onnx_streamer
         if not cfg.enable_onnx or (
             streamer.active and streamer.loaded_path == cfg.onnx_model_path and not streamer.broken()
+            and self._ai_load is None  # (else another model is about to take its place)
         ):
             return
         if cfg.onnx_model_path:

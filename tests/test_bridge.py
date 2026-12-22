@@ -1464,6 +1464,78 @@ def test_of_several_models_picked_during_a_load_only_the_last_one_loads(bridge, 
     assert bridge.obj.engine.dsp.onnx_streamer.loaded_path == third and bridge.notes("error") == []
 
 
+def test_a_model_picked_after_switching_off_can_be_switched_off_too(bridge, onnx_models, slow_models):
+    """The switch, and a preset hotkey, looked at the model being loaded and not at the one picked after it: the switch
+    said Off, and the AI voice came on over the preset the player had chosen."""
+    first, second = str(onnx_models["direct"]), str(onnx_models["rvc_okada"])
+    bridge.call("load_onnx_model", first)
+    bridge.wait("flags_changed", where=lambda f: f["ai_loading"])
+    bridge.call("set_flag", "enable_onnx", False)
+    assert pump(lambda: not bridge.last("flags_changed")["ai_loading"], timeout=1.0)
+    bridge.call("load_onnx_model", second)
+    assert pump(lambda: bridge.last("flags_changed")["ai_loading"], timeout=1.0)  # on its way again
+    bridge.obj._hotkey_pressed.emit(eng.Win32HotkeyListener.HK_PRESET_3)
+    assert pump(lambda: not bridge.last("flags_changed")["ai_loading"], timeout=1.0)
+    seen = len(bridge.got["flags_changed"]), len(bridge.got["onnx_changed"])
+    slow_models.go.set()
+    assert pump(lambda: slow_models.paths == [first, second] and bridge.obj._ai_load is None, timeout=20)
+    pump(timeout=0.05)
+    assert not bridge.obj.config.enable_onnx and bridge.obj.config.active_preset == list(eng.TACTICAL_PRESETS)[2]
+    # and the switch never showed On again while the second one loaded
+    assert not [f for f in bridge.got["flags_changed"][seen[0]:] if f["ai_loading"] or f["enable_onnx"]]
+    assert not [v for v in bridge.got["onnx_changed"][seen[1]:] if v["switching_on"] or v["enabled"]]
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_profile_loaded_during_a_load_wins(bridge, onnx_models, slow_models, isolated_home, on):
+    """The model that was still loading replaced the profile's when it was ready, and was kept for the next launch."""
+    named, picked = str(onnx_models["direct"]), str(onnx_models["rvc_okada"])
+    slow_models.go.set()
+    bridge.call("load_onnx_model", named)
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    path = isolated_home / "voice.json"
+    eng.save_profile(eng.AppConfig(onnx_model_path=named, enable_onnx=on), path)
+    slow_models.go.clear()
+    bridge.call("load_onnx_model", picked)
+    bridge.wait("onnx_changed", where=lambda v: v["loading"] == picked)
+    bridge.call("load_profile", str(path))
+    bridge.wait("profile_changed", count=2)
+    slow_models.go.set()
+    assert pump(lambda: bridge.obj._ai_load is None, timeout=20)
+    pump(timeout=0.05)
+    cfg = bridge.obj.config
+    assert (cfg.onnx_model_path, cfg.enable_onnx) == (named, on)
+    assert bridge.obj._settings.value("ai/model_path") == named
+    last = bridge.last("onnx_changed")
+    assert (last["path"], last["enabled"], last["loading"], last["switching_on"]) == (named, on, "", False)
+    bridge.call("set_flag", "enable_onnx", True)  # with the profile's model, not the one that happens to be loaded
+    assert pump(lambda: cfg.enable_onnx and bridge.obj.engine.dsp.onnx_streamer.loaded_path == named, timeout=20)
+
+
+def test_a_model_still_loading_is_in_a_saved_profile_and_kept_at_quit(isolated_home, fake_sd, qapp, onnx_models, slow_models):
+    """The config has it only once it has loaded: the profile was saved with the AI voice off and no model, and the next
+    launch knew nothing of the one just picked."""
+    model = str(onnx_models["rvc_okada"])
+    b = Bridge()
+    try:
+        b.call("load_onnx_model", model)
+        b.wait("flags_changed", where=lambda f: f["ai_loading"])
+        path = isolated_home / "voice.json"
+        b.call("save_profile", str(path))
+        b.wait("notify", where=lambda n: n["title"] == "Profile saved")
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["onnx_model_path"] == model and saved["enable_onnx"] is True
+        assert not b.obj.config.enable_onnx  # (only in the file: here the preset voice goes on until it has loaded)
+    finally:
+        b.close()
+        slow_models.go.set()
+    b = Bridge()
+    try:
+        b.wait("onnx_changed", where=lambda v: v["enabled"] and v["path"] == model, timeout=20)
+    finally:
+        b.close()
+
+
 def test_an_ai_voice_whose_process_dies_comes_back_by_itself(bridge, onnx_models):
     """A crash or reset of the GPU driver mid-match: every conversion failed from then on, and the AI voice was silence
     until the player restarted something. The model loads again by itself, with the preset voice meanwhile; if it breaks
