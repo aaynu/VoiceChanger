@@ -82,10 +82,8 @@ def test_each_chunks_features_are_its_own_at_its_own_time(onnx_models):
         s._reset_stream_state()
         s._convert(voice)
         s._ctx_16k[:] = 0.0
-        s._has_ctx = False
         s._convert(noise)                # a different chunk before ...
         s._ctx_16k[:] = 0.0
-        s._has_ctx = False
         s._convert(voice)                # ... does not change what this one is fed
         assert np.array_equal(seen[0], seen[2])
     finally:
@@ -163,15 +161,16 @@ def test_unvoiced_sibilant_preserved_and_callback_realtime(onnx_models):
     tracemalloc.start()
     snap_before = tracemalloc.take_snapshot()
     timings = []
-    for _ in range(50):
-        t0 = time.perf_counter()
-        dsp.process_block(block, use_onnx=True)
-        timings.append((time.perf_counter() - t0) * 1000.0)
+    with eng.audio_thread_priority():  # as in the callback: not the time spent waiting for a game
+        for _ in range(500):  # (the 99th percentile of 50 was the slowest one: a single hiccup of the PC)
+            t0 = time.perf_counter()
+            dsp.process_block(block, use_onnx=True)
+            timings.append((time.perf_counter() - t0) * 1000.0)
     snap_after = tracemalloc.take_snapshot()
     tracemalloc.stop()
+    dsp.onnx_streamer.unload()  # before the check: a worker left behind fails the tests that count them
 
     assert np.percentile(timings, 99) < 5.33
-    dsp.onnx_streamer.unload()
 
 
 def test_upward_shift_sibilant_bypass_stays_finite_and_tracks_the_input():
@@ -191,3 +190,105 @@ def test_upward_shift_sibilant_bypass_stays_finite_and_tracks_the_input():
             assert np.abs(out).max() < 1.0
             # with a silent generator, all that comes out is the bypassed raw high band: it must be correlated with it
             assert np.abs(out).max() > 1e-3
+
+
+class OnGPU:
+    """A model session that says it runs on a graphics card, notes what it is fed and can take its time."""
+
+    def __init__(self, real, log, delay=0.0):
+        self.real, self.log, self.delay = real, log, delay
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def get_providers(self):
+        return ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+    def run(self, names, feed):
+        self.log.append({k: np.array(v, copy=True) for k, v in feed.items()})
+        time.sleep(self.delay)
+        return self.real.run(names, feed)
+
+
+def gpu_streamer(monkeypatch, delay=0.0):
+    """A streamer whose models claim to run on a GPU, and the logs of what HuBERT and the generator were fed."""
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "_slow_gpu", False)
+    s = eng.ONNXVoiceStreamer(48000)
+    logs = {"hubert": [], "voice": [], "loads": 0}
+    real_open = s._open_session
+
+    def open_session(path, fixed=None):
+        logs["loads"] += 1
+        if fixed is None:
+            return OnGPU(real_open(path), logs["voice"], delay)
+        return OnGPU(real_open(path, fixed), logs["hubert"])
+
+    s._open_session = open_session
+    return s, logs
+
+
+@pytest.mark.parametrize("gpu", [True, False])
+def test_hubert_hears_the_sound_right_before_each_chunk(onnx_models, monkeypatch, gpu):
+    """80 ms of the past was all HuBERT got to tell sounds apart by. On a GPU it is 640 ms, for 1 ms more per chunk; the
+    generator still gets the frames of the last 80 ms and the chunk. What it hears is the stream itself, no gap or
+    repeat, over quiet stretches (which are not converted) too."""
+    s, logs = gpu_streamer(monkeypatch)
+    if not gpu:
+        monkeypatch.setattr(OnGPU, "get_providers", lambda self: ["CPUExecutionProvider"])
+    assert s.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        s._stop_worker()
+        s._reset_stream_state()
+        past = 10240 if gpu else 1280
+        assert len(s._ctx_16k) == past
+        rng = np.random.default_rng(7)
+        hops = 14
+        audio = (0.1 * rng.standard_normal(s.HOP_SAMPLES * hops + s.CHUNK_SAMPLES)).astype(np.float32)
+        heard = np.concatenate([np.zeros(past, np.float32), audio[::3]])
+        for log in (logs["hubert"], logs["voice"]):
+            log.clear()
+        for k in range(hops):
+            chunk = audio[k * s.HOP_SAMPLES : k * s.HOP_SAMPLES + s.CHUNK_SAMPLES]
+            if k in (4, 5, 9):  # the gate is shut: remembered, not converted
+                s._remember_past(chunk[::3])
+                continue
+            s._convert(chunk, audio_16k=chunk[::3])  # (the stream's own samples, so they can be followed)
+            fed = logs["hubert"][-1]["source"].ravel()
+            at = k * s.HOP_SAMPLES_16K
+            assert np.array_equal(fed[160:-160], heard[at : at + past + s.CHUNK_SAMPLES_16K]), k
+            assert next(v for v in logs["voice"][-1].values() if v.ndim == 3).shape == (1, 26, 768)
+    finally:
+        s.unload()
+
+
+def test_a_slow_gpu_gets_the_short_past(onnx_models, monkeypatch):
+    """A GPU that needs half a hop for every chunk has no time for the longer past: V-COMMS finds out while it loads
+    the model, and does not try again with the next one."""
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "SLOW_CONVERT_MS", 60.0)
+    s, logs = gpu_streamer(monkeypatch, delay=0.07)
+    try:
+        ok, message = s.load_model(str(onnx_models["rvc_okada"]))
+        assert ok and "RVC" in message and s.active
+        assert len(s._ctx_16k) == s.CTX_SAMPLES_16K and logs["loads"] == 4
+        assert logs["hubert"][-1]["source"].shape[-1] == s.CTX_SAMPLES_16K + s.CHUNK_SAMPLES_16K + 320
+        assert s.load_model(str(onnx_models["rvc_okada"]))[0] and logs["loads"] == 6
+    finally:
+        s.unload()
+
+
+def test_one_slow_moment_is_not_a_slow_gpu(onnx_models, monkeypatch):
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "SLOW_CONVERT_MS", 60.0)
+    s, logs = gpu_streamer(monkeypatch)
+    real, runs = s._convert, []
+
+    def convert(chunk):
+        runs.append(1)
+        time.sleep(0.07 if len(runs) == 2 else 0.0)
+        return real(chunk)
+
+    s._convert = convert
+    try:
+        assert s.load_model(str(onnx_models["rvc_okada"]))[0]
+        assert len(s._ctx_16k) == s.HUBERT_PAST_16K and logs["loads"] == 2
+    finally:
+        s.unload()

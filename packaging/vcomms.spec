@@ -36,6 +36,8 @@ qt_binding = "PyQt6" if uses_pyqt6 else "PySide6"
 
 hiddenimports = [
     "PyQt6.QtNetwork",
+    "ai_host",
+    "multiprocessing.connection",
     "hubert_downloader",
     "main_window",
     "engine_bridge",

@@ -3,6 +3,7 @@ rec / playrec answers the test sets."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Callable, List, Optional
 
 import numpy as np
@@ -29,12 +30,18 @@ MIC, SPEAKERS, CABLE_IN, CABLE_OUT, HEADPHONES, HEADSET_MIC = 0, 1, 2, 3, 4, 5
 class WasapiSettings:
     def __init__(self, exclusive=False, auto_convert=False):
         self.exclusive, self.auto_convert = exclusive, auto_convert
+        self._streaminfo = SimpleNamespace(flags=64 if auto_convert else 0, threadPriority=0)
 
 
 class FakeStream:
     def __init__(self, sd: "FakeSoundDevice", kind: str, **kwargs):
         if sd.fail_open:
             raise RuntimeError(sd.fail_open)
+        device = kwargs["device"]
+        if sd.busy & set(device if isinstance(device, tuple) else (device,)):
+            # what the real one says: the reason only in Pa_GetLastHostErrorInfo
+            sd._lib.host_error = b"AUDCLNT_E_DEVICE_IN_USE"
+            raise RuntimeError("Error opening Stream: Invalid device [PaErrorCode -9996]")
         self.sd, self.kind, self.kwargs = sd, kind, kwargs
         self.callback: Callable = kwargs["callback"]
         self.started = self.closed = False
@@ -66,12 +73,20 @@ class FakeStream:
 
 class FakeSoundDevice:
     WasapiSettings = WasapiSettings
+    _ffi = SimpleNamespace(string=lambda text: text)
 
     def __init__(self):
+        self._lib = SimpleNamespace(
+            paWinWasapiThreadPriority=16,
+            eThreadPriorityProAudio=6,
+            host_error=b"WdmSyncIoctl: DeviceIoControl GLE = 0x00000490",  # left over from loading PortAudio
+            Pa_GetLastHostErrorInfo=lambda: SimpleNamespace(errorText=self._lib.host_error),
+        )
         self.devices = [dict(d) for d in DEVICES]
         self.hostapis = [dict(h) for h in HOSTAPIS]
         self.streams: List[FakeStream] = []
         self.fail_open = ""
+        self.busy = set()  # ids of the devices another program holds: opening one of them fails
         self.rec_result: Optional[np.ndarray] = None
         self.playrec_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None
         self.initialized = True
@@ -88,6 +103,9 @@ class FakeSoundDevice:
 
     def Stream(self, **kwargs):  # noqa: N802 (sounddevice's names)
         return FakeStream(self, "duplex", **kwargs)
+
+    def InputStream(self, **kwargs):  # noqa: N802
+        return FakeStream(self, "input", **kwargs)
 
     def OutputStream(self, **kwargs):  # noqa: N802
         return FakeStream(self, "output", **kwargs)

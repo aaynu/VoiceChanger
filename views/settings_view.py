@@ -310,7 +310,7 @@ class SettingsView(PageBase):
 
     def apply_flags(self, flags: dict) -> None:
         def apply() -> None:
-            set_switch(self.onnxSwitch, bool(flags["enable_onnx"]))
+            set_switch(self.onnxSwitch, bool(flags["enable_onnx"] or flags.get("ai_loading")))
             set_switch(self.liteSwitch, bool(flags.get("lite_mode")))
             set_switch(self.stabilitySwitch, bool(flags.get("stability_buffer")))
 
@@ -319,8 +319,9 @@ class SettingsView(PageBase):
     def apply_onnx(self, data: dict) -> None:
         path = data["path"]
         self._model_path = path
-        self.modelRow.contentLabel.setText(path if path else "No model selected.")
-        set_switch(self.onnxSwitch, bool(data["enabled"]))
+        loading = data.get("loading")
+        self.modelRow.contentLabel.setText(f"Loading {loading}…" if loading else (path or "No model selected."))
+        set_switch(self.onnxSwitch, bool(data["enabled"] or data.get("switching_on")))
 
     def apply_profile(self, data: dict) -> None:
         if data.get("path"):

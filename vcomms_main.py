@@ -18,6 +18,7 @@ import time
 import winintegration as wi
 
 QUIT_ARG = "--quit"
+AI_HOST_ARG = "--ai-host"  # ai_host.HOST_ARG
 
 
 def _send(command: str, timeout_ms: int = 1500) -> bool:
@@ -49,6 +50,10 @@ def _quit_running(timeout_s: float = 15.0) -> int:
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if AI_HOST_ARG in argv:  # the process the AI voice's models run in, started by the app itself (see ai_host)
+        import ai_host
+
+        return ai_host.main(argv)
     if QUIT_ARG in argv:
         return _quit_running()
     if "--self-test" in argv:

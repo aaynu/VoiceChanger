@@ -6,6 +6,8 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import random
+import subprocess
 import sys
 import threading
 import time
@@ -100,6 +102,29 @@ def test_audio_errors_are_explained_in_plain_words(fake_sd):
     manager = eng.AudioEngineManager(eng.AppConfig())
     assert manager.start_engine(MIC, CABLE_IN, None) is False
     assert manager.last_error.startswith("The device is busy") and busy in manager.last_error
+    assert manager.failed_device == ""  # neither opened: it cannot be told which one it is
+
+
+@pytest.mark.parametrize("held", [MIC, CABLE_IN])
+def test_a_device_another_program_holds_is_named(fake_sd, held):
+    """Measured on Windows 11: PortAudio calls a device held in exclusive mode an "Invalid device", and V-COMMS said it
+    was no longer there and to press Rescan. The reason is known, and which of the two devices it is."""
+    manager = eng.AudioEngineManager(eng.AppConfig())
+    fake_sd.busy = {held}
+    assert manager.start_engine(MIC, CABLE_IN, None) is False
+    name = fake_sd.devices[held]["name"]
+    assert manager.failed_device == name
+    assert manager.last_error.startswith(f"{name}: Another program is using this device on its own (exclusive mode)")
+    assert "[PaErrorCode -9996], AUDCLNT_E_DEVICE_IN_USE" in manager.last_error  # both, for a problem report
+    assert all(s.closed for s in fake_sd.streams)  # the ones opened to find out
+    fake_sd.busy = {MIC, CABLE_IN}
+    assert manager.start_engine(MIC, CABLE_IN, None) is False
+    assert manager.failed_device == "" and manager.last_error.startswith("Another program")
+    fake_sd.busy = set()
+    assert manager.start_engine(MIC, CABLE_IN, None) and manager.last_error == manager.failed_device == ""
+    manager.stop_engine()
+    # the reason of an earlier failure is not used for an error that is not about opening a stream
+    assert eng.describe_audio_error(RuntimeError("Error querying device 7 [PaErrorCode -9996]")).startswith("That device")
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -156,6 +181,29 @@ def started_engine(fake_sd, **cfg):
     manager = eng.AudioEngineManager(config, on_status=statuses.append)
     assert manager.start_engine(MIC, CABLE_IN, HEADPHONES), manager.last_error
     return manager, fake_sd.streams[-1] if not config.hear_myself else fake_sd.streams[-2], statuses
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_headset_in_another_usb_port_is_the_same_headset(seed):
+    """Windows lists it under a numbered name there: "Microphone (2- HyperX Cloud III)"."""
+    rnd = random.Random(seed)
+    model = rnd.choice(["HyperX Cloud III", "Razer Kraken V3", "Blue Yeti", "3D Audio (V2)"])
+    ports = rnd.sample(["", "2- ", "3- ", "12- "], 2)
+    saved, now = (f"Microphone ({p}{model}) [Windows WASAPI]" for p in ports)
+    others = ["Microphone (Webcam C920) [Windows WASAPI]", "Line In (Realtek(R) Audio) [Windows WASAPI]",
+              f"Chat Mic ({ports[1]}{model}) [Windows WASAPI]"]
+    entries = list(enumerate(rnd.sample([*others, now], 4)))
+    assert entries[eng._find_device(saved, entries)][1] == now
+    both = [*entries, (9, saved)]  # its own name wins while it is there
+    assert both[eng._find_device(saved, both)][1] == saved
+    assert eng._find_device(saved, list(enumerate(others))) is None  # another device is never taken for it
+    config = eng.AppConfig(input_device_name=saved)
+    assert entries[eng.pick_device_targets(config, entries, LABELS_OUT)[0]][1] == now
+    # two of the same model were connected at the same time: the one left is the other one, not this one moved
+    assert eng.twin_devices(entries) == set()
+    twins = eng.twin_devices(both)
+    assert twins == {f"Microphone ({model}) [Windows WASAPI]"}
+    assert eng._find_device(saved, entries, twins) is None and both[eng._find_device(saved, both, twins)][1] == saved
 
 
 def test_start_opens_the_right_stream(fake_sd):
@@ -707,6 +755,8 @@ def test_switching_ai_models_fades_the_old_voice_out_instead_of_cutting_it(fake_
         blocks[0] += 1
         return stream.run_block(np.stack([block] * 2, axis=1))[:, 0].copy()
 
+    new = eng.ONNXVoiceStreamer(48000)
+    assert new.load_model(webui)[0]  # before the blocks run: no block for 0.25 s counts as a pause and drops the voice
     heard = []
     deadline = time.perf_counter() + 10.0
     while time.perf_counter() < deadline:  # until the AI voice plays at full level
@@ -717,8 +767,6 @@ def test_switching_ai_models_fades_the_old_voice_out_instead_of_cutting_it(fake_
     last = heard[-1]
     assert np.abs(last).max() > 0.05, "the AI voice never played"
 
-    new = eng.ONNXVoiceStreamer(48000)
-    assert new.load_model(webui)[0]
     manager.dsp.switch_ai_streamer(new)
     assert manager.dsp.onnx_streamer is old  # nothing changes until the callback takes it
     swap = run_block()
@@ -767,6 +815,41 @@ def test_audio_path_test(fake_sd, seed):
     assert [l.split("]")[0] + "]" for l in lines] == ["[PASS]", "[PASS]", "[PASS]"]
     ms = float(lines[2].split("about ")[1].split(" ms")[0])
     assert abs(ms - delay / 48) < 2
+
+
+def test_the_path_test_times_the_dsp_as_the_engine_runs_it(fake_sd, monkeypatch):
+    """Before the first Start other threads could keep the GIL for 5 ms at a time, and an ordinary thread also waits for
+    a game on its CPU: the path test measured those, not the DSP, and announced crackling on a PC with none."""
+    import contextlib
+    import sys
+
+    intervals, boosted = [], []
+    process, priority = eng.RealTimeDSPChain.process_block, eng.audio_thread_priority
+
+    @contextlib.contextmanager
+    def watched_priority():
+        with priority() as ok:
+            assert ok is (sys.platform == "win32")
+            boosted.append(True)
+            yield ok
+            boosted.pop()
+
+    def watched(dsp, block):
+        intervals.append(sys.getswitchinterval())
+        assert boosted, "timed on an ordinary thread, which a game on the same CPU holds up"
+        return process(dsp, block)
+
+    monkeypatch.setattr(eng, "audio_thread_priority", watched_priority)
+
+    monkeypatch.setattr(eng.RealTimeDSPChain, "process_block", watched)
+    fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+    before = sys.getswitchinterval()
+    try:
+        sys.setswitchinterval(0.005)  # CPython's default
+        eng.run_audio_path_test(MIC, SPEAKERS, eng.VoiceParameters())
+    finally:
+        sys.setswitchinterval(before)
+    assert len(intervals) == 375 and not boosted and max(intervals) <= eng.AUDIO_SWITCH_INTERVAL_S + 1e-9
 
 
 def test_audio_path_test_failures(fake_sd):
@@ -1092,10 +1175,87 @@ def test_process_isolation_is_a_no_op_off_windows():
     assert eng.allowed_cpu_count() == len(os.sched_getaffinity(0))
 
 
+def _cpus(*kinds):
+    """(threads, cache, efficiency class) per kind of core -> what _cpu_sets gives."""
+    out = []
+    for threads, cache, efficiency in kinds:
+        out += [(len(out) + k, cache, efficiency) for k in range(threads)]
+    return out
+
+
+@pytest.mark.parametrize("name, kinds, expected", [
+    ("i5-14400F: 6 P + 4 E", [(12, 0, 1), (4, 0, 0)], [12, 13, 14, 15]),
+    ("i9-14900HX: 8 P + 16 E", [(16, 0, 1), (16, 0, 0)], [28, 29, 30, 31]),
+    ("Core Ultra 7 155H: 6 P + 8 E + 2 low-power E, same class", [(12, 0, 1), (8, 0, 0), (2, 1, 0)], [16, 17, 18, 19]),
+    ("the same, low-power cores in a class of their own", [(12, 0, 2), (8, 0, 1), (2, 1, 0)], [16, 17, 18, 19]),
+    ("efficiency cores listed first", [(4, 0, 0), (8, 0, 1)], [0, 1, 2, 3]),
+    ("low-power cores are all there is besides the P-cores", [(8, 0, 1), (4, 1, 0)], [8, 9, 10, 11]),
+    ("two E-cores", [(8, 0, 1), (2, 0, 0)], [8, 9]),
+    ("one E-core is too few", [(8, 0, 1), (1, 0, 0)], []),
+    ("Ryzen 7 5800X3D: equal cores", [(16, 0, 0)], []),
+    ("Ryzen 9: two caches, equal cores", [(16, 0, 0), (16, 1, 0)], []),
+    ("four cores, eight threads", [(8, 0, 0)], []),
+    ("nothing known", [], []),
+])
+def test_only_real_efficiency_cores_are_used(name, kinds, expected):
+    """The last four threads were taken for E-cores on every CPU with twelve or more, the last two with eight or more:
+    on a Ryzen the whole app was confined to one or two of the cores the game runs on."""
+    assert eng.background_cpus(_cpus(*kinds)) == expected, name
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
+def test_windows_describes_every_cpu():
+    cpus = eng._cpu_sets()
+    assert sorted(c[0] for c in cpus) == list(range(os.cpu_count())) or not cpus  # (more than 64 threads)
+    chosen = eng.background_cpus(cpus)
+    assert len(chosen) in (0, 2, 3, 4) and set(chosen) < {c[0] for c in cpus}
+
+
 def test_wasapi_settings_only_for_wasapi(fake_sd):
     assert isinstance(eng.wasapi_shared_settings(MIC), eng.sd.WasapiSettings)
     assert eng.wasapi_shared_settings(6) is None  # MME device
     assert eng.wasapi_shared_settings(99) is None  # unknown device
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows COM")
+def test_the_engine_can_start_from_a_thread_of_its_own():
+    """PortAudio starts a WASAPI stream through COM, which it sets up only in the thread that loaded it. The engine runs
+    on another one, and only started because Qt's window system happens to make COM usable everywhere."""
+    code = """
+import ctypes, threading
+import engine as eng
+def com():
+    kind, qualifier = ctypes.c_int(-1), ctypes.c_int(-1)
+    got.append(ctypes.WinDLL("ole32").CoGetApartmentType(ctypes.byref(kind), ctypes.byref(qualifier)) & 0xFFFFFFFF)
+got = []
+for make in (lambda: None, lambda: eng.AudioEngineManager(eng.AppConfig()), lambda: eng.AudioEngineManager(eng.AppConfig())):
+    make()
+    t = threading.Thread(target=com); t.start(); t.join()
+print(*(hex(r) for r in got))
+"""
+    done = subprocess.run([sys.executable, "-c", code], cwd=Path(eng.__file__).parent, capture_output=True, text=True, timeout=120)
+    assert done.stdout.split()[1:] == ["0x0", "0x0"], done.stdout + done.stderr
+
+
+def test_the_callback_runs_as_pro_audio(fake_sd):
+    """PortAudio's default for shared mode is the multimedia scheduler's Audio task (priority 21; Pro Audio is 24)."""
+    _manager, stream, _ = started_engine(fake_sd, hear_myself=True)
+    for settings in (*stream.kwargs["extra_settings"], fake_sd.streams[-1].kwargs["extra_settings"]):
+        assert settings._streaminfo.flags & fake_sd._lib.paWinWasapiThreadPriority
+        assert settings._streaminfo.threadPriority == fake_sd._lib.eThreadPriorityProAudio
+        assert settings._streaminfo.flags & 64  # auto_convert is still asked for
+    fake_sd._lib = None  # a sounddevice without it: PortAudio's own default
+    assert eng.wasapi_shared_settings(MIC).auto_convert
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' multimedia scheduler")
+def test_the_real_sounddevice_takes_the_priority():
+    sd = pytest.importorskip("sounddevice")
+    settings = sd.WasapiSettings(auto_convert=True)
+    before = settings._streaminfo.flags
+    settings._streaminfo.flags |= sd._lib.paWinWasapiThreadPriority
+    settings._streaminfo.threadPriority = sd._lib.eThreadPriorityProAudio
+    assert settings._streaminfo.flags == before | 16 and settings._streaminfo.threadPriority == 6
 
 
 def test_a_dsp_exception_mutes_the_block_instead_of_ending_the_stream(fake_sd, monkeypatch):
@@ -1122,14 +1282,27 @@ def test_a_dsp_exception_mutes_the_block_instead_of_ending_the_stream(fake_sd, m
     manager.stop_engine()
 
 
+def test_headphones_that_do_not_start_are_closed_again(fake_sd, monkeypatch):
+    """Opened but not started, the stream stayed open for good: the headphones were held until V-COMMS was closed."""
+    from fakes import FakeStream
+
+    manager, _stream, _ = started_engine(fake_sd)
+    monkeypatch.setattr(FakeStream, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no")))
+    assert not manager.start_monitor(HEADPHONES)
+    assert manager.monitor_stream is None and fake_sd.streams[-1].closed and manager.is_running
+    manager.stop_engine()
+
+
 def test_callback_silence_is_measured_from_the_last_callback(fake_sd):
     manager, stream, _ = started_engine(fake_sd)
-    assert manager.callback_silence_s() == 0.0  # no callback yet: nothing to judge
+    assert manager.callback_silence_s() == 0.0 and not manager.has_called_back  # a device may take a moment to start
+    manager._stream_opened_at -= manager.FIRST_CALLBACK_GRACE_S + 4.0
+    assert 4.0 <= manager.callback_silence_s() < 5.0  # but not for ever
     stream.run_block(np.zeros((256, 2), np.float32))
     first = manager.callback_silence_s()
-    assert 0.0 < first < 1.0 and manager.callback_silence_s() >= first
+    assert 0.0 < first < 1.0 and manager.callback_silence_s() >= first and manager.has_called_back
     manager.stop_engine()
-    assert manager.callback_silence_s() == 0.0
+    assert manager.callback_silence_s() == 0.0 and not manager.has_called_back
 
 
 @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])

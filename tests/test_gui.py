@@ -313,6 +313,7 @@ def test_first_run_setup_steps(window, fake_sd, monkeypatch):
         window.liveView.engineButton.click()  # the test needs the devices to itself
         assert pump(lambda: not dialog.testButton.isEnabled())
         assert dialog.testText.text().startswith("Stop the audio engine")
+        assert pump(lambda: window.liveView.engineButton.isEnabled())  # not while it says "Starting…"
         window.liveView.engineButton.click()
         assert pump(lambda: dialog.testButton.isEnabled())
 

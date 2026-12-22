@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import random
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -378,6 +379,98 @@ def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home
         assert b.last("engine_state_changed")["state"] == "running"
         b.call("toggle_engine")
         b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_the_other_of_two_same_microphones_is_not_taken_for_the_unplugged_one(isolated_home, fake_sd, qapp, watched_by_hand):
+    """Two USB sound chips with the same name, a webcam and the headset: with the headset unplugged, its name without the
+    number is the webcam's, and the voice went out on that one, for good."""
+    fake_sd.devices[0]["name"] = "Microphone (USB Audio Device)"
+    fake_sd.devices[5]["name"] = "Microphone (2- USB Audio Device)"
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        _lose_the_device(b, fake_sd)
+        fake_sd.devices[5]["max_input_channels"] = 0  # unplugged
+        b.call("_check_audio_alive")
+        b.wait("devices_changed", where=lambda v: v["selected"]["input"] != 5)
+        assert not b.obj.engine.is_running and b.last("engine_state_changed")["state"] == "waiting"
+    finally:
+        b.close()
+    b = Bridge()  # and at the next launch, with only the webcam there
+    try:
+        b.wait("notify", where=lambda n: n["title"] == "Waiting for your audio device")
+        assert not b.obj.engine.is_running
+        fake_sd.devices[5]["max_input_channels"] = 1
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (5, 2)
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("role, picked, start", [("input", 5, 0), ("output", 4, 2)])
+def test_a_device_that_does_not_open_leaves_the_old_one_running(bridge, fake_sd, role, picked, start):
+    """Picking a device another program holds while the engine runs: the engine stayed stopped, and the game heard
+    nothing until the player had picked the old one again and pressed Start."""
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    fake_sd.busy = {picked}
+    bridge.call("select_device", role, picked)
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Couldn't switch audio device")
+    now, tried = bridge.obj._label_for(role), fake_sd.devices[picked]["name"]
+    assert note["text"].startswith(f"{tried}: Another program is using this device") and "-9996" in note["text"]
+    assert note["text"].endswith(f"V-COMMS goes on with {fake_sd.devices[start]['name']}.")
+    engine = bridge.obj.engine
+    assert engine.is_running and engine.primary_stream.started
+    assert engine.primary_stream.kwargs["device"][0 if role == "input" else 1] == start
+    assert bridge.wait("devices_changed", count=2)["selected"][role] == start  # the box goes back too
+    assert getattr(bridge.obj.config, f"{role}_device_name") == now  # and the next launch
+    assert bridge.obj._settings.value(f"devices/{role}") == now
+    assert bridge.last("engine_state_changed")["state"] == "running"
+
+    fake_sd.busy = {picked, start}  # not even the old one opens any more
+    bridge.call("select_device", role, picked)
+    note = bridge.wait("notify", count=2, where=lambda n: n["title"] == "Couldn't switch audio device")
+    assert "goes on" not in note["text"]
+    pump(timeout=0.05)
+    assert not engine.is_running and bridge.last("engine_state_changed")["state"] == "error"
+
+
+def test_streams_that_open_and_never_deliver_sound_are_opened_again(isolated_home, fake_sd, qapp, watched_by_hand,
+                                                                    monkeypatch):
+    """A Bluetooth headset between two devices, a driver that was just updated: the streams open without an error and
+    never call back. The window said Live and the game heard nothing, for good. The engine opens them again until sound
+    comes, says so once, and says the voice is back only when it is."""
+    monkeypatch.setattr(eng.AudioEngineManager, "FIRST_CALLBACK_GRACE_S", 0.1)
+    b = Bridge()
+
+    def check():  # returns once the bridge is through with it, however busy the PC is
+        QMetaObject.invokeMethod(b.obj, "_check_audio_alive", Qt.ConnectionType.BlockingQueuedConnection)
+        QCoreApplication.processEvents()
+
+    try:
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        for start in range(1, 4):
+            assert b.obj.engine.is_running and len([s for s in fake_sd.streams if s.kind == "duplex"]) == start
+            check()
+            assert b.obj.engine.is_running  # it may still be starting
+            time.sleep(0.35)
+            b.obj._audio_strikes = 0  # (on a busy PC the check above can already have counted)
+            check()
+            check()  # two silent checks in a row
+            assert not b.obj.engine.is_running and b.last("engine_state_changed")["state"] == "waiting"
+            assert len(b.notes("error")) == 1 and b.notes("success") == []  # said once
+            check()  # and tried again
+        assert b.notes("error")[0]["title"] == "No sound comes from your devices"
+        [s for s in fake_sd.streams if s.kind == "duplex"][-1].run_block(np.zeros((256, 2), np.float32))
+        check()
+        assert [n["title"] for n in b.notes("success")] == ["Your voice is back"] and b.obj._dead_starts == 0
+        assert b.obj.engine.is_running
     finally:
         b.close()
 
@@ -1127,7 +1220,14 @@ def test_ai_model_paths(bridge, onnx_models):
     assert bridge.obj.engine.dsp.onnx_streamer.active and bridge.obj.config.enable_onnx
     bridge.call("prepare_report", "Qt test")
     diag = bridge.wait("report_ready")["diagnostics"]
-    assert "AI model: loaded (RVC)" in diag
+    assert "AI model: loaded (RVC) on " in diag and "own process" not in diag and "ms of speech" not in diag  # not used yet
+    assert "skipped" not in diag and "loaded again" not in diag and f"V-COMMS uses {eng.allowed_cpu_count()}" in diag
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    streamer.fell_behind, streamer.convert_ms, bridge.obj._ai_restarts = 7, 312.4, 2
+    bridge.call("prepare_report", "Qt test")
+    diag = bridge.wait("report_ready", count=2)["diagnostics"]
+    assert "312 ms per 160 ms of speech" in diag and "ms behind the microphone" in diag and "too slow 7 times (speech skipped)" in diag
+    assert "loaded again 2 times after it broke" in diag
 
 
 def test_the_ai_voice_model_picked_is_offered_again_at_the_next_launch(isolated_home, fake_sd, qapp, onnx_models):
@@ -1289,6 +1389,247 @@ def test_switching_the_ai_voice_on_keeps_the_preset_voice_while_the_model_loads(
     assert seen == [False] and bridge.obj.config.enable_onnx and streamer.active
 
 
+class SlowModels:
+    """AI voice models that load only once ``go`` is set, as from a slow disk; ``paths``: the ones asked for."""
+
+    def __init__(self, monkeypatch):
+        self.go = threading.Event()
+        self.paths = []
+        load = eng.ONNXVoiceStreamer.load_model
+
+        def slow(streamer, path):
+            self.paths.append(path)
+            assert self.go.wait(20.0)
+            return load(streamer, path)
+
+        monkeypatch.setattr(eng.ONNXVoiceStreamer, "load_model", slow)
+
+
+@pytest.fixture
+def slow_models(monkeypatch):
+    models = SlowModels(monkeypatch)
+    yield models
+    models.go.set()
+
+
+def test_the_mute_hotkey_works_while_an_ai_voice_model_loads(bridge, onnx_models, slow_models):
+    """The model loaded on the bridge's own thread: for those seconds every hotkey waited, so a player who pressed the
+    mute key while the AI voice was coming on went on being heard until it had loaded."""
+    listener = eng.Win32HotkeyListener
+    model = str(onnx_models["direct"])
+    bridge.call("load_onnx_model", model)
+    bridge.wait("onnx_changed", where=lambda v: v["loading"] == model)
+    flags = bridge.wait("flags_changed", where=lambda f: f["ai_loading"])
+    assert flags["enable_onnx"] is False  # the preset voice goes on; the page shows the switch on already
+    for n in range(ITERATIONS):
+        muted = n % 2 == 0
+        bridge.obj._hotkey_pressed.emit(listener.HK_MUTE)
+        assert pump(lambda: bridge.obj.config.mic_muted is muted, timeout=1.0), "the mute hotkey waited for the model"
+    assert not bridge.obj.config.enable_onnx and slow_models.paths == [model]
+    slow_models.go.set()
+    state = bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    assert state["loading"] == "" and state["path"] == model
+    assert bridge.last("flags_changed")["enable_onnx"] and not bridge.last("flags_changed")["ai_loading"]
+
+
+@pytest.mark.parametrize("how", ["switch", "ai hotkey", "preset hotkey"])
+def test_the_ai_voice_switched_off_while_its_model_loads_stays_off(bridge, onnx_models, slow_models, how):
+    listener = eng.Win32HotkeyListener
+    bridge.obj.config.onnx_model_path = str(onnx_models["direct"])
+    bridge.call("set_flag", "enable_onnx", True)
+    bridge.wait("flags_changed", where=lambda f: f["ai_loading"])
+    if how == "switch":
+        bridge.call("set_flag", "enable_onnx", False)
+    else:
+        bridge.obj._hotkey_pressed.emit(listener.HK_AI_VOICE if how == "ai hotkey" else listener.HK_PRESET_3)
+    assert pump(lambda: not bridge.last("flags_changed")["ai_loading"], timeout=1.0)
+    slow_models.go.set()
+    assert pump(lambda: bridge.obj._ai_load is None)
+    pump(timeout=0.05)
+    assert not bridge.obj.config.enable_onnx and bridge.last("flags_changed")["enable_onnx"] is False
+    if how == "preset hotkey":
+        assert bridge.obj.config.active_preset == list(eng.TACTICAL_PRESETS)[2]
+    bridge.call("set_flag", "enable_onnx", True)  # the model is ready: on at once
+    assert pump(lambda: bridge.obj.config.enable_onnx, timeout=1.0) and len(slow_models.paths) == 1
+
+
+def test_of_several_models_picked_during_a_load_only_the_last_one_loads(bridge, onnx_models, slow_models):
+    first, second, third = (str(onnx_models[k]) for k in ("direct", "rvc_webui", "rvc_okada"))
+    for path in (first, first, second, third):
+        bridge.call("load_onnx_model", path)
+    assert pump(lambda: bridge.obj._ai_load_next is not None and bridge.obj._ai_load_next.path == third)
+    slow_models.go.set()
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"] and v["path"] == third)
+    assert slow_models.paths == [first, third] and bridge.obj._ai_load is None
+    assert bridge.obj.engine.dsp.onnx_streamer.loaded_path == third and bridge.notes("error") == []
+
+
+def test_a_model_picked_after_switching_off_can_be_switched_off_too(bridge, onnx_models, slow_models):
+    """The switch, and a preset hotkey, looked at the model being loaded and not at the one picked after it: the switch
+    said Off, and the AI voice came on over the preset the player had chosen."""
+    first, second = str(onnx_models["direct"]), str(onnx_models["rvc_okada"])
+    bridge.call("load_onnx_model", first)
+    bridge.wait("flags_changed", where=lambda f: f["ai_loading"])
+    bridge.call("set_flag", "enable_onnx", False)
+    assert pump(lambda: not bridge.last("flags_changed")["ai_loading"], timeout=1.0)
+    bridge.call("load_onnx_model", second)
+    assert pump(lambda: bridge.last("flags_changed")["ai_loading"], timeout=1.0)  # on its way again
+    bridge.obj._hotkey_pressed.emit(eng.Win32HotkeyListener.HK_PRESET_3)
+    assert pump(lambda: not bridge.last("flags_changed")["ai_loading"], timeout=1.0)
+    seen = len(bridge.got["flags_changed"]), len(bridge.got["onnx_changed"])
+    slow_models.go.set()
+    assert pump(lambda: slow_models.paths == [first, second] and bridge.obj._ai_load is None, timeout=20)
+    pump(timeout=0.05)
+    assert not bridge.obj.config.enable_onnx and bridge.obj.config.active_preset == list(eng.TACTICAL_PRESETS)[2]
+    # and the switch never showed On again while the second one loaded
+    assert not [f for f in bridge.got["flags_changed"][seen[0]:] if f["ai_loading"] or f["enable_onnx"]]
+    assert not [v for v in bridge.got["onnx_changed"][seen[1]:] if v["switching_on"] or v["enabled"]]
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_profile_loaded_during_a_load_wins(bridge, onnx_models, slow_models, isolated_home, on):
+    """The model that was still loading replaced the profile's when it was ready, and was kept for the next launch."""
+    named, picked = str(onnx_models["direct"]), str(onnx_models["rvc_okada"])
+    slow_models.go.set()
+    bridge.call("load_onnx_model", named)
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    path = isolated_home / "voice.json"
+    eng.save_profile(eng.AppConfig(onnx_model_path=named, enable_onnx=on), path)
+    slow_models.go.clear()
+    bridge.call("load_onnx_model", picked)
+    bridge.wait("onnx_changed", where=lambda v: v["loading"] == picked)
+    bridge.call("load_profile", str(path))
+    bridge.wait("profile_changed", count=2)
+    slow_models.go.set()
+    assert pump(lambda: bridge.obj._ai_load is None, timeout=20)
+    pump(timeout=0.05)
+    cfg = bridge.obj.config
+    assert (cfg.onnx_model_path, cfg.enable_onnx) == (named, on)
+    assert bridge.obj._settings.value("ai/model_path") == named
+    last = bridge.last("onnx_changed")
+    assert (last["path"], last["enabled"], last["loading"], last["switching_on"]) == (named, on, "", False)
+    bridge.call("set_flag", "enable_onnx", True)  # with the profile's model, not the one that happens to be loaded
+    assert pump(lambda: cfg.enable_onnx and bridge.obj.engine.dsp.onnx_streamer.loaded_path == named, timeout=20)
+
+
+def test_a_model_still_loading_is_in_a_saved_profile_and_kept_at_quit(isolated_home, fake_sd, qapp, onnx_models, slow_models):
+    """The config has it only once it has loaded: the profile was saved with the AI voice off and no model, and the next
+    launch knew nothing of the one just picked."""
+    model = str(onnx_models["rvc_okada"])
+    b = Bridge()
+    try:
+        b.call("load_onnx_model", model)
+        b.wait("flags_changed", where=lambda f: f["ai_loading"])
+        path = isolated_home / "voice.json"
+        b.call("save_profile", str(path))
+        b.wait("notify", where=lambda n: n["title"] == "Profile saved")
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["onnx_model_path"] == model and saved["enable_onnx"] is True
+        assert not b.obj.config.enable_onnx  # (only in the file: here the preset voice goes on until it has loaded)
+        loader, streamer = b.obj._ai_load.thread, b.obj.engine.dsp.onnx_streamer
+    finally:
+        b.close()
+        slow_models.go.set()
+    loader.join(20)  # (the app's process ends here, and the loading with it)
+    streamer.unload()
+    b = Bridge()
+    try:
+        b.wait("onnx_changed", where=lambda v: v["enabled"] and v["path"] == model, timeout=20)
+    finally:
+        b.close()
+
+
+def test_an_ai_voice_whose_process_dies_comes_back_by_itself(bridge, onnx_models):
+    """A crash or reset of the GPU driver mid-match: every conversion failed from then on, and the AI voice was silence
+    until the player restarted something. The model loads again by itself, with the preset voice meanwhile; if it breaks
+    again right away the preset voice stays, and the player is told."""
+    model = str(onnx_models["rvc_okada"])
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    bridge.call("load_onnx_model", model)
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    first = bridge.obj.engine.dsp.onnx_streamer._host
+    bridge.call("_check_audio_alive")
+    pump(timeout=0.05)
+    assert bridge.obj.engine.dsp.onnx_streamer._host is first and bridge.notes("warning") == []  # nothing wrong
+
+    first._proc.kill()
+    first._proc.wait(5)
+    bridge.call("_check_audio_alive")
+    bridge.wait("notify", where=lambda n: n["title"] == "The AI voice stopped working")
+    state = [v for v in bridge.got["onnx_changed"] if v["loading"] == model][-1]
+    assert state["enabled"] is False and state["switching_on"]  # the preset voice, with the switch still on
+    bridge.wait("notify", where=lambda n: n["title"] == "Your AI voice is back")
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    assert bridge.obj.config.enable_onnx and streamer.active and streamer._host is not first and streamer._host.alive
+    assert bridge.last("flags_changed")["enable_onnx"] is True and bridge.notes("error") == []
+
+    streamer._host._proc.kill()
+    streamer._host._proc.wait(5)
+    bridge.call("_check_audio_alive")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "The AI voice stopped working again")
+    assert "preset voice" in note["text"] and not bridge.obj.config.enable_onnx and not streamer.active
+    assert bridge.last("flags_changed")["enable_onnx"] is False and not bridge.last("flags_changed")["ai_loading"]
+    bridge.call("set_flag", "enable_onnx", True)  # by hand: from scratch
+    bridge.wait("flags_changed", count=3, where=lambda f: f["enable_onnx"] is True)
+    assert bridge.obj.engine.dsp.onnx_streamer._host.alive
+
+
+def test_an_ai_voice_too_slow_for_the_pc_is_explained(bridge, onnx_models):
+    """Speech that cannot be converted as fast as it is spoken is dropped: half words, and nothing said why."""
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    bridge.call("load_onnx_model", str(onnx_models["rvc_okada"]))
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    now = time.monotonic()
+    streamer._skipped_at, streamer.convert_ms = (now, now, now), 40.0  # it fell behind (a game loading), but is quick
+    bridge.call("_check_audio_alive")
+    pump(timeout=0.05)
+    streamer._skipped_at, streamer.convert_ms = (now,), 310.0  # one slow moment
+    bridge.call("_check_audio_alive")
+    pump(timeout=0.05)
+    assert bridge.notes("warning") == []
+    for _ in range(3):
+        streamer._skipped_at, streamer.convert_ms = (now, now, now), 310.0
+        bridge.call("_check_audio_alive")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "The AI voice has gaps")
+    pump(timeout=0.05)
+    assert len(bridge.notes("warning")) == 1  # once
+    assert "160 ms" in note["text"] and "310 ms" in note["text"] and "preset voice" in note["text"]
+    assert bridge.obj.config.enable_onnx and streamer.active  # the player's choice
+
+
+def test_an_ai_voice_that_died_while_switched_off_loads_again_when_switched_on(bridge, onnx_models):
+    model = str(onnx_models["rvc_okada"])
+    bridge.call("load_onnx_model", model)
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    bridge.call("set_flag", "enable_onnx", False)
+    pump(lambda: not bridge.obj.config.enable_onnx)
+    host = bridge.obj.engine.dsp.onnx_streamer._host
+    host._proc.kill()
+    host._proc.wait(5)
+    bridge.call("set_flag", "enable_onnx", True)
+    assert pump(lambda: bridge.obj.config.enable_onnx, timeout=10.0)
+    assert bridge.obj.engine.dsp.onnx_streamer._host.alive and bridge.notes("error") == []
+
+
+def test_start_waits_for_a_model_that_is_still_loading(bridge, onnx_models, slow_models):
+    """Start makes a new DSP chain: without waiting, the model went on loading into the old one and was lost."""
+    model = str(onnx_models["direct"])
+    bridge.call("load_onnx_model", model)
+    bridge.wait("onnx_changed", where=lambda v: v["loading"] == model)
+    bridge.call("toggle_engine")
+    pump(timeout=0.1)
+    slow_models.go.set()
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    assert streamer.active and streamer.loaded_path == model and bridge.obj.config.enable_onnx
+    assert slow_models.paths == [model]
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+
+
 def test_switching_the_ai_voice_on_offers_the_hubert_download(bridge, onnx_models):
     bridge.obj.config.onnx_model_path = str(onnx_models["rvc_no_hubert"])
     bridge.call("set_flag", "enable_onnx", True)
@@ -1302,16 +1643,22 @@ def test_hotkey_change_flow(bridge, isolated_home, seed):
     """The listener thread does not run off Windows, so its answers are played back by hand."""
     rnd = random.Random(seed)
     action = rnd.choice(hk.ACTIONS).id
+    pending = bridge.obj._hk_pending  # what each queued command is waiting for (on Windows the thread exists, mute)
+
+    def queued(key):
+        found = []
+        assert pump(lambda: found.extend(t for t, c in dict(pending).items() if key in c) or found)
+        return max(found)
+
     bridge.call("begin_hotkey_capture", action)
-    pump(lambda: bridge.obj._hk_suspended)
-    token = max(bridge.obj._hk_pending)
+    token = queued("capture")
     bridge.obj._hotkey_result.emit({"token": token, "kind": "suspend", "suspended": True, "table": {}, "registered": {},
                                     "errors": {}, "reverted": [], "error": ""})
     assert bridge.wait("hotkey_capture_ready") == action
     combo = hk.Combo(hk.MOD_CONTROL | hk.MOD_SHIFT, 0x70 + rnd.randint(0, 10))
     bridge.call("change_hotkey", action, combo.mods, combo.vk)
-    assert pump(lambda: bridge.obj.config.hotkeys[action] == combo.serial())
-    token = max(bridge.obj._hk_pending)
+    token = queued("requested")
+    assert bridge.obj.config.hotkeys[action] == combo.serial()
     table = hk.to_table(bridge.obj.config.hotkeys)
     bridge.obj._hotkey_result.emit({"token": token, "kind": "apply", "suspended": False, "table": table,
                                     "registered": {i: True for i, c in table.items() if c}, "errors": {}, "reverted": [],

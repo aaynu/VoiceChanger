@@ -16,6 +16,7 @@ Architecture:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import gc
 from ctypes import wintypes
@@ -23,8 +24,9 @@ import importlib.util
 import json
 import math
 import os
-import platform
 import queue
+import re
+import struct
 import sys
 from collections import OrderedDict
 import tempfile
@@ -33,8 +35,10 @@ import time
 import tracemalloc
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
+from typing import Callable, Collection, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
+import ai_host
+import applog
 import hotkeys as hk
 
 # NumPy and SciPy start a BLAS thread pool per logical CPU and reserve about 60 MB of address space for each: over 700 MB
@@ -99,6 +103,44 @@ def hand_over_gil_quickly() -> None:
         sys.setswitchinterval(AUDIO_SWITCH_INTERVAL_S)
 
 
+_com_cookie = ctypes.c_void_p()
+
+
+def keep_com_ready() -> None:
+    """Every thread of this process may use COM from now on (Windows keeps its multithreaded apartment alive).
+    WASAPI is made of COM objects, and PortAudio sets COM up only in the thread that loads it. A stream started from
+    another one, and the engine runs on its own thread, fails with "Unanticipated host error" unless something else
+    has made that apartment. Qt's window system happens to, as a side effect; with a QCoreApplication the engine
+    never started."""
+    if sys.platform != "win32" or _com_cookie.value:
+        return
+    try:
+        ctypes.WinDLL("ole32").CoIncrementMTAUsage(ctypes.byref(_com_cookie))
+    except (OSError, AttributeError):
+        pass
+
+
+@contextlib.contextmanager
+def audio_thread_priority():
+    """Inside it this thread has the priority Windows gives audio threads ("Pro Audio" of the multimedia class
+    scheduler, no administrator rights needed); an ordinary one waits whenever a game has work for its CPU."""
+    task = None
+    if sys.platform == "win32":
+        try:
+            avrt = ctypes.WinDLL("avrt", use_last_error=True)
+            avrt.AvSetMmThreadCharacteristicsW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+            avrt.AvSetMmThreadCharacteristicsW.restype = wintypes.HANDLE
+            avrt.AvRevertMmThreadCharacteristics.argtypes = [wintypes.HANDLE]
+            task = avrt.AvSetMmThreadCharacteristicsW("Pro Audio", ctypes.byref(wintypes.DWORD(0)))
+        except (OSError, AttributeError):  # a Windows N edition without the media features
+            pass
+    try:
+        yield bool(task)
+    finally:
+        if task:
+            avrt.AvRevertMmThreadCharacteristics(task)
+
+
 def settle_garbage_collector() -> None:
     """Collects now and freezes what survives, for just before the audio streams open.
 
@@ -113,8 +155,8 @@ def settle_garbage_collector() -> None:
     gc.collect()
     gc.freeze()
 
-# onnxruntime is only needed once an AI model is loaded, and importing it costs tens of megabytes, so it is looked for
-# here but imported on first use (see _load_onnxruntime).
+# onnxruntime is only looked for here. The AI voice's models run in a process of their own (see ai_host), and only when
+# that process cannot be started is it imported into this one (see _load_onnxruntime): it costs tens of megabytes.
 ONNX_AVAILABLE = importlib.util.find_spec("onnxruntime") is not None
 ort = None
 
@@ -1445,8 +1487,12 @@ def allowed_cpu_count() -> int:
             pass
     if sys.platform == "win32":
         try:
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32")
             kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            # (without these the process handle, -1 as 64 bits, "is too long to convert": every PC counted all its CPUs)
+            kernel32.GetProcessAffinityMask.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)
+            ]
             process_mask, system_mask = ctypes.c_size_t(), ctypes.c_size_t()
             if kernel32.GetProcessAffinityMask(
                 kernel32.GetCurrentProcess(), ctypes.byref(process_mask), ctypes.byref(system_mask)
@@ -1478,6 +1524,39 @@ RVC_INPUT_KINDS = {
 }
 
 
+HUBERT_NAMES = ("vec-768-layer-12.onnx", "hubert_base.onnx")
+RVC_OUTPUT_RATES = (32000, 40000, 44100, 48000)  # what voice models are trained at
+
+
+def find_hubert(model_path: str) -> Optional[str]:
+    """The HuBERT base model on this PC, or None: next to the voice model, where V-COMMS downloads it to, next to this
+    program, or in an installed V-COMMS (its installer puts it in _internal\\models; only "models" was looked in, so
+    running from source beside an installed copy downloaded all 360 MB a second time)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    exe_dir = os.path.dirname(sys.executable)
+    installed = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "V-COMMS")
+    folders = (
+        "models",
+        os.path.dirname(os.path.abspath(model_path)),
+        os.path.join(os.environ.get("APPDATA", ""), "V-COMMS", "models"),
+        os.path.join(here, "models"),
+        os.path.join(exe_dir, "models"),
+        os.path.join(exe_dir, "_internal", "models"),
+        os.path.join(installed, "_internal", "models"),
+        os.path.join(installed, "models"),
+        "",
+    )
+    for name in HUBERT_NAMES:
+        for folder in folders:
+            path = os.path.join(folder, name)
+            try:
+                if os.path.getsize(path) > 10_000_000 and os.path.isfile(path):
+                    return os.path.abspath(path)
+            except OSError:
+                pass
+    return None
+
+
 class ONNXVoiceStreamer:
     """
     Hardware-Accelerated ONNX Runtime Wrapper (NVIDIA CUDA / TensorRT / DirectML / CPU)
@@ -1502,8 +1581,19 @@ class ONNXVoiceStreamer:
     CTX_FRAMES_100HZ = 8
     CHUNK_FRAMES_100HZ = 18
     TOTAL_FRAMES_100HZ = CTX_FRAMES_100HZ + CHUNK_FRAMES_100HZ  # 26 frames (fixed shape for DirectML/ORT)
+    # HuBERT on a GPU hears 640 ms of the past instead of 80 (also audio already received). It names sounds by what
+    # surrounds them: measured on real speech, its features for a chunk were only 0.52 like (cosine) the ones it gives with
+    # the whole sentence at hand, and 0.70 with 640 ms; the converted voice came out 0.8 to 1.1 dB closer (log-mel) to
+    # the one made from the whole recording. 3.9 ms per chunk against 2.9 on an RTX 5060. On the CPU it would triple.
+    HUBERT_PAST_16K = 10240  # 640 ms @ 16kHz
+    GAPS_WITHIN_S = 60.0     # speech skipped three times in this long: the PC is too slow for the model
+    SLOW_CONVERT_MS = 80.0   # a GPU that needs half a hop per chunk with it gets the short past
+    HUBERT_LENGTH_NAME = "sample_length"  # its input's free dimension, in the vec-768-layer-12.onnx everyone uses
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
+    DIRECT_HOP = 1024        # a model that is not RVC converts this much at a time (21 ms at 48 kHz)
+    DIRECT_WINDOW = 4096     # and hears this much of the newest sound for it
+    DIRECT_PREROLL_MIN_MS = 20.0  # and its output starts this long after the first of them, at least
     STALE_OUTPUT_S = 0.25    # a gap this long between callback feeds means queued output is from before a pause
     RVC_SAMPLE_RATE = 48000  # the only engine rate the RVC pipeline's sizes (and its 3:1 decimation) are made for
     # The output starts PREROLL_FACTOR x the slowest recent conversion + PREROLL_EXTRA_MS after the first hop is queued,
@@ -1513,19 +1603,26 @@ class ONNXVoiceStreamer:
     PREROLL_MAX_MS = 160.0
     PREROLL_FACTOR = 1.3
     PREROLL_EXTRA_MS = 15.0
+    # How often the worker looks for a whole chunk. With time.sleep, which is exact: Event.wait(0.005) takes 16 ms on
+    # Windows, and a chunk picked up that late came out of the output margin (with the GPU full the margin was down to
+    # 0 ms at its lowest over 40 s of speech, and 16 ms or more is left now)
+    POLL_S = 0.005
     PEAK_DECAY = 0.98        # per converted chunk: the slowest recent conversion forgets a spike over ~5 s of speech
 
     # f0 search range and YIN thresholds (see _extract_f0)
     F0_MIN_HZ = 50.0
     F0_MAX_HZ = 1100.0
     YIN_THRESHOLD = 0.15        # a dip of the normalised difference below this is a period
+    BROKEN_AFTER = 5            # conversions failed in a row (0.8 s of speech): the model will not recover by itself
     YIN_LOOSE_THRESHOLD = 0.35  # no dip that deep: the deepest one still counts if it is below this (breathy voice)
+
+    _slow_gpu = False  # found by the first model loaded (see SLOW_CONVERT_MS), and true for the next ones too
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
         self.session = None
         self.hubert_session = None
-        self.mirror_buf = ZeroRollMirrorBuffer(window_size=4096)
+        self._host: Optional[ai_host.AIHost] = None  # the process the models run in (None: in this one, or no model)
         self.active = False
         self.is_rvc = False
         self.input_name = ""
@@ -1546,6 +1643,7 @@ class ONNXVoiceStreamer:
         self._speech_hangover: int = 0
         self.last_error = ""
         self.error_count = 0
+        self._failed_in_a_row = 0
         self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
         self.loaded_path = ""  # the model file currently loaded ("" when none)
         self.load_message = ""  # what the load of that model said ("RVC Loaded on ...")
@@ -1554,6 +1652,8 @@ class ONNXVoiceStreamer:
         self._resume_write_pos: int = 0
         self._feed_generation: int = 0
         self.convert_ms: float = 0.0  # how long the worker took for its last chunk (model + post-processing)
+        self.fell_behind = 0  # times speech was skipped because the conversions could not keep up with it
+        self._skipped_at: Tuple[float, ...] = ()  # time.monotonic() of the last three of them
         self._convert_peak_ms: float = 0.0  # the slowest recent conversion (decays; see _update_preroll)
         self._update_preroll(0.0)
 
@@ -1563,8 +1663,7 @@ class ONNXVoiceStreamer:
         self._rng = np.random.default_rng()
 
         # Streaming context state (worker-thread owned)
-        self._ctx_16k = np.zeros(self.CTX_SAMPLES_16K, dtype=np.float32)
-        self._has_ctx = False
+        self._ctx_16k = np.zeros(self.CTX_SAMPLES_16K, dtype=np.float32)  # the past HuBERT hears (sized by load_model)
         self._rnd_cache: Optional[np.ndarray] = None
 
         # Bio-acoustic & prosody trackers
@@ -1607,7 +1706,6 @@ class ONNXVoiceStreamer:
 
     def _reset_stream_state(self) -> None:
         self._ctx_16k.fill(0.0)
-        self._has_ctx = False
         self._rnd_cache = None
         self._speech_hangover = 0
         self._ou_jitter_state = 0.0
@@ -1631,13 +1729,24 @@ class ONNXVoiceStreamer:
         self._stop_worker()
         self._in_ring.reset()
         self._out_ring.reset()
+        self._out_ring._target_cushion = self.hop_samples
         self._reset_stream_state()
         stop = threading.Event()
         self._stop_event = stop
         self._worker_thread = threading.Thread(
-            target=self._rvc_worker_loop, args=(stop,), daemon=True, name="vcomms-rvc-worker"
+            target=self._rvc_worker_loop if self.is_rvc else self._direct_worker_loop,
+            args=(stop,), daemon=True, name="vcomms-rvc-worker",
         )
         self._worker_thread.start()
+
+    def _remember_past(self, audio_16k: np.ndarray) -> None:
+        """Keeps the sound right before the NEXT chunk (which starts one hop later) as its context."""
+        past, hop = self._ctx_16k, self.HOP_SAMPLES_16K
+        if len(past) <= hop:
+            past[:] = audio_16k[hop - len(past) : hop]
+        else:
+            past[:-hop] = past[hop:].copy()
+            past[-hop:] = audio_16k[:hop]
 
     def _precondition_16k_for_hubert(self, x_16k: np.ndarray) -> np.ndarray:
         """
@@ -1923,12 +2032,14 @@ class ONNXVoiceStreamer:
                 self._in_ring.discard_unread()  # cursors raced a reset (see read_into): start from the newest input
                 continue
             if avail < total_chunk:
-                stop.wait(0.005)
+                time.sleep(self.POLL_S)
                 continue
 
             # Real-Time Bound: If input accumulated a large backlog, skip older samples
             if avail > hop * 4:
                 self._in_ring.skip_to_latest(total_chunk + hop)
+                self.fell_behind += 1
+                self._skipped_at = (*self._skipped_at[-2:], time.monotonic())
                 prev_tail = None
                 self._reset_stream_state()
 
@@ -1965,8 +2076,7 @@ class ONNXVoiceStreamer:
 
                 if is_silence:
                     # Keep 16 kHz context updated even during silence transitions
-                    self._ctx_16k[:] = audio_16k[self.HOP_SAMPLES_16K - self.CTX_SAMPLES_16K : self.HOP_SAMPLES_16K]
-                    self._has_ctx = True
+                    self._remember_past(audio_16k)
                     self._prev_env_gain = 0.0
                     if prev_tail is not None and len(prev_tail) == overlap:
                         blended = np.concatenate([prev_tail * self._fade_out, np.zeros(hop - overlap, dtype=np.float32)])
@@ -1974,7 +2084,6 @@ class ONNXVoiceStreamer:
                         prev_tail = None
                     else:
                         self._out_ring.write(np.zeros(hop, dtype=np.float32))
-                    stop.wait(0.005)
                     continue
 
                 # Humanize F0 (micro-jitter, pitch-range expansion) & apply Schmitt-trigger coarse hysteresis
@@ -2007,12 +2116,14 @@ class ONNXVoiceStreamer:
                     # NaN there poisons the formant filter state and the limiter for the rest of the session. Drop
                     # the chunk to silence, reset the filter states it went through, and record it.
                     self.error_count += 1
+                    self._failed_in_a_row += 1
                     self.last_error = "Non-finite model output (NaN/Inf): chunk muted"
                     prev_tail = None
                     self._reset_stream_state()
                     self._out_ring.write(np.zeros(hop, dtype=np.float32))
                     continue
 
+                self._failed_in_a_row = 0
                 if len(synth) == total_chunk:
                     ready = np.concatenate([self._join_head(prev_tail, synth[:overlap]), synth[overlap:hop]])
                     prev_tail = synth[hop:total_chunk].copy()
@@ -2022,7 +2133,98 @@ class ONNXVoiceStreamer:
                     break
                 prev_tail = None
                 self.error_count += 1
+                self._failed_in_a_row += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
+
+    def _direct_worker_loop(self, stop: threading.Event) -> None:
+        """A model that is not RVC: every hop goes through it with the sound before it (its window of 4096 samples), and
+        the end of its answer, that same hop, is played. This ran inside the audio callback. With the models in a
+        process of their own the callback then waited for that process on every block, and for as long as it hung."""
+        hop = self.DIRECT_HOP
+        seen_generation = self._feed_generation
+        window = ZeroRollMirrorBuffer(self.DIRECT_WINDOW)
+        fresh = True  # the next hop does not follow on from the last one played: fade it in
+
+        def behind() -> bool:
+            # The output has run dry, and what was said meanwhile waits here: played in full, it would delay everything
+            # after it. (While the output still plays from its margin, nothing is lost and all of it is converted.)
+            return self._in_ring.available_read() > hop * 4 and not self._out_ring._primed
+
+        while not stop.is_set():
+            generation = self._feed_generation
+            if generation != seen_generation:  # a pause ended: nothing from before it is converted or played now
+                seen_generation = generation
+                self._in_ring.skip_to(self._resume_write_pos)
+                window = ZeroRollMirrorBuffer(self.DIRECT_WINDOW)
+                fresh = True
+
+            avail = self._in_ring.available_read()
+            if avail < 0:
+                self._in_ring.discard_unread()  # (as in the RVC loop)
+                continue
+            if avail < hop:
+                time.sleep(self.POLL_S)
+                continue
+            if behind():
+                self._in_ring.skip_to_latest(hop * 2)
+                fresh = True
+                self.fell_behind += 1
+                self._skipped_at = (*self._skipped_at[-2:], time.monotonic())
+
+            chunk = self._in_ring.peek_chunk(hop)
+            self._in_ring.advance_read(hop)
+            try:
+                t_convert = time.perf_counter()
+                view = window.push_and_get_view(chunk)
+                out = self.session.run(None, {self.input_name: view.reshape(1, -1)})[0]
+                out = np.asarray(out, dtype=np.float32).ravel()[-hop:]
+                if len(out) != hop or not np.isfinite(out).all():
+                    raise ValueError("the model returned no usable sound (too short, or NaN/Inf)")
+            except Exception as exc:
+                if stop.is_set():
+                    break
+                self.error_count += 1  # (nothing is written: silence, never the raw voice)
+                self._failed_in_a_row += 1
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                fresh = True
+                continue
+            if stop.is_set():
+                break  # a new worker may own the rings already
+            self._failed_in_a_row = 0
+            self.convert_ms = (time.perf_counter() - t_convert) * 1000.0
+            self._update_preroll(self.convert_ms)
+            if self._feed_generation != seen_generation or behind():
+                continue
+            if fresh:
+                fresh = False
+                out = np.concatenate([out[: self.OVERLAP_SAMPLES] * self._fade_in, out[self.OVERLAP_SAMPLES :]])
+            self._out_ring.write(out)
+
+    @property
+    def hop_samples(self) -> int:
+        """How much of the voice the loaded model converts at a time."""
+        return self.HOP_SAMPLES if self.is_rvc else self.DIRECT_HOP
+
+    def too_slow(self) -> str:
+        """Why the AI voice has gaps, or "" while it keeps up (or only falls behind now and then: the PC woke from sleep,
+        a game loaded a map)."""
+        slow, hop_ms = self.convert_ms, self.hop_samples * 1000.0 / self.sr
+        skipped = self._skipped_at
+        if not self.active or slow <= hop_ms or len(skipped) < 3 or time.monotonic() - skipped[0] > self.GAPS_WITHIN_S:
+            return ""
+        on = "processor" if self.session.get_providers()[0] == "CPUExecutionProvider" else "graphics card"
+        return f"Every {hop_ms:.0f} ms of speech takes this PC's {on} {slow:.0f} ms to convert"
+
+    def broken(self) -> str:
+        """Why the loaded model does not work any more ("" while it does): its process ended (a crash in the GPU
+        driver), or every conversion fails (Windows reset the GPU, or its memory ran out). It stays that way until it
+        is loaded again, and the AI voice is silence meanwhile."""
+        if not self.active:
+            return ""
+        host = self._host
+        if host is not None and not host.alive:
+            return self.last_error or "the AI voice's process ended"
+        return self.last_error if self._failed_in_a_row >= self.BROKEN_AFTER else ""
 
     def _update_preroll(self, convert_ms: float) -> None:
         """Sizes the output's start margin from how long conversions take. The worker writes one hop each time a chunk
@@ -2033,7 +2235,7 @@ class ONNXVoiceStreamer:
         that turns out short costs one gap, after which the reader runs that much later and the margin holds."""
         self._convert_peak_ms = max(float(convert_ms), self._convert_peak_ms * self.PEAK_DECAY)
         margin = self.PREROLL_FACTOR * self._convert_peak_ms + self.PREROLL_EXTRA_MS
-        margin = min(max(margin, self.PREROLL_MIN_MS), self.PREROLL_MAX_MS)
+        margin = min(max(margin, self.PREROLL_MIN_MS if self.is_rvc else self.DIRECT_PREROLL_MIN_MS), self.PREROLL_MAX_MS)
         self._out_ring.preroll = int(margin * self.sr / 1000.0)
 
     def _join_head(self, prev_tail: Optional[np.ndarray], head: np.ndarray) -> np.ndarray:
@@ -2068,29 +2270,28 @@ class ONNXVoiceStreamer:
     ) -> np.ndarray:
         """
         Converts one 180 ms chunk at 48 kHz through HuBERT and the RVC generator, returning CHUNK_SAMPLES (8640).
-        Uses an 80 ms causal historical context window (zero added latency) and phase-locked WSOLA splicing.
+        Both hear some of the past before it (no added latency): the generator 80 ms, HuBERT 640 ms on a GPU. The
+        result is joined to the previous chunk by phase-locked WSOLA splicing.
         """
         total_chunk = self.CHUNK_SAMPLES
         if audio_16k is None:
             audio_16k = signal.resample_poly(chunk, 1, 3, padtype="line").astype(np.float32)
 
         use_ctx = len(audio_16k) == self.CHUNK_SAMPLES_16K
+        heard_16k = np.concatenate([self._ctx_16k, audio_16k]) if use_ctx else audio_16k
+        full_16k = heard_16k[-(self.CTX_SAMPLES_16K + self.CHUNK_SAMPLES_16K) :]  # what the generator gets
         if use_ctx:
-            ctx_part = self._ctx_16k if self._has_ctx else np.zeros(self.CTX_SAMPLES_16K, dtype=np.float32)
-            full_16k = np.concatenate([ctx_part, audio_16k])
-            # Save the exact 80 ms immediately preceding the NEXT hop [1280:2560] for seamless phase continuity
-            self._ctx_16k[:] = audio_16k[self.HOP_SAMPLES_16K - self.CTX_SAMPLES_16K : self.HOP_SAMPLES_16K]
-            self._has_ctx = True
-        else:
-            full_16k = audio_16k
+            self._remember_past(audio_16k)
 
-        hubert_16k = self._precondition_16k_for_hubert(full_16k)
+        hubert_16k = self._precondition_16k_for_hubert(heard_16k)
         padded_16k = np.pad(hubert_16k, (160, 160), mode="reflect")
         h_inp = padded_16k.reshape(1, 1, -1).astype(self._hubert_dtype, copy=False)
 
         feats_50hz = self.hubert_session.run(None, {self.hubert_input_name: h_inp})[0]
         if feats_50hz.ndim == 2:
             feats_50hz = feats_50hz[np.newaxis, ...]
+        if use_ctx:  # the generator gets the last 80 ms of the past, as many frames as ever: its cost stays the same
+            feats_50hz = feats_50hz[:, -(self.TOTAL_FRAMES_100HZ // 2) :]
 
         # Smooth 100 Hz feature interpolation (replaces staircase np.repeat)
         feats_100hz = self._interpolate_feats_100hz(feats_50hz)
@@ -2122,22 +2323,29 @@ class ONNXVoiceStreamer:
 
         if use_ctx and total_frames == self.TOTAL_FRAMES_100HZ and len(synth_full) > 0:
             expected_full = int(round(total_chunk * (total_frames / float(self.CHUNK_FRAMES_100HZ))))
-            if len(synth_full) != expected_full:
-                synth_full = np.interp(
-                    np.linspace(0, len(synth_full), expected_full, endpoint=False),
-                    np.arange(len(synth_full)),
-                    synth_full,
-                ).astype(np.float32)
-            return self._phase_locked_splice(synth_full, prev_tail)
+            return self._phase_locked_splice(self._to_engine_rate(synth_full, expected_full), prev_tail)
+        return self._to_engine_rate(synth_full, total_chunk)
 
-        synth = synth_full
-        if len(synth) != total_chunk and len(synth) > 0:
-            synth = np.interp(
-                np.linspace(0, len(synth), total_chunk, endpoint=False),
-                np.arange(len(synth)),
-                synth,
-            ).astype(np.float32)
-        return synth
+    @staticmethod
+    def _to_engine_rate(synth: np.ndarray, length: int) -> np.ndarray:
+        """
+        The generator's output as ``length`` samples at 48 kHz. RVC voices are trained at 32, 40 (most of them) or 48 kHz.
+        Straight lines between the samples of a 40 kHz voice dulled it (3.5 dB down at 15 kHz) and mirrored its
+        treble back above it: an "s" at 10 kHz came with a second one at 18 kHz, 18 dB under it (13 dB for 32 kHz
+        voices). A proper (polyphase) filter does neither, in 0.25 ms.
+        """
+        n = len(synth)
+        if n == length or n == 0:
+            return synth
+        measured = n * 48000.0 / length
+        rate = min(RVC_OUTPUT_RATES, key=lambda r: abs(r - measured))
+        if abs(rate - measured) > 0.01 * rate:  # not a rate voices have: stretched to fit, as well as lines can
+            return np.interp(np.linspace(0, n, length, endpoint=False), np.arange(n), synth).astype(np.float32)
+        divisor = math.gcd(48000, rate)
+        out = signal.resample_poly(synth, 48000 // divisor, rate // divisor, padtype="line").astype(np.float32)
+        if len(out) < length:  # a frame the generator left a few samples short
+            out = np.concatenate([out, np.full(length - len(out), out[-1], dtype=np.float32)])
+        return out[:length]
 
     def _rvc_feed(self, feats: np.ndarray, pitch: np.ndarray, nsff0: np.ndarray) -> Dict[str, np.ndarray]:
         frames = feats.shape[1]
@@ -2186,25 +2394,34 @@ class ONNXVoiceStreamer:
         return None
 
     @staticmethod
-    def _session_options(rt):
-        sess_opts = rt.SessionOptions()
-        sess_opts.graph_optimization_level = rt.GraphOptimizationLevel.ORT_ENABLE_ALL
-        # As many threads as the cores this process may use (it is pinned to a few on bigger PCs), at most 8. They
-        # must not spin-wait between runs: a spinning pool would burn those same cores and starve the audio thread.
-        sess_opts.intra_op_num_threads = min(8, max(2, allowed_cpu_count()))
-        sess_opts.inter_op_num_threads = 1
-        try:
-            sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
-            sess_opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
-        except Exception:
-            pass
-        return sess_opts
+    def _session_threads() -> int:
+        """As many threads as the cores this process may use (it keeps to four efficiency cores where there are any), at
+        most 6: the others stay with the game."""
+        return min(6, max(2, allowed_cpu_count()))
+
+    @property
+    def hosted(self) -> bool:
+        """The loaded model runs in a process of its own (see ai_host), so another one can load beside it."""
+        return self._host is not None
+
+    def _open_session(self, model_path: str, fixed: Optional[Dict[str, int]] = None):
+        """Loads one model file: in this streamer's AI process, or in this process when that one cannot be started (an
+        antivirus blocking it). There the voice stops while it loads, and a second model must never load beside a
+        playing one (see ai_host and AudioEngineManager.load_ai_model)."""
+        if self._host is None and self.session is None:
+            try:
+                self._host = ai_host.AIHost()
+            except ai_host.HostUnavailable as exc:
+                applog.get_logger().warning("The AI voice runs inside V-COMMS itself: %s", exc)
+        if self._host is not None:
+            return self._host.open(model_path, self._session_threads(), fixed)
+        return ai_host.open_session(_load_onnxruntime(), model_path, self._session_threads(), fixed)
 
     @staticmethod
     def _format_provider(raw_prov: str) -> str:
         cleaned = raw_prov.replace("ExecutionProvider", "")
         if cleaned == "Dml":
-            return "GPU (DirectML / RTX)"
+            return "GPU (DirectML)"  # (any DirectX 12 card: it said RTX on a Radeon too)
         elif cleaned in ("CUDA", "Tensorrt"):
             return f"GPU ({cleaned})"
         elif cleaned == "CPU":
@@ -2219,31 +2436,10 @@ class ONNXVoiceStreamer:
         self.unload()
         # errors belong to the model that made them: a fresh load must not report the previous model's failures
         self.error_count = 0
+        self._failed_in_a_row = 0
         self.last_error = ""
         try:
-            rt = _load_onnxruntime()
-            # Hardware Execution Provider Selection:
-            # - On ARM64 (Qualcomm Snapdragon X Elite): Qualcomm Oryon 12-core CPU with NEON SIMD
-            #   runs ~10x faster than DirectML HLSL shader emulation on Adreno GPU.
-            # - On x86_64: Prioritize NVIDIA RTX GPU acceleration via CUDA/TensorRT, then DirectML for DirectX 12 GPUs, then CPU.
-            is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
-            if is_arm64:
-                providers = [
-                    "CUDAExecutionProvider",
-                    "TensorrtExecutionProvider",
-                    "CPUExecutionProvider",
-                    "DmlExecutionProvider",
-                ]
-            else:
-                providers = [
-                    "CUDAExecutionProvider",
-                    "TensorrtExecutionProvider",
-                    "DmlExecutionProvider",
-                    "CPUExecutionProvider",
-                ]
-            available = [p for p in providers if p in rt.get_available_providers()]
-            sess_opts = self._session_options(rt)
-            self.session = rt.InferenceSession(model_path, sess_options=sess_opts, providers=available)
+            self.session = self._open_session(model_path)
             inputs = self.session.get_inputs()
             input_names = [inp.name.lower() for inp in inputs]
 
@@ -2265,33 +2461,17 @@ class ONNXVoiceStreamer:
                         f"The AI voice needs the audio engine at 48 kHz, and it is set to {self.sr} Hz. "
                         "Set \"sample_rate\" back to 48000 in the profile."
                     )
-                # Look for HuBERT ContentVec feature extractor in models/ or model directory
-                model_dir = os.path.dirname(os.path.abspath(model_path))
-                appdata_models = os.path.join(os.environ.get("APPDATA", ""), "V-COMMS", "models")
-                localapp_models = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "V-COMMS", "models")
-                script_models = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
-                exe_models = os.path.join(os.path.dirname(sys.executable), "models")
-                internal_models = os.path.join(os.path.dirname(sys.executable), "_internal", "models")
-                candidates = [
-                    os.path.join("models", "vec-768-layer-12.onnx"),
-                    os.path.join(model_dir, "vec-768-layer-12.onnx"),
-                    os.path.join(appdata_models, "vec-768-layer-12.onnx"),
-                    os.path.join(localapp_models, "vec-768-layer-12.onnx"),
-                    os.path.join(script_models, "vec-768-layer-12.onnx"),
-                    os.path.join(exe_models, "vec-768-layer-12.onnx"),
-                    os.path.join(internal_models, "vec-768-layer-12.onnx"),
-                    "vec-768-layer-12.onnx",
-                    os.path.join("models", "hubert_base.onnx"),
-                    os.path.join(model_dir, "hubert_base.onnx"),
-                    os.path.join(appdata_models, "hubert_base.onnx"),
-                    "hubert_base.onnx",
-                ]
-                hubert_path = next((c for c in candidates if os.path.isfile(c) and os.path.getsize(c) > 10_000_000), None)
+                hubert_path = find_hubert(model_path)
                 if not hubert_path:
                     self.unload()  # do not keep the generator (hundreds of MB) resident while the download is offered
                     return False, "NEED_HUBERT:RVC model detected! HuBERT base model (vec-768-layer-12.onnx) is required."
 
-                self.hubert_session = rt.InferenceSession(hubert_path, sess_options=sess_opts, providers=available)
+                on_gpu = self.session.get_providers()[0] != "CPUExecutionProvider"
+                past = self.HUBERT_PAST_16K if on_gpu and not ONNXVoiceStreamer._slow_gpu else self.CTX_SAMPLES_16K
+                self._ctx_16k = np.zeros(past, dtype=np.float32)
+                self.hubert_session = self._open_session(
+                    hubert_path, {self.HUBERT_LENGTH_NAME: past + self.CHUNK_SAMPLES_16K + 320}
+                )
                 h_inps = self.hubert_session.get_inputs()
                 self.hubert_input_name = h_inps[0].name if h_inps else "source"
                 self._hubert_dtype = _ORT_DTYPES.get(getattr(h_inps[0], "type", ""), np.float32) if h_inps else np.float32
@@ -2301,10 +2481,20 @@ class ONNXVoiceStreamer:
                 try:
                     self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
                     # and once more, timed (the first run includes compiling the kernels): it sizes the output margin
-                    t_test = time.perf_counter()
-                    self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
+                    test_ms = float("inf")
+                    for _ in range(3):  # (the best of a few when it looks slow: a game may be loading a map right now)
+                        t_test = time.perf_counter()
+                        self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
+                        test_ms = min(test_ms, (time.perf_counter() - t_test) * 1000.0)
+                        if test_ms <= self.SLOW_CONVERT_MS:
+                            break
+                    if test_ms > self.SLOW_CONVERT_MS and past > self.CTX_SAMPLES_16K:
+                        # (loaded again from scratch: DirectML crashes when the newer of two sessions is let go)
+                        ONNXVoiceStreamer._slow_gpu = True
+                        inputs = h_inps = None  # (these keep a session of this process alive)
+                        return self.load_model(model_path)
                     self._convert_peak_ms = 0.0
-                    self._update_preroll((time.perf_counter() - t_test) * 1000.0)
+                    self._update_preroll(test_ms)
                 except Exception as exc:
                     self.unload()
                     return False, f"The voice model could not run a test chunk ({type(exc).__name__}: {exc})."
@@ -2314,10 +2504,12 @@ class ONNXVoiceStreamer:
                 # progress stored its old cursor back over the reset one: the output ring then looked emptier than
                 # empty, and the AI voice stayed silent for as long as the stream had run before the switch.
                 self._start_worker()
+                self._expect_quick_answers()
+                if self._host is not None:
+                    self._host.loaded()
                 self.active = True
                 self.loaded_path = model_path
-                prov_str = self._format_provider(self.session.get_providers()[0])
-                self.load_message = f"RVC Loaded on {prov_str}"
+                self.load_message = f"RVC Loaded on {self.runs_on()}"
                 return True, self.load_message
             else:
                 self.is_rvc = False
@@ -2326,10 +2518,12 @@ class ONNXVoiceStreamer:
                 if problem:
                     self.unload()
                     return False, problem
+                self._update_preroll(0.0)
+                self._start_worker()  # (before the callback is let in, as above)
+                self._expect_quick_answers()
                 self.active = True
                 self.loaded_path = model_path
-                prov_str = self._format_provider(self.session.get_providers()[0])
-                self.load_message = f"Direct Model Loaded on {prov_str}"
+                self.load_message = f"Direct Model Loaded on {self.runs_on()}"
                 return True, self.load_message
         except Exception as exc:
             # e.g. HuBERT fails to open after the generator did: leave nothing half loaded (is_rvc set, a session
@@ -2337,13 +2531,24 @@ class ONNXVoiceStreamer:
             self.unload()
             return False, str(exc)
 
+    def runs_on(self) -> str:
+        """What the loaded model runs on, e.g. "GPU (DirectML)" or "CPU" ("" when none is loaded)."""
+        session = self.session
+        return self._format_provider(session.get_providers()[0]) if session is not None else ""
+
+    def _expect_quick_answers(self) -> None:
+        """The model has run (its shaders are compiled): from now on a conversion that takes seconds is a GPU that hangs."""
+        for session in (self.session, self.hubert_session):
+            if isinstance(session, ai_host.RemoteSession):
+                session.timeout = ai_host.LIVE_TIMEOUT_S
+
     def _check_direct_model(self) -> Optional[str]:
-        """A model that is not RVC runs in the callback, on the newest 4096 samples. One silent window goes through it
-        the same way before it is accepted: any ONNX file with one or two inputs (HuBERT itself, picked by mistake as
+        """A model that is not RVC runs on the newest 4096 samples (see _direct_worker_loop). One silent window goes
+        through it the same way before it is accepted: any ONNX file with one or two inputs (HuBERT itself, picked by mistake as
         the voice) loaded as "Direct Model Loaded", then failed on every block, and the AI voice stayed silent with
         the success message on screen; a model that returns something other than one waveform (features) would
         have played numbers as sound. Returns why it cannot be used, or None."""
-        window = np.zeros((1, self.mirror_buf.W), dtype=np.float32)
+        window = np.zeros((1, self.DIRECT_WINDOW), dtype=np.float32)
         try:
             out = np.asarray(self.session.run(None, {self.input_name: window})[0])
         except Exception as exc:
@@ -2367,22 +2572,25 @@ class ONNXVoiceStreamer:
         """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms), and the
         output starts the pre-roll after the first hop is queued, so the first sample of each hop comes out
         (CHUNK + pre-roll) / rate later (240 ms at 48 kHz with a fast model: 60 ms of pre-roll), plus the conversion
-        itself. 0 when no RVC model runs (a direct model converts inside the callback)."""
-        if not (self.active and self.is_rvc):
+        itself. A model that is not RVC converts 21 ms at a time instead (about 45 ms with a fast one)."""
+        if not self.active:
             return 0.0
-        return (self.CHUNK_SAMPLES + self._out_ring.preroll) * 1000.0 / self.sr + self.convert_ms
+        chunk = self.CHUNK_SAMPLES if self.is_rvc else self.DIRECT_HOP
+        return (chunk + self._out_ring.preroll) * 1000.0 / self.sr + self.convert_ms
 
     def restart_stream(self) -> str:
         """The loaded model goes on in a new audio stream (the engine restarted): the rings and the stream state start
         fresh and the worker is restarted, as after a load, without loading anything. Only while no callback feeds
         this streamer. Returns what the load of the model said."""
-        if self.active and self.is_rvc:
+        if self.active:
             self._start_worker()
         return self.load_message
 
     def unload(self) -> None:
         """Forgets the model (and frees its memory). Stops the background worker thread."""
         self.active = False
+        self.fell_behind = 0
+        self._skipped_at = ()
         self.convert_ms = 0.0
         self._convert_peak_ms = 0.0
         self._stop_worker()
@@ -2390,6 +2598,9 @@ class ONNXVoiceStreamer:
         self.load_message = ""
         self.session = None
         self.hubert_session = None
+        host, self._host = self._host, None
+        if host is not None:
+            host.close()
         self.is_rvc = False
         self.input_name = ""
         self._rvc_inputs = []
@@ -2485,28 +2696,7 @@ class ONNXVoiceStreamer:
     def process_into(self, x: np.ndarray) -> None:
         if not self.active or self.session is None:
             return
-        n = len(x)
-        if not self.is_rvc:
-            # Direct Waveform Model: O(N) mirror write + O(1) contiguous 4096-sample view
-            context_view = self.mirror_buf.push_and_get_view(x)
-            try:
-                inp = context_view.reshape(1, -1)
-                out = self.session.run(None, {self.input_name: inp})[0]
-                out_flat = np.asarray(out, dtype=np.float32).ravel()
-                if len(out_flat) >= n:
-                    x[:] = out_flat[-n:]
-                else:
-                    x.fill(0.0)
-            except Exception as exc:
-                x.fill(0.0)  # silence, never the raw voice
-                # counted like the RVC worker's failures, so the AI-model state and a problem report show it (the
-                # message is formatted once, not on every failing block of the callback)
-                self.error_count += 1
-                if self.error_count == 1:
-                    self.last_error = f"{type(exc).__name__}: {exc}"
-            return
-
-        # RVC Model Pipeline: asynchronous inference via wait-free SPSC ring buffers
+        # The model runs on the worker thread, whatever kind it is: wait-free SPSC ring buffers to it and back
         # 0. The callback stopped feeding us for a while (mic muted, bypass, AI voice switched off): whatever is still
         #    queued for output is speech from before that pause. Drop it instead of playing it on resume.
         now = time.perf_counter()
@@ -3148,10 +3338,12 @@ class AudioEngineManager:
     _SKIP_FADE_OUT = tuple(np.ascontiguousarray(r[::-1]) for r in _SKIP_FADE_IN)
 
     def __init__(self, config: AppConfig, on_status: Optional[Callable[[str], None]] = None):
+        keep_com_ready()
         self.config = config
         self.on_status = on_status  # called synchronously by start/stop_engine, on the caller's thread
         self.status_text = "STOPPED"
         self.last_error = ""
+        self.failed_device = ""  # the device last_error is about, when only one of them did not open
         self.dsp = RealTimeDSPChain(config.sample_rate)
         self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=self.MONITOR_MAX_LAG)
         self._stream_block_size: int = int(config.block_size)  # the block size the running streams were opened with
@@ -3173,6 +3365,8 @@ class AudioEngineManager:
         self.callback_errors: int = 0         # blocks the DSP chain raised on (sent as silence instead of ending the stream)
         self.last_callback_error: str = ""    # the first of them since the engine started
         self._last_cb_t0: float = 0.0
+        self._stream_opened_at: float = 0.0  # time.perf_counter() when the running streams were opened
+        self._monitor_opened_at: float = 0.0
         self._last_mon_t0: float = 0.0  # when the Hear Myself callback last ran (0: not since the stream opened)
         self.stall_threshold_s: float = 0.040   # re-derived from the stream's own output buffer when it starts
         # totals since the engine was last started (for problem reports); three plain numbers, written by the callback
@@ -3241,19 +3435,23 @@ class AudioEngineManager:
         return self._stream_rate
 
     def callback_silence_s(self) -> float:
-        """Seconds since the main stream's callback last ran (0 while stopped, and before its first call)."""
-        last = self._last_cb_t0
-        if not self.is_running or not last:
-            return 0.0
-        return time.perf_counter() - last
+        """Seconds since the audio callback last ran (0 while the engine is stopped). A stream that opened and then
+        never called back once (a Bluetooth headset stuck between two devices, a broken driver) counts from
+        FIRST_CALLBACK_GRACE_S after its start: the window said Live for good, and the game heard nothing."""
+        return self._silent_for(self._last_cb_t0, self._stream_opened_at) if self.is_running else 0.0
 
     def monitor_silence_s(self) -> float:
-        """Seconds since the Hear Myself stream's callback last ran (0 without a monitor stream, and before its first
-        call)."""
-        last = self._last_mon_t0
-        if self.monitor_stream is None or not last:
-            return 0.0
-        return time.perf_counter() - last
+        """The same for the Hear Myself stream (0 without one)."""
+        return self._silent_for(self._last_mon_t0, self._monitor_opened_at) if self.monitor_stream is not None else 0.0
+
+    def _silent_for(self, last_call: float, opened_at: float) -> float:
+        since = last_call or opened_at + self.FIRST_CALLBACK_GRACE_S
+        return max(0.0, time.perf_counter() - since)
+
+    @property
+    def has_called_back(self) -> bool:
+        """Sound has gone through the running streams at least once."""
+        return self.is_running and self._last_cb_t0 != 0.0
 
     def read_session_stats(self) -> Dict[str, float]:
         """DSP timing totals since the engine was last started, for the diagnostics of a problem report."""
@@ -3553,6 +3751,7 @@ class AudioEngineManager:
 
     def start_engine(self, in_idx: int, out_idx: int, mon_idx: Optional[int]) -> bool:
         self.last_error = ""
+        self.failed_device = ""
         if not SOUNDDEVICE_AVAILABLE:
             self.last_error = "sounddevice library not installed."
             self._set_status("ERROR: sounddevice library not installed.")
@@ -3627,6 +3826,7 @@ class AudioEngineManager:
                 # callbacks also holds one ordinary period, so 90% of the buffer is where the alarm sounds
                 self.stall_threshold_s = max(0.025, 0.9 * self.stream_latency_ms[1] / 1000.0)
 
+            self._stream_opened_at = time.perf_counter()
             self.is_running = True
             block_ms = (self.config.block_size / self.config.sample_rate) * 1000.0
             self._set_status(
@@ -3638,10 +3838,34 @@ class AudioEngineManager:
 
             return True
         except Exception as exc:
+            opening = self.primary_stream is None
             self.stop_engine()
             self.last_error = describe_audio_error(exc)
+            self.failed_device = self._device_that_fails(in_idx, out_idx) if opening else ""
+            if self.failed_device:
+                self.last_error = f"{self.failed_device}: {self.last_error}"
             self._set_status(f"Audio Stream Error: {exc}")
             return False
+
+    def _device_that_fails(self, in_idx: int, out_idx: int) -> str:
+        """The name of the one device that does not open by itself, when both together did not; "" if that cannot be
+        told (neither opens, or both do now)."""
+        failing = []
+        for idx, kind, stream in ((in_idx, "max_input_channels", sd.InputStream), (out_idx, "max_output_channels", sd.OutputStream)):
+            try:
+                info = sd.query_devices(idx)
+                stream(
+                    samplerate=self.config.sample_rate,
+                    blocksize=self.config.block_size,
+                    device=idx,
+                    channels=min(2, max(1, info[kind])),
+                    dtype="float32",
+                    extra_settings=wasapi_shared_settings(idx),
+                    callback=lambda *_: None,
+                ).close()
+            except Exception as exc:
+                failing.append(str(info["name"]) if "opening" in str(exc) else "")
+        return failing[0] if len(failing) == 1 else ""
 
     def start_monitor(self, mon_idx: Optional[int]) -> bool:
         self.stop_monitor()
@@ -3658,6 +3882,7 @@ class AudioEngineManager:
             self.monitor_ring.reset()
             self._monitor_gain = 0.0  # the new stream fades in (no monitor callback runs here: the old stream is closed)
             self._last_mon_t0 = 0.0
+            self._monitor_opened_at = time.perf_counter()
             # The main stream's own block size and rate, not the settings': a buffer size picked on the Devices page (or
             # a profile loaded) while the engine runs applies at the next start, and Hear Myself switched on meanwhile
             # opened the headphones with it. Fed 256 samples at a time while reading 2048, the headphone ring (which
@@ -3675,8 +3900,8 @@ class AudioEngineManager:
             )
             self.monitor_stream.start()
             return True
-        except Exception as exc:
-            self.monitor_stream = None
+        except Exception:
+            self.stop_monitor()  # (opened but not started: closed again, it would hold the headphones)
             return False
 
     def stop_monitor(self) -> None:
@@ -3690,6 +3915,7 @@ class AudioEngineManager:
         self.monitor_ring.reset()
         self._monitor_gain = 0.0
 
+    FIRST_CALLBACK_GRACE_S = 5.0  # a Bluetooth headset takes seconds to switch its microphone on
     AI_SWITCH_WAIT_S = 0.25  # how long a model switch waits for the callback to take the new model over
 
     def load_ai_model(self, model_path: str) -> Tuple[bool, str]:
@@ -3697,9 +3923,10 @@ class AudioEngineManager:
         current one, which keeps playing, and takes over once it is ready; if it fails to load the current one simply
         goes on. Loading in place cut the voice to silence for the whole load (seconds: HuBERT alone is ~360 MB), and a
         model that then failed left the player with no AI voice at all. Otherwise (stopped, or the AI voice off)
-        nothing is playing it, and the model loads in place."""
+        nothing is playing it, and the model loads in place. So does a model that runs inside this process (its own
+        could not be started): two DirectML models in one process crash it (see ai_host)."""
         old = self.dsp.onnx_streamer
-        if not (self.is_running and self.config.enable_onnx and old.active):
+        if not (self.is_running and self.config.enable_onnx and old.active and old.hosted):
             return old.load_model(model_path)
         new = ONNXVoiceStreamer(old.sr)
         ok, message = new.load_model(model_path)
@@ -3727,6 +3954,7 @@ class AudioEngineManager:
             and cfg.enable_onnx
             and streamer.loaded_path == cfg.onnx_model_path
             and streamer.sr == cfg.sample_rate
+            and not streamer.broken()
         ):
             return streamer
         return None
@@ -3769,9 +3997,26 @@ AUDIO_ERROR_HINTS: Tuple[Tuple[str, str], ...] = (
 )
 
 
+def _wasapi_error(raw: str) -> str:
+    """The WASAPI error behind a stream that did not open. PortAudio turns "in use by another program" into "Invalid
+    device" (-9996), and sounddevice only asks for the cause when the error is -9999: V-COMMS told the player that a
+    device another program held was no longer there, and to press Rescan."""
+    if "opening" not in raw or "AUDCLNT" in raw:
+        return ""
+    try:
+        info = sd._lib.Pa_GetLastHostErrorInfo()
+        text = sd._ffi.string(info.errorText).decode(errors="replace") if info.errorText else ""
+    except Exception:  # not Windows, or another sounddevice version
+        return ""
+    return text if text.startswith("AUDCLNT") else ""
+
+
 def describe_audio_error(exc) -> str:
     """An audio error in the player's words, with PortAudio's own text in brackets (for a problem report)."""
     raw = str(exc).strip() or type(exc).__name__
+    cause = _wasapi_error(raw)
+    if cause:
+        raw = f"{raw}, {cause}"
     hint = next((text for key, text in AUDIO_ERROR_HINTS if key in raw), "")
     return f"{hint} ({raw})" if hint else raw
 
@@ -3784,7 +4029,19 @@ def wasapi_shared_settings(dev_idx: int):
         api_name = sd.query_hostapis(sd.query_devices(dev_idx)["hostapi"])["name"]
     except Exception:
         return None
-    return sd.WasapiSettings(exclusive=False, auto_convert=True) if "WASAPI" in api_name.upper() else None
+    if "WASAPI" not in api_name.upper():
+        return None
+    settings = sd.WasapiSettings(exclusive=False, auto_convert=True)
+    try:
+        # PortAudio runs a shared-mode stream's callback as an "Audio" task of Windows' multimedia scheduler (priority
+        # 21, measured) and keeps "Pro Audio" (24) for exclusive mode. The voice then waits behind every Pro Audio
+        # thread, and behind the game itself on a PC with the usual "gaming tweak" that lifts the Games task to the High
+        # category. sounddevice has no option for it, so it is set in the struct it hands to PortAudio.
+        settings._streaminfo.flags |= sd._lib.paWinWasapiThreadPriority
+        settings._streaminfo.threadPriority = sd._lib.eThreadPriorityProAudio
+    except AttributeError:  # another sounddevice version: PortAudio's default
+        pass
+    return settings
 
 
 def run_audio_path_test(
@@ -3807,19 +4064,13 @@ def run_audio_path_test(
 
     lines: List[str] = []
     passed = True
-    hostapis = sd.query_hostapis()
-
-    def shared_settings(dev_idx: int):
-        api_name = hostapis[sd.query_devices(dev_idx)["hostapi"]]["name"]
-        if "WASAPI" in api_name.upper() and hasattr(sd, "WasapiSettings"):
-            return sd.WasapiSettings(exclusive=False, auto_convert=True)
-        return None
 
     def to_db(value: float) -> float:
         return max(-80.0, 20.0 * float(np.log10(value + 1e-12)))
 
     # 1. Microphone capture, with as many channels as the engine opens (up to 2): a headset that only talks on its
     # right channel is fine for the engine (it picks the live channel) and must not fail this test as "silent"
+    keep_com_ready()
     try:
         mic_channels = min(2, max(1, int(sd.query_devices(in_idx)["max_input_channels"])))
     except Exception:
@@ -3830,7 +4081,7 @@ def run_audio_path_test(
         channels=mic_channels,
         dtype="float32",
         device=in_idx,
-        extra_settings=shared_settings(in_idx),
+        extra_settings=wasapi_shared_settings(in_idx),
     )
     sd.wait()
     rec = np.asarray(rec, dtype=np.float32).reshape(len(rec), -1)
@@ -3855,19 +4106,24 @@ def run_audio_path_test(
     else:
         lines.append(f"[PASS] Mic: peak {mic_peak_db:.1f} dBFS, average {mic_rms_db:.1f} dBFS.")
 
-    # 2. DSP chain on the recorded voice
+    # 2. DSP chain on the recorded voice, under the conditions the audio callback has. Timed on an ordinary thread, a
+    # block also waited for the window (which could keep the GIL for 5 ms at a time before the first Start) and for a
+    # game on the same CPU: the slowest measured 5.4 to 6.3 ms on a PC where they take 1 ms in the callback, and the
+    # test announced crackling
+    hand_over_gil_quickly()
     dsp = RealTimeDSPChain(sample_rate)
     dsp.update_parameters(params)
     n_blocks = len(mic) // block_size
     processed = np.zeros(n_blocks * block_size, dtype=np.float32)
     timings_ms: List[float] = []
     gate_open = np.zeros(n_blocks, dtype=bool)  # whether the noise gate let each block through
-    for i in range(n_blocks):
-        block = mic[i * block_size : (i + 1) * block_size]
-        t0 = time.perf_counter()
-        processed[i * block_size : (i + 1) * block_size] = dsp.process_block(block)
-        timings_ms.append((time.perf_counter() - t0) * 1000.0)
-        gate_open[i] = dsp._gate_open
+    with audio_thread_priority():
+        for i in range(n_blocks):
+            block = mic[i * block_size : (i + 1) * block_size]
+            t0 = time.perf_counter()
+            processed[i * block_size : (i + 1) * block_size] = dsp.process_block(block)
+            timings_ms.append((time.perf_counter() - t0) * 1000.0)
+            gate_open[i] = dsp._gate_open
 
     # How much of the voice gets past the noise gate. The mic check passes from a -50 dBFS peak, but the gate judges a
     # block by its level, which for speech sits 12-20 dB under its peaks: a quiet microphone (a voice peaking at -44
@@ -3940,7 +4196,7 @@ def run_audio_path_test(
         channels=1,
         dtype="float32",
         device=(cable_rec_idx, out_idx),
-        extra_settings=shared_settings(out_idx),
+        extra_settings=wasapi_shared_settings(out_idx),
     )
     sd.wait()
     captured = captured[:, 0]
@@ -4316,15 +4572,37 @@ def save_profile(config: AppConfig, path: Path) -> None:
         raise
 
 
-def _find_device(saved: str, entries: List[Tuple[int, str]]) -> Optional[int]:
+def _find_device(saved: str, entries: List[Tuple[int, str]], twins: Collection[str] = ()) -> Optional[int]:
     """Position of a saved device: its exact label first, then the first label that contains it; None when it is gone.
-    (Containment alone would take "USB Headset" for a saved "Headset".)"""
+    (Containment alone would take "USB Headset" for a saved "Headset".)
+
+    Last, the same device under Windows' other name for it: plugged into another USB port, "Microphone (HyperX Cloud
+    III)" is listed as "Microphone (2- HyperX Cloud III)". That was a different device here: V-COMMS went to another
+    microphone, or waited for the old name to come back for as long as the headset stayed in that port. Not for a name in
+    ``twins`` (see twin_devices): with two such devices the other one is another microphone, not the same one moved."""
     if not saved:
         return None
     for i, (_, label) in enumerate(entries):
         if label == saved:
             return i
-    return next((i for i, (_, label) in enumerate(entries) if saved in label), None)
+    contained = next((i for i, (_, label) in enumerate(entries) if saved in label), None)
+    if contained is not None:
+        return contained
+    wanted = _without_port_number(saved)
+    if wanted in twins:
+        return None
+    return next((i for i, (_, label) in enumerate(entries) if _without_port_number(label) == wanted), None)
+
+
+def _without_port_number(label: str) -> str:
+    return re.sub(r"\(\d+- ", "(", label)
+
+
+def twin_devices(entries: List[Tuple[int, str]]) -> Set[str]:
+    """The names, without the port's number, of devices that are listed twice: two of the same model, or two USB sound
+    chips that both call themselves "USB Audio Device"."""
+    names = [_without_port_number(label) for _, label in entries]
+    return {name for name in names if names.count(name) > 1}
 
 
 def _default_position(device_id: Optional[int], entries: List[Tuple[int, str]]) -> Optional[int]:
@@ -4340,6 +4618,7 @@ def pick_device_targets(
     outputs: List[Tuple[int, str]],
     default_input: Optional[int] = None,
     default_output: Optional[int] = None,
+    twins: Collection[str] = (),
 ) -> Tuple[int, int, int]:
     """
     Which entries (positions in ``inputs`` / ``outputs``, not device ids) to preselect for mic, cable and monitor.
@@ -4353,18 +4632,18 @@ def pick_device_targets(
     players make it the default; taking it as the mic would feed the engine its own output (a feedback loop straight
     into the game's voice chat).
     """
-    in_target = _find_device(config.input_device_name, inputs)
+    in_target = _find_device(config.input_device_name, inputs, twins)
     if in_target is None:
         in_target = _default_position(default_input, inputs)
     if in_target is None:
         in_target = next((i for i, (_, label) in enumerate(inputs) if "CABLE" not in label.upper()), 0)
 
     cable_idx = next((i for i, (_, label) in enumerate(outputs) if "CABLE INPUT" in label.upper()), None)
-    out_target = _find_device(config.output_device_name, outputs)
+    out_target = _find_device(config.output_device_name, outputs, twins)
     if out_target is None:
         out_target = cable_idx if cable_idx is not None else 0
 
-    mon_target = _find_device(config.monitor_device_name, outputs)
+    mon_target = _find_device(config.monitor_device_name, outputs, twins)
     if mon_target is None:
         default_mon = _default_position(default_output, outputs)
         if default_mon is not None and default_mon != out_target:
@@ -4455,14 +4734,15 @@ def run_production_self_test() -> int:
         for _ in range(20):
             _ = dsp.process_block(synth_voice, use_onnx=False)
 
-        for _ in range(250):
-            t0 = time.perf_counter()
-            out = dsp.process_block(synth_voice, use_onnx=False)
-            timings_ms.append((time.perf_counter() - t0) * 1000.0)
+        with audio_thread_priority():  # as in the callback: a game's work is not part of the time a block takes
+            for _ in range(250):
+                t0 = time.perf_counter()
+                out = dsp.process_block(synth_voice, use_onnx=False)
+                timings_ms.append((time.perf_counter() - t0) * 1000.0)
 
-            assert out.dtype == np.float32, f"{preset_name} output dtype is not float32!"
-            assert np.all(np.isfinite(out)), f"{preset_name} produced NaN/Inf!"
-            assert float(np.max(np.abs(out))) <= 0.90, f"{preset_name} exceeded -1.0 dBFS limiter ceiling!"
+                assert out.dtype == np.float32, f"{preset_name} output dtype is not float32!"
+                assert np.all(np.isfinite(out)), f"{preset_name} produced NaN/Inf!"
+                assert float(np.max(np.abs(out))) <= 0.90, f"{preset_name} exceeded -1.0 dBFS limiter ceiling!"
         print(f"[PASS] Preset '{preset_name}': 250 blocks clean | Max Peak: {np.max(np.abs(out)):.3f}")
 
     arr_ms = np.array(timings_ms)
@@ -4482,8 +4762,56 @@ def run_production_self_test() -> int:
     return 0
 
 
+def _cpu_sets() -> List[Tuple[int, int, int]]:
+    """(logical processor, last-level cache, efficiency class) of every CPU, as Windows describes them; [] if it does
+    not, or on a PC with several processor groups (more than 64 threads), where one mask cannot name them all."""
+    query = ctypes.WinDLL("kernel32").GetSystemCpuSetInformation
+    query.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), wintypes.HANDLE, ctypes.c_ulong]
+    query.restype = wintypes.BOOL
+    size = ctypes.c_ulong(0)
+    query(None, 0, ctypes.byref(size), None, 0)
+    if not size.value:
+        return []
+    buf = ctypes.create_string_buffer(size.value)
+    if not query(buf, size, ctypes.byref(size), None, 0):
+        return []
+    cpus, at = [], 0
+    while at + 20 <= size.value:
+        entry_size, kind, _id, group, cpu, _core, cache, _numa, efficiency = struct.unpack_from("<IIIHBBBBB", buf, at)
+        if kind == 0:  # CpuSetInformation
+            if group != 0:
+                return []
+            cpus.append((cpu, cache, efficiency))
+        if entry_size < 20:
+            break
+        at += entry_size
+    return cpus
+
+
+def background_cpus(cpus: List[Tuple[int, int, int]]) -> List[int]:
+    """The logical processors V-COMMS keeps to: up to four efficiency cores, which leaves the performance cores to the
+    game. [] when there are none to choose, and Windows places the threads. (The last four, or two, threads were taken
+    for the E-cores on every CPU. On one with equal cores, a Ryzen for example, that is one or two cores the game runs
+    on as well, and the voice, the window and the AI's CPU work were confined to them.)"""
+    if not cpus:
+        return []
+    fastest = max(c[2] for c in cpus)
+    slower = [c for c in cpus if c[2] < fastest]
+    # The low-power island of a Core Ultra (two slow cores outside the shared cache) is not for real-time work
+    main_caches = {c[1] for c in cpus if c[2] == fastest}
+    near = [c for c in slower if c[1] in main_caches]
+    if len(near) >= 2:
+        slower = near
+    if len(slower) < 2:
+        return []
+    best = max(c[2] for c in slower)  # (three kinds of cores: the quicker of the two slower ones, if there are enough)
+    if sum(c[2] == best for c in slower) >= 2:
+        slower = [c for c in slower if c[2] == best]
+    return sorted(c[0] for c in slower)[-4:]
+
+
 def configure_windows_process_isolation() -> None:
-    """Pins process to the final 2-4 E-cores on hybrid Intel HX CPUs and boosts priority."""
+    """Raises the process's priority and, on a CPU that has efficiency cores, keeps it to a few of those."""
     if sys.platform != "win32":
         return
     try:
@@ -4499,15 +4827,8 @@ def configure_windows_process_isolation() -> None:
         ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
         kernel32.SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS)
 
-        total_threads = os.cpu_count() or 24
-        if total_threads >= 12:
-            # On 12+ thread CPUs (e.g. Intel HX/H/P i5/i7/i9), pin to the last 4 threads (all E-cores)
-            # providing ample headroom for audio + GUI threads while keeping P-cores 100% free for games
-            ecore_mask = (15 << (total_threads - 4))
-            kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(ecore_mask))
-        elif total_threads >= 8:
-            # On 8-11 thread CPUs, pin to the last 2 threads
-            ecore_mask = (3 << (total_threads - 2))
-            kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(ecore_mask))
+        mask = sum(1 << cpu for cpu in background_cpus(_cpu_sets()))
+        if mask:
+            kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(mask))
     except Exception:
         pass

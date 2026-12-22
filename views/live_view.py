@@ -57,6 +57,7 @@ class LiveView(PageBase):
         self._button_key = None
         self._tag = ""
         self._model_path = ""
+        self._ai_on = False       # the AI voice plays instead of the presets (its switch goes on when its model starts to load)
         self._stats_at = 0.0
         self._tiles: Dict[str, PresetTile] = {}
         self._tile_actions: Dict[str, str] = {}   # built-in tile key -> the hotkey action that selects it
@@ -174,6 +175,7 @@ class LiveView(PageBase):
             self.onnxModelSelected.emit(path)
 
     def _update_presets_state(self, onnx_active: bool) -> None:
+        self._ai_on = onnx_active
         self.tileGrid.setEnabled(not onnx_active)
         self.femaleGrid.setEnabled(not onnx_active)
         self.femaleTitle.setEnabled(not onnx_active)
@@ -201,16 +203,20 @@ class LiveView(PageBase):
         self._model_path = path
         if path:
             name = Path(path).name
-            if msg.startswith("NEED_HUBERT"):
+            if data.get("loading"):
+                self.modelRow.contentLabel.setText(f"Loading {Path(data['loading']).name}…")
+            elif msg.startswith("NEED_HUBERT"):
                 self.modelRow.contentLabel.setText(f"{name} (needs the HuBERT base model)")
             elif msg and data.get("enabled") and "Failed" not in msg and "error" not in msg.lower():
                 self.modelRow.contentLabel.setText(f"{name} ({msg})")  # a load report, e.g. "RVC Loaded on DML"
             else:
                 self.modelRow.contentLabel.setText(name)
+        elif data.get("loading"):
+            self.modelRow.contentLabel.setText(f"Loading {Path(data['loading']).name}…")
         else:
             self.modelRow.contentLabel.setText("No model selected.")
         onnx_on = bool(data.get("enabled", False))
-        set_switch(self.onnxSwitch, onnx_on)
+        set_switch(self.onnxSwitch, onnx_on or bool(data.get("switching_on")))
         self._update_presets_state(onnx_on)
 
     def set_catalog(self, data: dict) -> None:
@@ -312,7 +318,7 @@ class LiveView(PageBase):
         self.update_when_shown("preset", self._select_tiles)
 
     def _select_tiles(self) -> None:
-        onnx_on = self.onnxSwitch.isChecked()
+        onnx_on = self._ai_on
         for key, tile in self._tiles.items():
             tile.set_selected(key == self._active_preset and not onnx_on)
 
@@ -322,7 +328,7 @@ class LiveView(PageBase):
             set_switch(self.bypassSwitch, bool(flags["bypass_effects"]))
             if "enable_onnx" in flags:
                 onnx_on = bool(flags["enable_onnx"])
-                set_switch(self.onnxSwitch, onnx_on)
+                set_switch(self.onnxSwitch, onnx_on or bool(flags.get("ai_loading")))
                 self._update_presets_state(onnx_on)
 
         self.update_when_shown("flags", apply)

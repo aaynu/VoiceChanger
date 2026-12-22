@@ -3,8 +3,12 @@ sessions on the synthetic models from onnx_models.py."""
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -128,6 +132,34 @@ def test_f0_any_length(seed):
 
 
 # ------------------------------------------------------------------------------------------------ loading
+def test_hubert_is_found_wherever_v_comms_put_it(isolated_home, monkeypatch, tmp_path):
+    """The installer puts it in _internal\\models, which was not looked in: a copy run from source next to an installed
+    one downloaded all 360 MB again."""
+    voice = tmp_path / "voices" / "voice.onnx"
+    voice.parent.mkdir()
+    monkeypatch.setattr(eng, "__file__", str(tmp_path / "source" / "engine.py"))
+    monkeypatch.setattr(eng.sys, "executable", str(tmp_path / "python" / "python.exe"))
+    local, roaming = Path(os.environ["LOCALAPPDATA"]), Path(os.environ["APPDATA"])
+    assert eng.find_hubert(str(voice)) is None
+    folders = [  # the last ones win over the ones before
+        local / "Programs" / "V-COMMS" / "models",
+        local / "Programs" / "V-COMMS" / "_internal" / "models",
+        tmp_path / "python" / "_internal" / "models",
+        tmp_path / "source" / "models",
+        roaming / "V-COMMS" / "models",
+        voice.parent,
+    ]
+    for name in ("hubert_base.onnx", "vec-768-layer-12.onnx"):
+        for folder in folders:
+            folder.mkdir(parents=True, exist_ok=True)
+            before = eng.find_hubert(str(voice))
+            (folder / name).write_bytes(b"an error page")  # too small to be the model
+            assert eng.find_hubert(str(voice)) == before
+            with open(folder / name, "wb") as f:
+                f.truncate(10_000_001)
+            assert eng.find_hubert(str(voice)) == str(folder / name)
+
+
 def test_load_failures_are_reported(onnx_models, tmp_path):
     streamer = eng.ONNXVoiceStreamer(48000)
     assert streamer.load_model(str(tmp_path / "missing.onnx")) == (False, "Model file not found.")
@@ -187,17 +219,133 @@ def test_rvc_exports_convert_at_the_right_pitch(onnx_models, model):
         streamer.unload()
 
 
-def test_direct_model_runs_in_the_callback(onnx_models):
+def _paced(streamer, raw, block):
+    """``raw`` through the streamer at the pace of a sound card (no drift: each block has its own due time)."""
+    out = np.zeros_like(raw)
+    start = time.perf_counter()
+    for i in range(0, len(raw) - block + 1, block):
+        time.sleep(max(0.0, start + i / 48000 - time.perf_counter()))
+        x = raw[i : i + block].copy()
+        streamer.process_into(x)
+        out[i : i + block] = x
+    return out
+
+
+@pytest.mark.parametrize("block", [64, 256, 480, 1000, 2048])
+def test_a_model_that_is_not_rvc_gives_every_sample_back_in_order(onnx_models, block):
+    """It runs on the worker thread like an RVC voice, 21 ms at a time, and not in the audio callback any more."""
     streamer = eng.ONNXVoiceStreamer(48000)
     ok, msg = streamer.load_model(str(onnx_models["direct"]))
     assert ok and not streamer.is_rvc and msg.startswith("Direct")
-    rng = np.random.default_rng(0)
-    for _ in range(ITERATIONS):
-        x = rng.standard_normal(256).astype(np.float32)
-        expected = x * 0.5
-        streamer.process_into(x)
-        assert np.allclose(x, expected, atol=1e-6)  # the model halves its input; the newest 256 samples come back
+    try:
+        raw = np.random.default_rng(block).permutation(np.linspace(0.1, 0.9, 48000, dtype=np.float32))
+        out = _paced(streamer, raw, block)
+        assert streamer.error_count == 0, streamer.last_error
+        # The model halves its input, which is exact, and no two samples are the same: each one played names the one it
+        # came from. (The first hop fades in over 960 samples. A busy PC may add a gap: another delay after it.)
+        played = np.flatnonzero(out)
+        assert 1024 <= played[0] <= 1024 + 960 + 3 * block + 4800, played[0]  # one hop, 20 ms, and what the PC adds
+        played = played[960:]
+        order = np.argsort(raw)
+        found = order[np.minimum(np.searchsorted(raw[order], out[played] * 2.0), len(raw) - 1)]
+        delays, samples = np.unique((played - found)[raw[found] == out[played] * 2.0], return_counts=True)
+        assert len(played) > 0.7 * len(raw)
+        assert samples[samples > 200].sum() > 0.95 * len(played) and delays[samples > 200].min() >= 1024
+        assert 40.0 < streamer.delay_ms() < 200.0
+    finally:
+        streamer.unload()
+    assert streamer.delay_ms() == 0.0
+
+
+class Halves:
+    """A model that is not RVC, in this process, whose conversions can be made to stall."""
+
+    def __init__(self):
+        self.stall = 0.0
+
+    def run(self, _names, feed):
+        stall, self.stall = self.stall, 0.0
+        time.sleep(stall)
+        return [next(iter(feed.values())) * 0.5]
+
+    def get_providers(self):
+        return ["CPUExecutionProvider"]
+
+
+@pytest.fixture
+def halves(onnx_models):
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["direct"]))[0]
+    streamer.session = Halves()
+    yield streamer
     streamer.unload()
+
+
+def test_a_model_that_is_not_rvc_starts_without_a_click(halves):
+    """The voice comes back 40 ms after an unmute, when the callback's own fade-in is long over: it fades in itself."""
+    steady = 0.5 * 0.3 * 2 * np.pi * 150.0 / 48000
+    for n in range(6):  # (another point of the wave each time)
+        tone = 0.3 * np.sin(2 * np.pi * 150.0 * np.arange(12288) / 48000 + n)
+        out = _paced(halves, tone.astype(np.float32), 256)
+        first = np.flatnonzero(np.abs(out) > 1e-4)[0]
+        assert np.abs(out).max() > 0.1
+        assert np.abs(np.diff(out[: first + 1024])).max() < 1.5 * steady, "a click at the start"
+        time.sleep(eng.ONNXVoiceStreamer.STALE_OUTPUT_S + 0.05)  # muted
+
+
+def test_a_stall_the_margin_covers_loses_no_speech(halves):
+    """After a first stall the output runs late enough to hide the next one: what waits meanwhile is converted then, and
+    only skipped once the output has run dry anyway."""
+    halves._convert_peak_ms = 1000.0  # (the margin after a long stall: its maximum, 160 ms)
+    halves._update_preroll(0.0)
+    raw = np.random.default_rng(1).permutation(np.linspace(0.1, 0.9, 72000, dtype=np.float32))
+    threading.Timer(0.8, lambda: setattr(halves.session, "stall", 0.11)).start()
+    out = _paced(halves, raw, 256)
+    played = np.flatnonzero(out)
+    assert played[0] >= 1024 + 7680 - 256
+    assert halves.fell_behind == 0 and np.all(np.diff(played) == 1)  # not one sample missing
+    delay = played[0] - np.flatnonzero(raw[:2048] * 0.5 == out[played[0] + 2000])[0] + 2000
+    assert np.array_equal(out[delay + 1024 : 71000], raw[1024 : 71000 - delay] * 0.5)
+
+
+def test_after_a_stall_that_left_a_gap_the_voice_is_not_late_for_good(halves):
+    threading.Timer(0.5, lambda: setattr(halves.session, "stall", 0.6)).start()
+    raw = np.random.default_rng(2).permutation(np.linspace(0.1, 0.9, 96000, dtype=np.float32))
+    out = _paced(halves, raw, 256)
+    assert halves.fell_behind >= 1 and halves.error_count == 0
+    index = {float(v): i for i, v in enumerate(raw * 0.5)}
+    late = [i - index[float(v)] for i, v in enumerate(out) if i > 90000 and float(v) in index]
+    assert late and max(late) < 1024 * 3 + 7680 + 2048  # two hops kept, the one being filled, the longest margin
+
+
+@pytest.mark.parametrize("model", ["direct", "rvc_okada"])
+def test_a_model_that_hangs_never_holds_up_the_audio(onnx_models, model):
+    """A model that is not RVC ran in the audio callback, which waited for the AI voice's process with every block, and
+    without end while that process was stuck: mute, presets and Hear Myself all stood still with it."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models[model]))[0]
+    go, busy = threading.Event(), threading.Event()
+
+    class Hangs:
+        def run(self, *_args, **_kwargs):
+            busy.set()
+            go.wait(20.0)
+            raise RuntimeError("device hung")
+
+    streamer.session = Hangs()
+    try:
+        with eng.audio_thread_priority():
+            for i in range(300):
+                x = (0.3 * np.sin(2 * np.pi * 150.0 * np.arange(i * 256, i * 256 + 256) / 48000)).astype(np.float32)
+                t0 = time.perf_counter()
+                streamer.process_into(x)
+                assert time.perf_counter() - t0 < 0.1
+                assert not x.any()  # silence, never the microphone
+                time.sleep(0.001)
+        assert busy.is_set()
+    finally:
+        go.set()
+        streamer.unload()
 
 
 def test_a_model_that_cannot_convert_a_block_is_refused_at_load(onnx_models, tmp_path):
@@ -239,20 +387,80 @@ def test_direct_model_failures_are_counted_and_silent(onnx_models):
             raise RuntimeError("device removed")
 
     streamer.session = Broken()
-    for _ in range(5):
-        x = np.full(256, 0.3, np.float32)
-        streamer.process_into(x)
-        assert not x.any()  # silence, never the microphone
+    out = _paced(streamer, np.full(5 * 1024, 0.3, np.float32), 256)
+    assert not out.any()  # silence, never the microphone
+    deadline = time.monotonic() + 5.0
+    while streamer.error_count < 5 and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert streamer.error_count == 5 and streamer.last_error == "RuntimeError: device removed"
+    assert streamer.broken() == streamer.last_error  # V-COMMS loads it again (see _check_ai_alive)
     assert streamer.load_model(str(onnx_models["direct"]))[0]  # a fresh load starts a clean error record
     assert streamer.error_count == 0 and streamer.last_error == ""
     streamer.unload()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows affinity masks")
+def test_a_pinned_process_counts_its_own_cores():
+    """The count always failed on Windows ("int too long to convert") and gave every CPU of the PC: the AI voice ran
+    eight threads on the four cores V-COMMS keeps to."""
+    code = (
+        "import ctypes, engine as e; from ctypes import wintypes as w; k = ctypes.WinDLL('kernel32');"
+        "k.GetCurrentProcess.restype = w.HANDLE; k.SetProcessAffinityMask.argtypes = [w.HANDLE, ctypes.c_size_t];"
+        "assert k.SetProcessAffinityMask(k.GetCurrentProcess(), 1); print(e.allowed_cpu_count())"
+    )
+    out = subprocess.run([sys.executable, "-c", code], cwd=Path(eng.__file__).parent, capture_output=True, text=True, timeout=120)
+    assert out.stdout.strip() == "1", out.stderr
+
+
+def test_speech_skipped_because_the_pc_is_too_slow_is_counted(onnx_models):
+    """The oldest speech is dropped when conversions cannot keep up; nothing showed that it happened."""
+    s = eng.ONNXVoiceStreamer(48000)
+    assert s.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        real, slow = s._convert, [0.2]
+
+        def convert(*args, **kwargs):
+            time.sleep(slow[0])
+            return real(*args, **kwargs)
+
+        s._convert = convert
+        t = np.arange(s.HOP_SAMPLES * 6) / 48000.0
+        voice = (0.2 * signal.sawtooth(2 * np.pi * 150 * t)).astype(np.float32)
+        assert s.too_slow() == ""
+        for times in (1, 2, 3):
+            s._in_ring.write(voice)  # one second of speech at once
+            deadline = time.monotonic() + 10
+            while s.fell_behind < times and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert s.fell_behind == times
+            if times < 3:
+                assert s.too_slow() == ""  # once or twice is nothing: a game loaded a map
+        deadline = time.monotonic() + 10
+        while not s.too_slow() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert "160 ms of speech" in s.too_slow() and s.convert_ms > 200
+        recent = s._skipped_at
+        s._skipped_at = (recent[0] - 600, *recent[1:])  # three map loads in an evening are not a PC that is too slow
+        assert s.too_slow() == ""
+        s._skipped_at = recent
+        assert s.too_slow()
+        slow[0] = 0.0
+        deadline = time.monotonic() + 10
+        while s.too_slow() and time.monotonic() < deadline:  # the moment it keeps up again, it is not too slow
+            s._in_ring.write(voice[: s.HOP_SAMPLES])
+            time.sleep(0.05)
+        assert s.too_slow() == ""
+    finally:
+        s.unload()
+    assert s.fell_behind == 0 and s.too_slow() == ""
+
+
 def test_session_threads_follow_the_allowed_cores():
-    rt = eng._load_onnxruntime()
-    opts = eng.ONNXVoiceStreamer._session_options(rt)
-    assert opts.intra_op_num_threads == min(8, max(2, eng.allowed_cpu_count()))
+    import ai_host
+
+    threads = eng.ONNXVoiceStreamer._session_threads()
+    assert threads == min(6, max(2, eng.allowed_cpu_count()))
+    assert ai_host.session_options(eng._load_onnxruntime(), threads).intra_op_num_threads == threads
     assert eng.allowed_cpu_count() >= 1
 
 
@@ -319,8 +527,36 @@ def test_ai_voice_starts_a_pre_roll_after_the_first_hop_not_a_whole_hop_later(on
         streamer.unload()
 
 
+def test_a_chunk_is_picked_up_as_soon_as_it_is_complete(onnx_models):
+    """The worker looked for new speech with Event.wait(0.005), which takes 16 ms on Windows: chunks were converted up to
+    that much later, out of the margin that covers slow conversions."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        waited, real = [], streamer._in_ring.peek_chunk
+
+        def peek(n):
+            waited.append(time.perf_counter() - written[0])
+            return real(n)
+
+        streamer._in_ring.peek_chunk = peek
+        written = [0.0]
+        for k in range(30):
+            time.sleep(0.02 + 0.0007 * k)  # at any moment of the worker's rounds
+            written[0] = time.perf_counter()
+            streamer._in_ring.write(np.zeros(streamer.CHUNK_SAMPLES if k == 0 else streamer.HOP_SAMPLES, np.float32))
+            deadline = time.monotonic() + 5
+            while len(waited) <= k and time.monotonic() < deadline:
+                time.sleep(0.001)
+        assert len(waited) == 30
+        assert np.median(waited) < 0.0065 and sorted(waited)[-4] < 0.011, waited
+    finally:
+        streamer.unload()
+
+
 def test_slow_conversions_widen_the_pre_roll():
     streamer = eng.ONNXVoiceStreamer(48000)
+    streamer.is_rvc = True  # (another kind of model has a smaller margin)
     lo, hi = eng.ONNXVoiceStreamer.PREROLL_MIN_MS, eng.ONNXVoiceStreamer.PREROLL_MAX_MS
     streamer._update_preroll(5.0)
     assert streamer._out_ring.preroll == int(lo * 48)
@@ -608,3 +844,40 @@ def test_ai_pitch_track_has_no_fixed_rate_vibrato():
         k = int(np.argmin(np.abs(freqs - rate)))
         assert power[k - 1 : k + 2].max() < 12.0 * np.median(power[(freqs > 0.5) & (freqs < 10.0)])
 
+
+def tone_spectrum(y):
+    """dB of each 1/len bin of ``y``, relative to a full-scale sine."""
+    w = np.hanning(len(y))
+    return 20.0 * np.log10(np.abs(np.fft.rfft(y * w)) / (w.sum() / 2.0) + 1e-9)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_voices_trained_at_32_or_40_khz_keep_their_treble(seed):
+    """Linear interpolation to 48 kHz took 3.5 dB off a 40 kHz voice at 15 kHz and mirrored its treble: an "s" at
+    10 kHz came with a second one at 18 kHz, 18 dB under it."""
+    rnd = np.random.default_rng(seed)
+    rate = (32000, 40000, 44100)[seed % 3]
+    freq = float(rnd.uniform(3000.0, 0.40 * rate))
+    n, length = int(round(rate * 0.26)), 12480  # the generator's 26 frames
+    x = np.sin(2.0 * np.pi * freq * np.arange(n) / rate + rnd.uniform(0, 6)).astype(np.float32)
+    y = eng.ONNXVoiceStreamer._to_engine_rate(x, length)
+    assert len(y) == length and y.dtype == np.float32
+    levels = tone_spectrum(y[960:-960])
+    k = int(round(freq * (length - 1920) / 48000.0))
+    assert levels[k - 2 : k + 3].max() > -2.0  # (the window's bins cost up to 1.4 dB)
+    levels[k - 8 : k + 9] = -200.0
+    assert levels.max() < -45.0, "the voice's treble came back mirrored"
+    at = np.arange(2000, 4000)  # and in time with the input: sample k of the output is sample k * rate / 48000 of it
+    phase = np.angle(np.sum(y[at] * np.exp(-2j * np.pi * freq * at / 48000.0)))
+    at = np.arange(int(2000 * rate / 48000), int(4000 * rate / 48000))
+    was = np.angle(np.sum(x[at] * np.exp(-2j * np.pi * freq * at / rate)))
+    assert abs(np.angle(np.exp(1j * (phase - was)))) < 0.1
+
+
+def test_the_engines_own_rate_and_odd_lengths_are_left_alone():
+    x = np.random.default_rng(1).standard_normal(12480).astype(np.float32)
+    assert eng.ONNXVoiceStreamer._to_engine_rate(x, 12480) is x
+    for n in (10399, 10401, 8300, 5000, 1):  # a few samples short or long, or a rate no voice has
+        y = eng.ONNXVoiceStreamer._to_engine_rate(x[:n], 12480)
+        assert len(y) == 12480 and np.isfinite(y).all() and y.dtype == np.float32
+    assert len(eng.ONNXVoiceStreamer._to_engine_rate(x[:0], 12480)) == 0

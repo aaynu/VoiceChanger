@@ -25,7 +25,7 @@ import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal, pyqtSlot
 
@@ -48,6 +48,7 @@ AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one ever
 # microphone), as soon as they are back: tried this many seconds apart, then every 30 s until it works or the player
 # starts or picks something by hand
 AUDIO_RETRY_S = (2.0, 4.0, 8.0, 15.0, 30.0)
+AI_RESTART_MIN_S = 60.0        # an AI voice that breaks again this soon after its model was loaded again stays off
 HOTKEY_CAPTURE_TIMEOUT_MS = 15000  # safety net: hotkeys are switched off while a new one is being picked, never for longer
 
 BLOCK_SIZES = (128, 256, 512)
@@ -113,6 +114,9 @@ ENGINE_RUNNING_KEY = "engine/running"
 # _resume_ai_voice). Not restored into the config directly: the AI voice without its model is silence.
 AI_VOICE_KEY = "ai/enabled"
 
+# The devices that have been connected twice (see engine.twin_devices), as a JSON list
+TWINS_KEY = "devices/twins"
+
 
 def _remembered_value(raw, kind):
     """A value read back from settings.ini (where everything is text) as ``kind``, or None when it is not one."""
@@ -135,6 +139,11 @@ def _split_preset_name(name: str):
     return (m.group(1), m.group(2)) if m else (name, "")
 
 
+def _short_device_name(label: str) -> str:
+    """'Microphone (USB) [Windows WASAPI]' -> 'Microphone (USB)'."""
+    return re.sub(r"\s*\[[^\]]*\]$", "", label)
+
+
 def _summary(p: eng.VoiceParameters) -> str:
     """The few settings that make a custom preset sound the way it does, for its tile."""
     bits = []
@@ -149,6 +158,17 @@ def _summary(p: eng.VoiceParameters) -> str:
     if p.reverb_mix >= 0.005:
         bits.append(f"Reverb {p.reverb_mix * 100:.0f}%")
     return ", ".join(bits[:3]) or "Plain voice, no effects."
+
+
+class _AiLoad:
+    """One AI voice model loading on a thread of its own (EngineBridge._start_ai_load)."""
+
+    def __init__(self, path: str, done: Callable[["_AiLoad", bool, str], None]):
+        self.path = path
+        self.done = done        # called on the bridge thread with the result
+        self.wanted = True      # the player still wants the AI voice on when it is ready
+        self.result = (False, "")
+        self.thread: Optional[threading.Thread] = None
 
 
 class EngineBridge(QObject):
@@ -178,6 +198,7 @@ class EngineBridge(QObject):
     _hotkey_result = pyqtSignal(object)   # the listener thread's answer to apply / suspend / resume
     _path_test_done = pyqtSignal(object)
     _report_done = pyqtSignal(object)
+    _ai_loaded = pyqtSignal(object)       # an _AiLoad whose thread has finished
     _shutdown_requested = pyqtSignal()
 
     def __init__(self) -> None:
@@ -190,6 +211,7 @@ class EngineBridge(QObject):
         self._hotkey_result.connect(self._on_hotkey_result)
         self._path_test_done.connect(self._on_path_test_done)
         self._report_done.connect(self._on_report_done)
+        self._ai_loaded.connect(self._on_ai_loaded)
         self._shutdown_requested.connect(self._shutdown)
 
         self.config: eng.AppConfig = eng.AppConfig()
@@ -206,8 +228,14 @@ class EngineBridge(QObject):
         self._audio_watchdog: Optional[QTimer] = None
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
         self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
+        self._ai_load: Optional[_AiLoad] = None  # the AI voice model being loaded
+        self._ai_load_next: Optional[_AiLoad] = None  # picked while that one was loading
+        self._ai_slow_said = ""  # the model this PC was reported to be too slow for
+        self._ai_restarts = 0  # how often a broken AI voice was loaded again (for the problem report)
+        self._ai_restarted_at = -math.inf  # time.monotonic() when a broken AI voice was last loaded again
         self._ai_voice_kept = False  # the AI voice was on when V-COMMS last closed (see _resume_ai_voice)
         self._recover_tries = 0
+        self._dead_starts = 0  # starts in a row whose streams opened but never delivered any sound
         self._recover_at = 0.0  # time.monotonic() of the next try
         self._monitor_strikes = 0  # the same for the Hear Myself stream
         self._inputs: List = []
@@ -225,6 +253,7 @@ class EngineBridge(QObject):
         self._flush_timer: Optional[QTimer] = None
         self._telemetry_timer: Optional[QTimer] = None
         self._callback_errors_logged = 0  # muted-block count already written to the log
+        self._twins: set = set()  # names more than one device had at the same time (see engine.twin_devices)
         self._settings = None  # settings.ini (made on the bridge thread): what is remembered between runs
         self._voice_restored = False  # the voice came from settings.ini (it wins over the startup profile's)
         self._voice_timer: Optional[QTimer] = None
@@ -318,8 +347,12 @@ class EngineBridge(QObject):
         if self._hotkeys is not None:
             self._hotkeys.stop()
         if self.engine is not None:
-            self.engine.stop_engine()
+            self.engine.stop_engine(keep_ai_model=self._ai_load is not None)  # a load in progress ends with the app
         if self._settings is not None:
+            if self._ai_load is not None:  # quit while it was coming on: on next time
+                self.config.onnx_model_path, on = self._ai_choice()
+                self._remember("onnx_model_path")
+                self._settings.setValue(AI_VOICE_KEY, on)
             self._settings.sync()
         QThread.currentThread().quit()
 
@@ -338,7 +371,7 @@ class EngineBridge(QObject):
         if missing:
             applog.get_logger().info("Waiting for %s to start the audio engine", " and ".join(missing))
             self._wait_for_devices()
-            name = re.sub(r"\s*\[[^\]]*\]$", "", missing[0])
+            name = _short_device_name(missing[0])
             self._notify("warning", "Waiting for your audio device",
                          f"{name} isn't connected yet. V-COMMS starts the audio engine as soon as it is.")
             return
@@ -368,7 +401,7 @@ class EngineBridge(QObject):
         default one, which is never missing)."""
         cfg = self.config
         return [name for name, entries in ((cfg.input_device_name, self._inputs), (cfg.output_device_name, self._outputs))
-                if name and eng._find_device(name, entries) is None]
+                if name and eng._find_device(name, entries, self._twins) is None]
 
     def _wait_for_devices(self) -> None:
         """Starts waiting for the devices: the watchdog tries to start the engine at the times in AUDIO_RETRY_S."""
@@ -386,6 +419,10 @@ class EngineBridge(QObject):
         hand-edited settings.ini can only fall back to what is set already."""
         settings = self._settings
         cfg = self.config
+        try:
+            self._twins.update(str(name) for name in json.loads(_remembered_value(settings.value(TWINS_KEY), str) or "[]"))
+        except (ValueError, TypeError):
+            pass
         for key, name, kind in REMEMBERED:
             if not settings.contains(key):
                 continue
@@ -559,6 +596,7 @@ class EngineBridge(QObject):
             "mic_muted": cfg.mic_muted,
             "hear_myself": cfg.hear_myself,
             "enable_onnx": cfg.enable_onnx,
+            "ai_loading": self._ai_wanted() and not cfg.enable_onnx,  # its switch stays on while the model loads
             "monitor_volume": cfg.monitor_volume,
             "lite_mode": cfg.lite_mode,
             "stability_buffer": cfg.stability_buffer,
@@ -622,6 +660,8 @@ class EngineBridge(QObject):
             "enabled": cfg.enable_onnx,
             "path": cfg.onnx_model_path,
             "message": message,
+            "loading": self._ai_load.path if self._ai_load is not None else "",
+            "switching_on": self._ai_wanted() and not cfg.enable_onnx,
         }
 
     def _publish_everything(self) -> None:
@@ -658,7 +698,13 @@ class EngineBridge(QObject):
                     pass
         self._inputs, self._outputs = eng.AudioEngineManager.list_audio_devices()
         default_in, default_out = eng.AudioEngineManager.default_devices()  # what Windows' Sound settings name
-        in_t, out_t, mon_t = eng.pick_device_targets(self.config, self._inputs, self._outputs, default_in, default_out)
+        twins = eng.twin_devices(self._inputs) | eng.twin_devices(self._outputs)
+        if not twins <= self._twins:  # kept for good: one of them may be unplugged the next time
+            self._twins |= twins
+            if self._settings is not None:
+                self._settings.setValue(TWINS_KEY, json.dumps(sorted(self._twins)))
+        in_t, out_t, mon_t = eng.pick_device_targets(self.config, self._inputs, self._outputs, default_in, default_out,
+                                                     self._twins)
         self._selected["input"] = self._inputs[in_t][0] if self._inputs else None
         self._selected["output"] = self._outputs[out_t][0] if self._outputs else None
         self._selected["monitor"] = self._outputs[mon_t][0] if self._outputs else None
@@ -679,6 +725,7 @@ class EngineBridge(QObject):
         devices = self._inputs if role == "input" else self._outputs
         if role not in DEVICE_ROLES or all(i != device_index for i, _ in devices):
             return
+        before = self._selected[role]
         self._selected[role] = device_index
         setattr(self.config, f"{role}_device_name", self._label_for(role))
         self._remember(f"{role}_device_name")
@@ -695,17 +742,38 @@ class EngineBridge(QObject):
                 in_idx, out_idx = self._selected["input"], self._selected["output"]
                 if in_idx is not None and out_idx is not None:
                     self._sync_device_names()
+                    self._finish_ai_load()
                     ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
                     # the restart opens the streams with the buffer size picked since the last start: show that one
                     # (the Live page kept the old size and delay), and check Hear Myself like Start does (moving the
                     # cable onto the headphones closes the headphone stream)
                     self._running_block_size = self.config.block_size
-                    self.engine_state_changed.emit(self._engine_payload())
                     if not ok:
-                        self._notify("error", "Couldn't switch audio device", self.engine.last_error or self.engine.status_text)
-                    else:
+                        ok = self._back_to_working_device(role, before)
+                    self.engine_state_changed.emit(self._engine_payload())
+                    if ok:
                         self._check_monitor()
                         self._check_ai_model()
+
+    def _back_to_working_device(self, role: str, before: Optional[int]) -> bool:
+        """The device just picked does not open (another app holds it on its own, a dock without a screen's speakers): the
+        engine goes on with the one that worked a moment ago. It stayed stopped, mid-match perhaps, until the player had
+        picked the old device again and pressed Start."""
+        error = self.engine.last_error or self.engine.status_text
+        tried = _short_device_name(self._label_for(role))
+        if not self.engine.failed_device:  # (else the error starts with its name)
+            error = f"{tried}: {error}"
+        applog.get_logger().warning("Switching the %s to %s failed: %s", role, tried, error)
+        ok = False
+        if before is not None and before != self._selected[role]:
+            self._selected[role] = before
+            self._sync_device_names()
+            self._remember(f"{role}_device_name")
+            ok = self.engine.start_engine(self._selected["input"], self._selected["output"], self._selected["monitor"])
+            self.devices_changed.emit(self._devices_payload())
+        kept = f" V-COMMS goes on with {_short_device_name(self._label_for(role))}." if ok else ""
+        self._notify("error", "Couldn't switch audio device", f"{error}{kept}")
+        return ok
 
     @pyqtSlot(int)
     def set_block_size(self, samples: int) -> None:
@@ -738,8 +806,10 @@ class EngineBridge(QObject):
             self._notify("warning", "Test in progress", "Wait for the audio path test to finish.")
             return
         self._recovering = False  # a Start by hand: no start of its own after it
+        self._dead_starts = 0
         if self.engine.is_running:
-            self.engine.stop_engine()
+            # a model still loading is left to finish (nothing else may touch its streamer): the next Start has it ready
+            self.engine.stop_engine(keep_ai_model=self._ai_load is not None)
             self._remember_engine(False)
             applog.get_logger().info("Audio engine stopped")
             self.engine_state_changed.emit(self._engine_payload())
@@ -752,6 +822,7 @@ class EngineBridge(QObject):
 
         self._sync_device_names()
         self.engine_state_changed.emit({**self._engine_payload(), "state": "starting", "text": "Starting…"})
+        self._finish_ai_load()
         ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
         self._running_block_size = self.config.block_size  # the buffer size only changes at the next start
         self.engine_state_changed.emit(self._engine_payload())
@@ -776,24 +847,50 @@ class EngineBridge(QObject):
             self._recover_audio()
             return
         self._check_monitor_alive()
+        self._check_ai_alive()
         silent = engine.callback_silence_s() if engine is not None else 0.0  # 0 while stopped
         if silent < AUDIO_LOST_AFTER_S:
             self._audio_strikes = 0
+            if self._dead_starts and engine is not None and engine.has_called_back:
+                self._dead_starts = 0
+                self._voice_is_back()
             return
         # Twice in a row: the first check after the PC wakes from sleep can come before the stream has resumed
         self._audio_strikes += 1
         if self._audio_strikes < 2:
             return
         self._audio_strikes = 0
-        applog.get_logger().warning("The audio stream stopped calling back (%.1f s); engine stopped", silent)
+        worked = engine.has_called_back
         engine.stop_engine(keep_ai_model=True)  # starting again must not reload the AI voice's model for seconds
         self._wait_for_devices()
+        if not worked:
+            self._no_sound_came()
+            return
+        self._dead_starts = 0
+        applog.get_logger().warning("The audio stream stopped calling back (%.1f s); engine stopped", silent)
         self._notify(
             "error",
             "Your audio device stopped",
             "The microphone or the virtual cable stopped responding (unplugged, or in use by another app). "
             "V-COMMS starts the audio engine again by itself as soon as they are back.",
         )
+
+    def _no_sound_came(self) -> None:
+        """The streams opened without an error, and not one block of sound came: the window said Live and the game heard
+        nothing, for good. Often opening them again helps (a Bluetooth headset between two devices, a driver just
+        updated). Tried less and less often, and said once: every such start looks like a good one at first."""
+        self._dead_starts += 1
+        self._recover_tries = min(self._dead_starts, len(AUDIO_RETRY_S)) - 1
+        self._recover_at = time.monotonic() + AUDIO_RETRY_S[self._recover_tries]
+        applog.get_logger().warning("The audio streams opened but never called back (start %d); engine stopped",
+                                    self._dead_starts)
+        if self._dead_starts == 1:
+            self._notify(
+                "error",
+                "No sound comes from your devices",
+                "The microphone and the virtual cable opened, but Windows delivers no sound through them. V-COMMS keeps "
+                "trying. If this stays, replug the headset or pick another microphone on the Devices page.",
+            )
 
     def _recover_audio(self) -> None:
         """One try at starting the engine again after its devices stopped (see _check_audio_alive), at the times in
@@ -818,6 +915,7 @@ class EngineBridge(QObject):
         self._sync_device_names()
         self._remember_engine(False)  # as at launch: a start that takes the process down is not tried at every launch
         self._settings.sync()
+        self._finish_ai_load()
         ok = engine.start_engine(self._selected["input"], self._selected["output"], self._selected["monitor"])
         self._remember_engine(True)  # running, or still meant to: the next launch starts it (or waits) again
         self._running_block_size = cfg.block_size
@@ -830,10 +928,14 @@ class EngineBridge(QObject):
                                      engine.last_error or engine.status_text)
             return
         applog.get_logger().info("Audio engine started after its devices came back (try %d)", self._recover_tries)
-        mic = re.sub(r"\s*\[[^\]]*\]$", "", self._label_for("input")) or "your microphone"  # no " [Windows WASAPI]"
-        self._notify("success", "Your voice is back", f"The audio engine started on {mic}.")
+        if not self._dead_starts:  # after streams that opened without sound: said once sound comes (_check_audio_alive)
+            self._voice_is_back()
         self._check_monitor()
         self._check_ai_model()
+
+    def _voice_is_back(self) -> None:
+        mic = _short_device_name(self._label_for("input")) or "your microphone"
+        self._notify("success", "Your voice is back", f"The audio engine started on {mic}.")
 
     def _check_monitor_alive(self) -> None:
         """The headphones of Hear Myself unplugged (or taken by another app): their stream stops calling back like the
@@ -859,6 +961,62 @@ class EngineBridge(QObject):
             "Hear Myself was switched off because the headphones stopped responding (unplugged, or in use by another "
             "app). Your voice still reaches the game. Switch Hear Myself on again once they are back.",
         )
+
+    def _check_ai_alive(self) -> None:
+        """The GPU driver crashed or was reset by Windows (an update in the background, a game that hung it), or its memory
+        ran out: every conversion fails from then on, and the AI voice was silence for the rest of the session, with
+        nothing on screen saying why. The model is loaded again by itself, once; the preset voice plays meanwhile, as
+        at any other load, and stays on when the model breaks again or no longer loads."""
+        engine, cfg = self.engine, self.config
+        if engine is None or not engine.is_running or not cfg.enable_onnx or self._ai_load is not None:
+            return
+        streamer = engine.dsp.onnx_streamer
+        reason = streamer.broken()
+        if not reason:
+            self._check_ai_speed(streamer)
+            return
+        applog.get_logger().warning("The AI voice stopped working: %s", reason)
+        again = time.monotonic() - self._ai_restarted_at < AI_RESTART_MIN_S
+        cfg.enable_onnx = False  # the preset voice, not silence
+        if again:
+            self._ai_voice_failed("The AI voice stopped working again", reason)
+            return
+        self._ai_restarted_at = time.monotonic()
+        self._ai_restarts += 1
+        self._start_ai_load(streamer.loaded_path or cfg.onnx_model_path, self._ai_voice_back)
+        self._notify("warning", "The AI voice stopped working",
+                     "The graphics driver was reset, or the graphics card ran out of memory. Your preset voice plays while "
+                     "V-COMMS loads the AI voice again.")
+
+    def _check_ai_speed(self, streamer) -> None:
+        """A PC that cannot convert speech as fast as it is spoken drops some of it: teammates heard half words, and the
+        player had no way to tell (Hear Myself sounded just as broken). Said once per model."""
+        reason = streamer.too_slow()
+        if reason and self._ai_slow_said != streamer.loaded_path:
+            self._ai_slow_said = streamer.loaded_path
+            applog.get_logger().warning("The AI voice cannot keep up: %s", reason)
+            self._notify("warning", "The AI voice has gaps",
+                         f"{reason}, so words get lost. A preset voice has no such trouble. Lower graphics settings in the "
+                         "game or closing other programs may help.")
+
+    def _ai_voice_back(self, job: _AiLoad, ok: bool, message: str) -> None:
+        self._ai_restarted_at = time.monotonic()
+        if not ok:
+            self._ai_voice_failed("The AI voice could not be loaded again", message.split("NEED_HUBERT:")[-1])
+            return
+        applog.get_logger().info("The AI voice works again: %s", message)
+        self.set_flag("enable_onnx", job.wanted)
+        if job.wanted:
+            self._notify("success", "Your AI voice is back", message)
+
+    def _ai_voice_failed(self, title: str, reason: str) -> None:
+        self.config.enable_onnx = False
+        self.engine.dsp.onnx_streamer.unload()  # switching it on loads the model from scratch
+        self._remember("enable_onnx")
+        self.flags_changed.emit(self._flags_payload())
+        self.onnx_changed.emit(self._onnx_payload())
+        self._notify("error", title, f"{reason.rstrip('.')}. Your preset voice plays instead. Close other programs that use the "
+                                     "graphics card, then switch the AI voice on again.")
 
     @pyqtSlot(bool)
     def set_telemetry_active(self, active: bool) -> None:
@@ -963,7 +1121,19 @@ class EngineBridge(QObject):
     def set_flag(self, name: str, value: bool) -> None:
         if name not in FLAG_NAMES:
             return
-        if name == "enable_onnx" and value and self.engine and self.engine.dsp and not self.engine.dsp.onnx_streamer.active:
+        streamer = self.engine.dsp.onnx_streamer if self.engine else None
+        ready = (
+            streamer is not None and streamer.active and not streamer.broken()
+            and self.config.onnx_model_path in ("", streamer.loaded_path)  # (else a profile named another one since)
+        )
+        if name == "enable_onnx" and self._ai_load is not None:
+            self._ai_load.wanted = bool(value)  # switched while a model loads: applies once it has loaded
+            if self._ai_load_next is not None:
+                self._ai_load_next.wanted = bool(value)
+            if value and not ready:
+                self.flags_changed.emit(self._flags_payload())
+                return
+        elif name == "enable_onnx" and value and streamer is not None and not ready:
             # Load first, switch after: the flag stays off while the model loads, so the preset voice keeps going.
             # Switching first muted the player for the whole load (seconds: HuBERT alone is ~360 MB), because the AI
             # voice without a model is silence.
@@ -973,16 +1143,8 @@ class EngineBridge(QObject):
                 self.flags_changed.emit(self._flags_payload())
                 self.onnx_changed.emit(self._onnx_payload("No model selected."))
                 return
-            ok, msg = self.engine.dsp.onnx_streamer.load_model(self.config.onnx_model_path)
-            if not ok:
-                self.config.enable_onnx = False
-                if msg.startswith("NEED_HUBERT"):  # same as picking the model: offer the download
-                    self.hubert_download_requested.emit(self.config.onnx_model_path)
-                else:
-                    self._notify("error", "Model Load Failed", msg)
-                self.flags_changed.emit(self._flags_payload())
-                self.onnx_changed.emit(self._onnx_payload(msg))
-                return
+            self._start_ai_load(self.config.onnx_model_path, self._switch_ai_voice_on)
+            return
         setattr(self.config, name, bool(value))
         self._remember(name)  # (the ones kept between runs: see REMEMBERED)
         if name == "lite_mode":
@@ -1012,6 +1174,91 @@ class EngineBridge(QObject):
                     QTimer.singleShot(MONITOR_FADE_OUT_MS, self._stop_monitor_if_off)
         elif name == "stability_buffer" and self.engine and self.engine.is_running:
             self._notify("info", "Applies at the next start", "Restart the audio engine to use the new buffer.")
+
+    def _ai_wanted(self) -> bool:
+        """The AI voice is on, or comes on by itself once its model has loaded."""
+        job = self._ai_load_next or self._ai_load  # the model picked last decides
+        return self.config.enable_onnx or (job is not None and job.wanted)
+
+    def _ai_choice(self) -> tuple:
+        """(model, whether the AI voice is on) as the player left them. The config only has a model that is still loading
+        once it has loaded: a profile saved meanwhile named the old one with the AI voice off, and quitting forgot the
+        one just picked."""
+        job = self._ai_load_next or self._ai_load
+        overtaken = job is None or job.done == self._ai_load_overtaken
+        return (self.config.onnx_model_path if overtaken else job.path), self._ai_wanted()
+
+    def _start_ai_load(self, path: str, done: Callable[[_AiLoad, bool, str], None], wanted: bool = True) -> None:
+        """
+        Loads an AI voice model on a thread of its own; ``done`` gets the result on this one. It used to load right
+        here: for those seconds (3 on a fast PC, more on a slow disk) every hotkey waited in this thread's queue, so a
+        player who pressed the mute key while the AI voice was coming on stayed live until it had loaded. Picked while
+        another one loads, the model waits its turn; of several picked meanwhile only the last one loads.
+        """
+        job = _AiLoad(path, done)
+        job.wanted = wanted
+        if self._ai_load is not None:
+            if path == self._ai_load.path:  # it is the one being loaded: no need to load it twice
+                self._ai_load.done, self._ai_load.wanted, job = done, wanted, None
+            self._ai_load_next = job
+            self.flags_changed.emit(self._flags_payload())
+            return
+        self._ai_load = job
+        engine = self.engine
+
+        def load() -> None:
+            try:
+                job.result = engine.load_ai_model(path)
+            except Exception as exc:  # the result must arrive whatever happens: the switch waits for it
+                job.result = (False, f"{type(exc).__name__}: {exc}")
+            try:
+                self._ai_loaded.emit(job)
+            except RuntimeError:  # V-COMMS was closed meanwhile, and the bridge is gone
+                pass
+
+        job.thread = threading.Thread(target=load, daemon=True, name="vcomms-ai-loader")
+        job.thread.start()
+        self.flags_changed.emit(self._flags_payload())
+        self.onnx_changed.emit(self._onnx_payload())
+
+    @pyqtSlot(object)
+    def _on_ai_loaded(self, job: _AiLoad) -> None:
+        if job is not self._ai_load:  # _finish_ai_load has already dealt with it
+            return
+        job.thread.join()
+        self._ai_load = None
+        job.done(job, *job.result)
+        following, self._ai_load_next = self._ai_load_next, None
+        if following is not None:
+            self._start_ai_load(following.path, following.done, following.wanted)
+
+    def _finish_ai_load(self) -> None:
+        """Waits for a model that is still loading. Before starting the engine: a start makes a new DSP chain, and takes
+        over the loaded model of the old one."""
+        while self._ai_load is not None:
+            self._ai_load.thread.join()
+            self._on_ai_loaded(self._ai_load)
+
+    def _ai_load_overtaken(self, job: _AiLoad, ok: bool, message: str) -> None:
+        """A profile was loaded while this model was loading: the model and the switch are the profile's."""
+        if job.wanted:  # switched on by hand since then
+            self.set_flag("enable_onnx", True)
+            return
+        self.flags_changed.emit(self._flags_payload())
+        self.onnx_changed.emit(self._onnx_payload())
+
+    def _switch_ai_voice_on(self, job: _AiLoad, ok: bool, message: str) -> None:
+        """The AI voice's switch, once its model has loaded."""
+        if ok:
+            self.set_flag("enable_onnx", job.wanted)  # switched off again (or a preset picked) meanwhile: stays off
+            return
+        self.config.enable_onnx = False
+        if message.startswith("NEED_HUBERT"):  # same as picking the model: offer the download
+            self.hubert_download_requested.emit(self.config.onnx_model_path)
+        else:
+            self._notify("error", "Model Load Failed", message)
+        self.flags_changed.emit(self._flags_payload())
+        self.onnx_changed.emit(self._onnx_payload(message))
 
     @pyqtSlot()
     def _stop_monitor_if_off(self) -> None:
@@ -1177,6 +1424,8 @@ class EngineBridge(QObject):
         if self._path_test_running:
             self._notify("warning", "Test in progress", "Wait for the audio path test to finish, then reset.")
             return
+        self._ai_load_next = None
+        self._finish_ai_load()  # nothing may touch the streamer while a model loads into it
         cfg = self.config
         running = bool(self.engine.is_running)
         self._pending.clear()
@@ -1235,7 +1484,7 @@ class EngineBridge(QObject):
         }.get(hk_id)
         if slot is not None:
             if slot < len(presets):
-                if self.config.enable_onnx:
+                if self._ai_wanted():
                     # The AI voice plays instead of the presets: the hotkey changed a preset nobody could hear, in a
                     # fullscreen match where the player cannot see why. It switches to that voice now (the AI model
                     # stays loaded, so its switch or hotkey brings it back at once).
@@ -1246,7 +1495,7 @@ class EngineBridge(QObject):
         elif hk_id == listener.HK_MUTE:
             self.set_flag("mic_muted", not self.config.mic_muted)
         elif hk_id == listener.HK_AI_VOICE:
-            self.set_flag("enable_onnx", not self.config.enable_onnx)  # loads the last model picked if it must
+            self.set_flag("enable_onnx", not self._ai_wanted())  # loads the last model picked if it must
 
     def _hotkeys_payload(self) -> dict:
         cfg = self.config
@@ -1470,7 +1719,8 @@ class EngineBridge(QObject):
     def save_profile(self, path: str) -> None:
         self._sync_device_names()
         try:
-            eng.save_profile(self.config, Path(path))
+            model, on = self._ai_choice()
+            eng.save_profile(dataclasses.replace(self.config, onnx_model_path=model, enable_onnx=on), Path(path))
         except Exception as exc:
             self._notify("error", "Couldn't save the profile", str(exc))
             return
@@ -1483,6 +1733,9 @@ class EngineBridge(QObject):
             self._notify("error", "Couldn't load the profile", f"{Path(path).name} is not a valid V-COMMS profile.")
             return
         self._pending.clear()
+        self._ai_load_next = None
+        if self._ai_load is not None:                   # the profile's model and switch win over one still loading
+            self._ai_load.done, self._ai_load.wanted = self._ai_load_overtaken, False
         self._scan_devices()
         self._remember_all()                            # what the profile set is the player's latest choice
         self._apply_lite()
@@ -1510,9 +1763,14 @@ class EngineBridge(QObject):
         would mute the voice (AI on, no model) until the next engine start, with nothing on screen saying why."""
         cfg = self.config
         streamer = self.engine.dsp.onnx_streamer
-        if not cfg.enable_onnx or (streamer.active and streamer.loaded_path == cfg.onnx_model_path):
+        if not cfg.enable_onnx or (
+            streamer.active and streamer.loaded_path == cfg.onnx_model_path and not streamer.broken()
+            and self._ai_load is None  # (else another model is about to take its place)
+        ):
             return
         if cfg.onnx_model_path:
+            if not streamer.active:
+                cfg.enable_onnx = False  # on once it has loaded: until then the preset voice goes out, not silence
             self.load_onnx_model(cfg.onnx_model_path)  # reports success, a failure, or the HuBERT download
             return
         cfg.enable_onnx = False
@@ -1525,13 +1783,16 @@ class EngineBridge(QObject):
     def load_onnx_model(self, path: str) -> None:
         if not path:
             return
-        ok, message = self.engine.load_ai_model(path)  # beside the playing one, when the AI voice is playing
+        self._start_ai_load(path, self._use_picked_model)  # beside the playing one, when the AI voice is playing
+
+    def _use_picked_model(self, job: _AiLoad, ok: bool, message: str) -> None:
+        path = job.path
         kept = not ok and self.engine.dsp.onnx_streamer.active  # it failed, and the AI voice goes on with its model
         if kept:
             message = f"{message} The current voice model keeps playing."
         else:
             self.config.onnx_model_path = path
-            self.config.enable_onnx = ok
+            self.config.enable_onnx = ok and job.wanted
             self._remember("onnx_model_path", "enable_onnx")  # offered (or on) again at the next launch, no browsing
         self.flags_changed.emit(self._flags_payload())
         self.onnx_changed.emit(self._onnx_payload(message))
@@ -1568,6 +1829,7 @@ class EngineBridge(QObject):
             "stability_buffer": cfg.stability_buffer,
             "engine": self.engine.read_session_stats() if self.engine else {},
             "ai_model": self._ai_model_state(),
+            "cpus_used": eng.allowed_cpu_count(),
             "qt_versions": qt_versions,
         }
 
@@ -1578,6 +1840,13 @@ class EngineBridge(QObject):
         return {
             "loaded": streamer.active,
             "kind": ("RVC" if streamer.is_rvc else "direct") if streamer.active else "",
+            "runs_on": streamer.runs_on() if streamer.active else "",
+            "own_process": streamer.hosted,
+            "convert_ms": streamer.convert_ms,
+            "hop_ms": streamer.hop_samples * 1000.0 / streamer.sr,
+            "delay_ms": streamer.delay_ms(),
+            "fell_behind": streamer.fell_behind,
+            "restarts": self._ai_restarts,
             "errors": streamer.error_count,
             "last_error": streamer.last_error,
         }
