@@ -868,24 +868,27 @@ def test_noise_gate_lets_the_start_of_a_word_through():
     assert np.max(np.abs(np.diff(out))) < 2 * np.max(np.abs(np.diff(ref)))  # no click
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_consonant_restore_blend_ramps_and_lands_on_the_new_amount(seed):
-    """The sibilant / plosive restore mixes used to switch amount at the block edge. The ramped blend must follow
-    x - duck * b * x_band + src * b exactly, with b going from the last block's amount to this one's."""
+def test_consonant_restore_amounts_ramp_and_blend_only_the_band(seed):
+    """The restore's amount goes from the last block's to this one's without a step (up within 1 ms: the edge of a burst;
+    down across the block), and the blend is x - duck * b * x_band + src * b exactly."""
     rng = np.random.default_rng(seed)
     chain = eng.RealTimeDSPChain(SR)
     n = int(rng.choice([64, 256, 1024]))
-    x = rng.standard_normal(n).astype(np.float32)
-    src = rng.standard_normal(n).astype(np.float32)
-    x_band = rng.standard_normal(n).astype(np.float32)
     prev, new, duck = float(rng.uniform(0, 0.7)), float(rng.uniform(0, 0.7)), float(rng.choice([0.55, 1.0]))
-    b = prev + (new - prev) * np.arange(1, n + 1) / n
-    want = x - duck * b * x_band + src * b
+    chain._hf_hist_pos = n
+    chain._prev_restore = prev
+    chain._note_restore(new, n)
+    rise = np.minimum(np.arange(1, n + 1) / 48, 1.0) if new > prev else np.arange(1, n + 1) / n
+    b = prev + (new - prev) * rise
+    got_b = chain._restore_hist[:n].copy()
+    assert np.allclose(got_b, b, atol=1e-5) and chain._prev_restore == new
+    x, src, x_band = (rng.standard_normal(n).astype(np.float32) for _ in range(3))
     got = x.copy()
-    chain._blend_ramped(got, src, prev, new, duck, x_band, np.zeros(n, np.float32), np.zeros(n, np.float32))
-    assert np.allclose(got, want, atol=1e-5)
-    untouched = x.copy()
-    chain._blend_ramped(untouched, src, 0.0, 0.005, duck, x_band, np.zeros(n, np.float32), np.zeros(n, np.float32))
-    assert np.array_equal(untouched, x)  # both amounts negligible: nothing mixed in
+    chain._blend_band(got, src, got_b, duck, x_band, np.zeros(n, np.float32))
+    assert np.allclose(got, x - duck * b * x_band + src * b, atol=1e-5)
+    chain._prev_restore = 0.0
+    chain._note_restore(0.005, n)  # negligible: nothing mixed in
+    assert not chain._restore_hist[:n].any()
 
 
 def test_consonant_restore_leaves_the_voice_body_alone_at_an_onset():
@@ -902,7 +905,7 @@ def test_consonant_restore_leaves_the_voice_body_alone_at_an_onset():
         chain = eng.RealTimeDSPChain(SR)
         chain.update_parameters(params)
         if not restore_on:
-            chain._blend_ramped = lambda *a, **k: None
+            chain._blend_band = lambda *a, **k: None
         ys = []
         for s in range(0, len(x) - 255, 256):
             ys.append(chain.process_block(x[s : s + 256].copy()).copy())
@@ -1752,3 +1755,68 @@ def test_a_splice_moved_for_a_burst_still_lands_in_phase(semitones):
             shifter.process_into(y[i : i + 256], semitones)
     assert len(landed) > 12
     assert all(quiet or shifter.SPLICE_MIN + 1 < d < shifter.SPLICE_MAX - 1 for d, quiet in landed), max(landed)
+
+
+def chain_output(x, name, block=256):
+    """What a preset makes of ``x`` with everything but the shift, the formants and the consonants off."""
+    p = eng.VoiceParameters(**{**asdict(eng.TACTICAL_PRESETS[name]), "reverb_mix": 0.0, "drive_db": 0.0, "ring_mod_mix": 0.0,
+                               "output_gain_db": 0.0})
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(p)
+    return np.concatenate([chain.process_block(x[i : i + block]).copy() for i in range(0, len(x) - block + 1, block)])
+
+
+@pytest.mark.parametrize("block", [128, 256, 512])
+@pytest.mark.parametrize("name", ["Deep Shadow (Omen)", "Female Natural (Clear)", "Female Cute (Airy)"])
+def test_an_s_comes_out_as_it_went_in_without_a_crackle_under_it(name, block):
+    """The band the restore mixes in was read at another delay in every block, a cut in it 94 to 375 times a second: an
+    "s" of 5.5-9 kHz came out with energy at 0.2-3.5 kHz only 30-38 dB below it, a faint crackle, and was not alike."""
+    band = lambda lo, hi, order=8: signal.butter(order, [lo / 24000, hi / 24000], "bandpass", output="sos")  # noqa: E731
+    s = signal.sosfilt(band(5500, 9000), np.random.default_rng(0).standard_normal(2 * SR)).astype(np.float32)
+    s *= 0.05 / np.sqrt(np.mean(s**2))
+    y = chain_output(s, name, block)[SR // 2 :]
+    power = np.abs(np.fft.rfft(y * np.hanning(len(y)))) ** 2
+    freq = np.fft.rfftfreq(len(y), 1 / SR)
+    assert 10 * np.log10(power[(freq > 200) & (freq < 3500)].sum() / power.sum()) < -50
+    said, heard = s[SR // 2 : SR // 2 + 9600], signal.sosfiltfilt(band(5500, 9000, 4), y)[: 9600 + 2400]
+    alike = np.correlate(heard, said, "valid")
+    at = int(np.argmax(np.abs(alike)))
+    likeness = abs(alike[at]) / np.linalg.norm(said) / np.linalg.norm(heard[at : at + len(said)])
+    assert likeness > 0.4, likeness  # (0.1 before)
+
+
+@pytest.mark.parametrize("name", ["Deep Shadow (Omen)", "Female Natural (Clear)", "Female Cute (Airy)", "Female Husky (Low)"])
+def test_the_restored_consonant_and_the_shifted_one_are_heard_as_one(name):
+    """The restore of a burst was over by the time the shifter played it, 20 ms later: it never got its crisp edge back.
+    Now it does, in step with the shifted burst."""
+    likeness, twice = [], 0
+    for seed in range(24):
+        x, at, n = word_with_a_burst(seed)
+        y = signal.sosfilt(HIGH, chain_output(x, name))[at : at + n + 2400]
+        said = signal.sosfilt(HIGH, x)[at : at + n]
+        alike = np.correlate(y, said, "valid")
+        k = int(np.argmax(np.abs(alike)))
+        likeness.append(abs(alike[k]) / np.linalg.norm(said) / np.linalg.norm(y[k : k + n]))
+        level = np.convolve(y**2, np.ones(96), "same")
+        peak = int(np.argmax(level))
+        first = level[peak]
+        level[max(0, peak - 260) : peak + 260] = 0
+        twice += level.max() > 0.25 * first
+    assert np.mean(likeness) > (0.33 if "Omen" in name else 0.42) and twice <= 1, (np.mean(likeness), twice)  # (0.13 to 0.34 before)
+
+
+def test_the_restore_follows_a_switch_to_a_voice_without_pitch():
+    """In the middle of an "s", from a pitched preset (the voice 20 ms late) to Radio's pitch 0 (not late at all) and
+    back: the restored band changes over in fades, never with a cut."""
+    noise = np.random.default_rng(0).standard_normal(SR)
+    s = (0.03 * signal.sosfilt(signal.butter(8, [5500 / 24000, 9000 / 24000], "bandpass", output="sos"), noise)).astype(np.float32)
+    chain, out = eng.RealTimeDSPChain(SR), []
+    params = {**asdict(eng.TACTICAL_PRESETS["Female Natural (Clear)"]), "formant_semitones": 0.0, "output_gain_db": 0.0}
+    for i in range(0, SR - 255, 256):
+        params["pitch_semitones"] = 0.0 if 60 <= i // 256 < 120 else 5.5
+        chain.update_parameters(eng.VoiceParameters(**params))
+        out.append(chain.process_block(s[i : i + 256]).copy())
+        assert (chain._restore_delay == 0) == (61 <= i // 256 < 121) or i // 256 in (0, 60, 120)
+    under = signal.sosfilt(signal.butter(8, [200 / 24000, 3500 / 24000], "bandpass", output="sos"), np.concatenate(out))
+    blocks = np.sqrt(np.mean(under[: len(under) // 256 * 256].reshape(-1, 256) ** 2, axis=1))
+    assert max(blocks[58:64].max(), blocks[118:124].max()) < 0.12 * np.sqrt(np.mean(s**2))

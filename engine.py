@@ -781,6 +781,16 @@ class CubicPeriodLockedPitchShifter:
                 found = at
         return found
 
+    def delay_at_the_next_attack(self, semitones: float, n: int) -> float:
+        """How late the voice will be when the next attack is played (the delay moves with every sample), or, with none
+        waiting, how late it was in the middle of the last ``n`` samples."""
+        ratio = 2.0 ** (semitones / 12.0)
+        delay = self.delay_b if self.xfade_pos < self.XFADE_LEN else self.delay_a
+        head = self._written - delay
+        attack = self._attack_between(head - n * ratio, self._written)
+        ahead = -0.5 * n if attack is None else (attack - head) / ratio
+        return delay + (1.0 - ratio) * ahead
+
     def _burst_needs_delay(self, head: float, rate: float, ahead: float) -> bool:
         """Pitch up, a splice goes back over what was just played, and a burst among it was heard twice ("t-t", one word
         in five with Pitch Clean). Is one waiting ahead of the head for which the delay left is too short to get well past
@@ -2895,6 +2905,13 @@ class RealTimeDSPChain:
         self._hf_hist = np.zeros(self.HF_HISTORY, dtype=np.float32)
         self._hf_hist_pos: int = 0
         self._hf_aligned = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        # How much of the band to restore, sample by sample at the same positions, and how late both are read
+        self._restore_hist = np.zeros(self.HF_HISTORY, dtype=np.float32)
+        self._restore_ramp = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._restore_rise = np.minimum(self._gate_attack_len, np.arange(1, MAX_BLOCK_SIZE + 1)).astype(np.float32)
+        self._restore_delay: int = 0
+        self._restore_quiet: int = self.HF_HISTORY  # samples recorded since the last one to restore
+        self._restore_fade_in = False
         self._scratch_a = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_b = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._time_steps = np.arange(MAX_BLOCK_SIZE, dtype=np.float32) / float(sample_rate)
@@ -3000,24 +3017,84 @@ class RealTimeDSPChain:
         """Designs and keeps the filters these parameters need without applying them."""
         self._compile_snapshot(params, pin=True)
 
-    def _blend_ramped(
-        self, x: np.ndarray, src: np.ndarray, prev: float, new: float, duck: float, x_band: np.ndarray,
-        scratch_a: np.ndarray, scratch_b: np.ndarray,
-    ) -> None:
-        """In place: x = x - duck * b * x_band + src * b, with b ramping linearly from ``prev`` to ``new`` over the
-        block (ends exactly at ``new``): ``src`` crossfaded in over ``x_band``, the same band of x, and the rest of x
-        left alone. No allocation; skipped while both amounts are negligible."""
-        if prev <= 0.01 and new <= 0.01:
-            return
-        n = len(x)
-        b = scratch_b
-        np.multiply(self._ramp_steps[:n], (new - prev) / n, out=b)
-        np.add(b, prev, out=b)
-        np.multiply(src, b, out=scratch_a)
-        np.add(x, scratch_a, out=x)
+    @staticmethod
+    def _blend_band(x: np.ndarray, src: np.ndarray, b: np.ndarray, duck: float, x_band: np.ndarray, scratch: np.ndarray) -> None:
+        """In place: x = x - duck * b * x_band + src * b: ``src`` crossfaded in over ``x_band``, the same band of x, by
+        the amounts ``b`` (used up), and the rest of x left alone. No allocation."""
+        np.multiply(src, b, out=scratch)
+        np.add(x, scratch, out=x)
         np.multiply(b, -duck, out=b)
         np.multiply(b, x_band, out=b)
         np.add(x, b, out=x)
+
+    def _note_restore(self, amount: float, n: int) -> None:
+        """Records how much of the consonant band just recorded is to be restored: up from the last block's amount within
+        1 ms (the edge of a burst), down across the block."""
+        prev, ramp = self._prev_restore, self._restore_ramp[:n]
+        if amount > 0.01 or prev > 0.01:
+            self._restore_quiet = 0
+        else:
+            self._restore_quiet = min(self._restore_quiet + n, self.HF_HISTORY)
+            amount = prev = 0.0
+        if amount > prev:
+            np.multiply(self._restore_rise[:n], (amount - prev) / float(self._restore_rise[n - 1]), out=ramp)
+        else:
+            np.multiply(self._ramp_steps[:n], (amount - prev) / n, out=ramp)
+        np.add(ramp, prev, out=ramp)
+        self._history_append(self._restore_hist, (self._hf_hist_pos - n) & (self.HF_HISTORY - 1), ramp)
+        self._prev_restore = amount
+
+    def _restore_consonants(self, x: np.ndarray, x_band: np.ndarray, semitones: float, scratch: np.ndarray) -> None:
+        """Mixes the recorded band, by the recorded amounts, into the pitched voice, as late as the shifter plays it.
+
+        Both are read at one delay, which stays put for as long as there is something to restore. The band used to be
+        read at each block's own delay (it moves by 55-150 samples per block, and by hundreds at a splice): a cut in it
+        at every block edge, a faint crackle below 3.5 kHz under every "s". And the amount was the one of the block
+        coming in, not of the one coming out ~20 ms later: by the time a burst was played its restore was over."""
+        n = len(x)
+        shifter = self.human_shifter
+        if abs(semitones) >= 0.05:
+            late = max(int(shifter.delay_at_the_next_attack(semitones, n)), 1)
+        else:
+            late = 0  # nothing shifted: the voice is not delayed
+        if self._restore_quiet >= max(late, self._restore_delay) + n:  # nothing to restore, whichever delay is used
+            self._restore_delay = late
+            self._restore_fade_in = False
+            return
+        amounts = self._restore_ramp[:n]
+        self._history_read(self._restore_hist, self._hf_hist_pos - n - self._restore_delay, amounts)
+        if late != self._restore_delay:
+            if float(amounts.max()) <= 0.01:  # between two consonants: follow the shifter
+                self._restore_delay = late
+                self._history_read(self._restore_hist, self._hf_hist_pos - n - late, amounts)
+                self._restore_fade_in = self._restore_fade_in or float(amounts[0]) > 0.01
+            elif (late == 0) != (self._restore_delay == 0):  # to or from a voice without pitch: over this block and the next
+                np.multiply(self._ramp_steps[:n], -1.0 / n, out=scratch)
+                np.add(scratch, 1.0, out=scratch)
+                np.multiply(amounts, scratch, out=amounts)
+        band = self._hf_aligned[:n]
+        self._history_read(self._hf_hist, self._hf_hist_pos - n - self._restore_delay, band)
+        if self._restore_fade_in:
+            np.multiply(self._ramp_steps[:n], 1.0 / n, out=scratch)
+            np.multiply(amounts, scratch, out=amounts)
+            self._restore_fade_in = False
+        if (late == 0) != (self._restore_delay == 0):
+            self._restore_delay = late
+            self._restore_fade_in = True
+        self._blend_band(x, band, amounts, 0.55, x_band, scratch)
+
+    @staticmethod
+    def _history_read(hist: np.ndarray, start: int, out: np.ndarray) -> None:
+        """Copies ``len(out)`` samples from position ``start`` (any integer) of a power-of-two history ring."""
+        n, h = len(out), len(hist)
+        start &= h - 1
+        stop = start + n
+        if stop <= h:
+            np.copyto(out, hist[start:stop])
+        else:
+            first = h - start
+            out[:first] = hist[start:]
+            out[first:] = hist[: stop - h]
 
     @staticmethod
     def _history_append(hist: np.ndarray, pos: int, x: np.ndarray) -> int:
@@ -3189,7 +3266,8 @@ class RealTimeDSPChain:
             self.human_shifter.record(x)  # (record, not process: a shift fading out must not reach the AI's input)
             self.formant_engine.record(x)
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
-            self._prev_restore = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
+            self._prev_restore = 0.0
+            self._note_restore(0.0, n)  # nothing is restored on this path
             self.duck_zi.fill(0.0)
             nxt = self._next_streamer
             if nxt is not None:
@@ -3243,19 +3321,7 @@ class RealTimeDSPChain:
             # mistuned edge on every syllable. Full restore from 15% high band (a /p/, /k/ or /t/ burst), none below 5%.
             plosive_blend = min(onset_crest * 0.45, 0.40) * min(max((sib_ratio - 0.05) * 10.0, 0.0), 1.0)
             restore = max(sibilant_blend, plosive_blend)
-            # The restore is read from the consonant band's history as late as the shifter's voice (its head delay at
-            # the block start, 10-38 ms), so the crisp edge lands on the consonant instead of before it: undelayed, every
-            # "s" and "t" arrived as a flam, a dry copy ahead of the shifted one
-            delay = int(self.human_shifter.delay_a) if abs(p.pitch_semitones) >= 0.05 else 0
-            hf_src = self._hf_aligned[:n]
-            start = (self._hf_hist_pos - n - delay) & (self.HF_HISTORY - 1)
-            stop = start + n
-            if stop <= self.HF_HISTORY:
-                np.copyto(hf_src, self._hf_hist[start:stop])
-            else:
-                first = self.HF_HISTORY - start
-                hf_src[:first] = self._hf_hist[start:]
-                hf_src[first:] = self._hf_hist[: stop - self.HF_HISTORY]
+            self._note_restore(restore, n)  # (applied when the shifter plays these samples, see _restore_consonants)
 
             # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter
             # Called even at 0 semitones (it then only records the input): a delay line left unfed while a pitch-0
@@ -3265,8 +3331,7 @@ class RealTimeDSPChain:
             # 4b. Minimum-Phase Cepstral Formant, Piriform Anchor & Glottal OQ Engine
             self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)  # same: keeps its window current
 
-            # Restore crisp natural sibilants and plosive attacks (ramped from the previous block's amount: a blend that
-            # jumps at the block edge is a gain step, a click). Only the band above 4.2 kHz is restored, for onsets
+            # Restore crisp natural sibilants and plosive attacks. Only the band above 4.2 kHz is restored, for onsets
             # too: the onset guard used to crossfade up to 40% of the whole unshifted input in at every syllable start
             # (14% of speech blocks, measured), so the player's real voice, at its real pitch, was heard as a ghost
             # under each word's attack. Above 4.2 kHz there is the consonant's crispness but little of the voice.
@@ -3276,8 +3341,7 @@ class RealTimeDSPChain:
             x_band = self._duck_2d[:, :n]
             np.copyto(x_band[0], x)
             _sosfilt(self.sib_sos, x_band, self.duck_zi)  # (every block, so its state is current when a restore starts)
-            self._blend_ramped(x, hf_src, self._prev_restore, restore, 0.55, x_band[0], scratch_a, scratch_b)
-            self._prev_restore = restore
+            self._restore_consonants(x, x_band[0], p.pitch_semitones, scratch_a)
 
             # 4c. Phase-Continuous Ring Modulator (In-place algebraic blend)
             # (the mix ramps from the last block's amount, so switching to or from a ring-mod preset fades the
