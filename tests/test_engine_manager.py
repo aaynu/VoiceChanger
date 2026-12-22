@@ -1015,6 +1015,41 @@ def test_hotkeys_can_swap_combinations(listener):
     assert lst._user32.mine[101] == b and lst._user32.mine[102] == a
 
 
+def test_hotkeys_also_work_walking_and_crouched(listener):
+    """Windows reports only the exact combination: with Shift held to walk, Ctrl+Alt+F10 did nothing and the mic stayed
+    open. Every combination is registered with the held key too, under an id that never leaves the listener."""
+    lst, results = listener
+    pressed = []
+    lst.callback_fn = pressed.append
+    CTRL, ALT, SHIFT = lst.MOD_CONTROL, lst.MOD_ALT, lst.MOD_SHIFT
+    f5, f10, m, num0 = 0x74, 0x79, ord("M"), 0x60
+    user32 = lst._user32
+    press = lambda combo: [lst._pressed(i) for i, c in user32.mine.items() if c == combo]  # noqa: E731
+    lst.apply({101: (0, f5), 102: (SHIFT, f5), 103: (CTRL, m), 104: (0, num0), 105: None, 106: (CTRL | ALT, f10),
+               107: (CTRL | ALT, m)})
+    user32.taken.add((CTRL | SHIFT, f5))  # another program's: it keeps it, and nothing is reported
+    lst._run_commands()
+    assert results[-1]["registered"] == {i: True for i in (101, 102, 103, 104, 106, 107)} and results[-1]["errors"] == {}
+    for combo, action in (((0, f5), 101), ((CTRL, f5), 101), ((SHIFT, f5), 102), ((CTRL | ALT | SHIFT, f10), 106),
+                          ((CTRL | ALT | SHIFT, m), 107), ((CTRL, num0), 104)):
+        pressed.clear()
+        press(combo)
+        assert pressed == [action], combo
+    assert (CTRL | SHIFT, m) not in user32.mine.values()  # Ctrl+Shift+M is Discord's mute
+    assert (SHIFT, num0) not in user32.mine.values() and all(mods & ~7 == 0 for mods, _vk in user32.mine.values())
+    lst.suspend()  # while a new combination is picked, every key reaches the window
+    lst._run_commands()
+    assert user32.mine == {}
+    lst.resume()
+    lst.apply({102: (CTRL | ALT | SHIFT, f10), 101: None})  # an action's own combination comes before a held one
+    lst._run_commands()
+    assert user32.mine[102] == (CTRL | ALT | SHIFT, f10) and results[-1]["reverted"] == []
+    pressed.clear()
+    press((CTRL | ALT | SHIFT, f10))
+    press((SHIFT, f5))
+    assert pressed == [102]
+
+
 def test_hotkey_commands_run_on_the_listener_thread(listener):
     lst, results = listener
     lst._sync()

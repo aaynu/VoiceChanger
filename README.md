@@ -107,7 +107,7 @@ Then on the **Live** page:
 
 ## Global In-Game Hotkeys
 
-All hotkeys work in fullscreen VALORANT with zero hook injection:
+All hotkeys work in fullscreen VALORANT with zero hook injection, also while you walk with `Shift` held:
 
 | Default hotkey | Action / Preset |
 | :--- | :--- |

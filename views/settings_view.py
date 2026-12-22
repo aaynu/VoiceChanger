@@ -95,6 +95,7 @@ class SettingsView(PageBase):
                 "Keyboard only. V-COMMS takes a combination over from every program, the game included, while it runs. "
                 "Letters, digits, Space and the arrow, Insert, Delete, Home, End and Page keys need Ctrl, Alt or Shift; "
                 "F1 to F11, F13 to F24 and the numpad (with Num Lock on) can stand alone. F12 is reserved by Windows. "
+                "F keys and Ctrl + Alt combinations also work while you hold Shift to walk. "
                 "Esc cancels a change, Backspace or Delete clears a hotkey."
             )
         )

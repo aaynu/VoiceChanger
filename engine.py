@@ -4415,6 +4415,9 @@ class Win32HotkeyListener(threading.Thread):
     (emit a Qt signal from it): ``{"token", "kind", "suspended", "table", "registered", "errors", "reverted", "error"}``.
     A change Windows refuses (another program owns the combination) is put back to the previous combination, and its
     id is listed in ``reverted``. ``registered`` maps each bound hotkey id to whether Windows accepts it right now.
+
+    Every combination is also registered with the keys a player holds while moving (see ``hotkeys.held_variants``),
+    under ids of their own that ``callback_fn`` never sees.
     """
 
     WM_HOTKEY = 0x0312
@@ -4433,6 +4436,7 @@ class Win32HotkeyListener(threading.Thread):
     HK_BYPASS   = 105  # Ctrl + Alt + F9
     HK_MUTE     = 106  # Ctrl + Alt + F10
     HK_AI_VOICE = 107  # not set by default
+    HELD_ID = 1000     # the first combination of an action with Shift or Ctrl held is its id + 1000, the next + 2000 ...
 
     @staticmethod
     def default_table() -> Dict[int, Optional[Tuple[int, int]]]:
@@ -4452,6 +4456,7 @@ class Win32HotkeyListener(threading.Thread):
             bindings if bindings is not None else self.default_table()
         )
         self._active: Dict[int, Tuple[int, int]] = {}    # what Windows currently has registered for this thread
+        self._held: List[int] = []                       # ... and the ids registered for the same with Shift or Ctrl held
         self._suspended = False
         self._commands: "queue.SimpleQueue[tuple]" = queue.SimpleQueue()
         self._owner: Optional[int] = None
@@ -4504,6 +4509,7 @@ class Win32HotkeyListener(threading.Thread):
         unregistered before anything new is registered, so two actions can swap combinations. Returns the Win32 error
         for every combination Windows refused."""
         refused: Dict[int, int] = {}
+        self._drop_held()  # an action may be about to get a combination that one of these has
         for hk_id in list(self._active):
             if self._suspended or self._active[hk_id] != self._wanted.get(hk_id):
                 self._unregister(hk_id)
@@ -4514,6 +4520,27 @@ class Win32HotkeyListener(threading.Thread):
                     if error:
                         refused[hk_id] = error
         return refused
+
+    def _drop_held(self) -> None:
+        for held_id in self._held:
+            self._user32.UnregisterHotKey(None, held_id)
+        self._held.clear()
+
+    def _add_held(self) -> None:
+        """Walking (Shift) or crouched (Ctrl), a hotkey did nothing: Windows only reports the exact combination. So each
+        is registered with those held too, unless another action uses that combination; one that another program has
+        stays with it, and nobody needs to know."""
+        if self._suspended:
+            return
+        taken = {combo for combo in self._wanted.values() if combo is not None}
+        for hk_id, combo in list(self._active.items()):
+            for k, variant in enumerate(hk.held_variants(combo), start=1):
+                if variant in taken:
+                    continue
+                held_id = hk_id + k * self.HELD_ID
+                if self._user32.RegisterHotKey(None, held_id, variant[0] | self.MOD_NOREPEAT, variant[1]):
+                    self._held.append(held_id)
+                    taken.add(variant)
 
     def _apply(self, table, resume: bool) -> Tuple[Dict[int, int], List[int]]:
         previous = dict(self._wanted)
@@ -4574,10 +4601,17 @@ class Win32HotkeyListener(threading.Thread):
                 else:  # resume
                     self._suspended = False
                     refused, reverted = self._sync(), []
+                self._add_held()
             except Exception as exc:  # a bug here must not end the message pump: the hotkeys would just stop working
                 refused, reverted = {}, []
                 self.last_error = f"{type(exc).__name__}: {exc}"
             self._publish(token, kind, refused, reverted)
+
+    def _pressed(self, registered_id: int) -> None:
+        try:
+            self.callback_fn(registered_id % self.HELD_ID)
+        except Exception:
+            pass
 
     def run(self) -> None:
         if sys.platform != "win32":
@@ -4607,6 +4641,7 @@ class Win32HotkeyListener(threading.Thread):
         self.thread_id = int(kernel32.GetCurrentThreadId())
 
         refused = self._sync()
+        self._add_held()
         self._publish(None, "startup", refused, [])
         self.ready.set()
         self._run_commands()  # anything queued before the pump existed
@@ -4616,15 +4651,13 @@ class Win32HotkeyListener(threading.Thread):
             if status == 0 or status == -1:
                 break
             if msg.message == self.WM_HOTKEY:
-                try:
-                    self.callback_fn(int(msg.wParam))
-                except Exception:
-                    pass
+                self._pressed(int(msg.wParam))
             elif msg.message == self.WM_COMMANDS:
                 self._run_commands()
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
+        self._drop_held()
         for hk_id in list(self._active):
             self._unregister(hk_id)
 
