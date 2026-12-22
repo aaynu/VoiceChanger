@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import random
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -1287,6 +1288,97 @@ def test_switching_the_ai_voice_on_keeps_the_preset_voice_while_the_model_loads(
     bridge.call("set_flag", "enable_onnx", True)
     bridge.wait("flags_changed", where=lambda f: f["enable_onnx"] is True)
     assert seen == [False] and bridge.obj.config.enable_onnx and streamer.active
+
+
+class SlowModels:
+    """AI voice models that load only once ``go`` is set, as from a slow disk; ``paths``: the ones asked for."""
+
+    def __init__(self, monkeypatch):
+        self.go = threading.Event()
+        self.paths = []
+        load = eng.ONNXVoiceStreamer.load_model
+
+        def slow(streamer, path):
+            self.paths.append(path)
+            assert self.go.wait(20.0)
+            return load(streamer, path)
+
+        monkeypatch.setattr(eng.ONNXVoiceStreamer, "load_model", slow)
+
+
+@pytest.fixture
+def slow_models(monkeypatch):
+    models = SlowModels(monkeypatch)
+    yield models
+    models.go.set()
+
+
+def test_the_mute_hotkey_works_while_an_ai_voice_model_loads(bridge, onnx_models, slow_models):
+    """The model loaded on the bridge's own thread: for those seconds every hotkey waited, so a player who pressed the
+    mute key while the AI voice was coming on went on being heard until it had loaded."""
+    listener = eng.Win32HotkeyListener
+    model = str(onnx_models["direct"])
+    bridge.call("load_onnx_model", model)
+    bridge.wait("onnx_changed", where=lambda v: v["loading"] == model)
+    flags = bridge.wait("flags_changed", where=lambda f: f["ai_loading"])
+    assert flags["enable_onnx"] is False  # the preset voice goes on; the page shows the switch on already
+    for n in range(ITERATIONS):
+        muted = n % 2 == 0
+        bridge.obj._hotkey_pressed.emit(listener.HK_MUTE)
+        assert pump(lambda: bridge.obj.config.mic_muted is muted, timeout=1.0), "the mute hotkey waited for the model"
+    assert not bridge.obj.config.enable_onnx and slow_models.paths == [model]
+    slow_models.go.set()
+    state = bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    assert state["loading"] == "" and state["path"] == model
+    assert bridge.last("flags_changed")["enable_onnx"] and not bridge.last("flags_changed")["ai_loading"]
+
+
+@pytest.mark.parametrize("how", ["switch", "ai hotkey", "preset hotkey"])
+def test_the_ai_voice_switched_off_while_its_model_loads_stays_off(bridge, onnx_models, slow_models, how):
+    listener = eng.Win32HotkeyListener
+    bridge.obj.config.onnx_model_path = str(onnx_models["direct"])
+    bridge.call("set_flag", "enable_onnx", True)
+    bridge.wait("flags_changed", where=lambda f: f["ai_loading"])
+    if how == "switch":
+        bridge.call("set_flag", "enable_onnx", False)
+    else:
+        bridge.obj._hotkey_pressed.emit(listener.HK_AI_VOICE if how == "ai hotkey" else listener.HK_PRESET_3)
+    assert pump(lambda: not bridge.last("flags_changed")["ai_loading"], timeout=1.0)
+    slow_models.go.set()
+    assert pump(lambda: bridge.obj._ai_load is None)
+    pump(timeout=0.05)
+    assert not bridge.obj.config.enable_onnx and bridge.last("flags_changed")["enable_onnx"] is False
+    if how == "preset hotkey":
+        assert bridge.obj.config.active_preset == list(eng.TACTICAL_PRESETS)[2]
+    bridge.call("set_flag", "enable_onnx", True)  # the model is ready: on at once
+    assert pump(lambda: bridge.obj.config.enable_onnx, timeout=1.0) and len(slow_models.paths) == 1
+
+
+def test_of_several_models_picked_during_a_load_only_the_last_one_loads(bridge, onnx_models, slow_models):
+    first, second, third = (str(onnx_models[k]) for k in ("direct", "rvc_webui", "rvc_okada"))
+    for path in (first, first, second, third):
+        bridge.call("load_onnx_model", path)
+    assert pump(lambda: bridge.obj._ai_load_next is not None and bridge.obj._ai_load_next.path == third)
+    slow_models.go.set()
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"] and v["path"] == third)
+    assert slow_models.paths == [first, third] and bridge.obj._ai_load is None
+    assert bridge.obj.engine.dsp.onnx_streamer.loaded_path == third and bridge.notes("error") == []
+
+
+def test_start_waits_for_a_model_that_is_still_loading(bridge, onnx_models, slow_models):
+    """Start makes a new DSP chain: without waiting, the model went on loading into the old one and was lost."""
+    model = str(onnx_models["direct"])
+    bridge.call("load_onnx_model", model)
+    bridge.wait("onnx_changed", where=lambda v: v["loading"] == model)
+    bridge.call("toggle_engine")
+    pump(timeout=0.1)
+    slow_models.go.set()
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    assert streamer.active and streamer.loaded_path == model and bridge.obj.config.enable_onnx
+    assert slow_models.paths == [model]
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
 
 
 def test_switching_the_ai_voice_on_offers_the_hubert_download(bridge, onnx_models):

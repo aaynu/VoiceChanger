@@ -25,7 +25,7 @@ import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal, pyqtSlot
 
@@ -151,6 +151,17 @@ def _summary(p: eng.VoiceParameters) -> str:
     return ", ".join(bits[:3]) or "Plain voice, no effects."
 
 
+class _AiLoad:
+    """One AI voice model loading on a thread of its own (EngineBridge._start_ai_load)."""
+
+    def __init__(self, path: str, done: Callable[["_AiLoad", bool, str], None]):
+        self.path = path
+        self.done = done        # called on the bridge thread with the result
+        self.wanted = True      # the player still wants the AI voice on when it is ready
+        self.result = (False, "")
+        self.thread: Optional[threading.Thread] = None
+
+
 class EngineBridge(QObject):
     # ---- bridge -> UI --------------------------------------------------------------------------------------
     ready = pyqtSignal()                  # initial state has been published
@@ -178,6 +189,7 @@ class EngineBridge(QObject):
     _hotkey_result = pyqtSignal(object)   # the listener thread's answer to apply / suspend / resume
     _path_test_done = pyqtSignal(object)
     _report_done = pyqtSignal(object)
+    _ai_loaded = pyqtSignal(object)       # an _AiLoad whose thread has finished
     _shutdown_requested = pyqtSignal()
 
     def __init__(self) -> None:
@@ -190,6 +202,7 @@ class EngineBridge(QObject):
         self._hotkey_result.connect(self._on_hotkey_result)
         self._path_test_done.connect(self._on_path_test_done)
         self._report_done.connect(self._on_report_done)
+        self._ai_loaded.connect(self._on_ai_loaded)
         self._shutdown_requested.connect(self._shutdown)
 
         self.config: eng.AppConfig = eng.AppConfig()
@@ -206,6 +219,8 @@ class EngineBridge(QObject):
         self._audio_watchdog: Optional[QTimer] = None
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
         self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
+        self._ai_load: Optional[_AiLoad] = None  # the AI voice model being loaded
+        self._ai_load_next: Optional[_AiLoad] = None  # picked while that one was loading
         self._ai_voice_kept = False  # the AI voice was on when V-COMMS last closed (see _resume_ai_voice)
         self._recover_tries = 0
         self._recover_at = 0.0  # time.monotonic() of the next try
@@ -318,8 +333,10 @@ class EngineBridge(QObject):
         if self._hotkeys is not None:
             self._hotkeys.stop()
         if self.engine is not None:
-            self.engine.stop_engine()
+            self.engine.stop_engine(keep_ai_model=self._ai_load is not None)  # a load in progress ends with the app
         if self._settings is not None:
+            if self._ai_load is not None and self._ai_load.path == self.config.onnx_model_path:
+                self._settings.setValue(AI_VOICE_KEY, self._ai_load.wanted)  # quit while it was coming on: on next time
             self._settings.sync()
         QThread.currentThread().quit()
 
@@ -559,6 +576,7 @@ class EngineBridge(QObject):
             "mic_muted": cfg.mic_muted,
             "hear_myself": cfg.hear_myself,
             "enable_onnx": cfg.enable_onnx,
+            "ai_loading": self._ai_wanted() and not cfg.enable_onnx,  # its switch stays on while the model loads
             "monitor_volume": cfg.monitor_volume,
             "lite_mode": cfg.lite_mode,
             "stability_buffer": cfg.stability_buffer,
@@ -622,6 +640,8 @@ class EngineBridge(QObject):
             "enabled": cfg.enable_onnx,
             "path": cfg.onnx_model_path,
             "message": message,
+            "loading": self._ai_load.path if self._ai_load is not None else "",
+            "switching_on": self._ai_wanted() and not cfg.enable_onnx,
         }
 
     def _publish_everything(self) -> None:
@@ -695,6 +715,7 @@ class EngineBridge(QObject):
                 in_idx, out_idx = self._selected["input"], self._selected["output"]
                 if in_idx is not None and out_idx is not None:
                     self._sync_device_names()
+                    self._finish_ai_load()
                     ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
                     # the restart opens the streams with the buffer size picked since the last start: show that one
                     # (the Live page kept the old size and delay), and check Hear Myself like Start does (moving the
@@ -739,7 +760,8 @@ class EngineBridge(QObject):
             return
         self._recovering = False  # a Start by hand: no start of its own after it
         if self.engine.is_running:
-            self.engine.stop_engine()
+            # a model still loading is left to finish (nothing else may touch its streamer): the next Start has it ready
+            self.engine.stop_engine(keep_ai_model=self._ai_load is not None)
             self._remember_engine(False)
             applog.get_logger().info("Audio engine stopped")
             self.engine_state_changed.emit(self._engine_payload())
@@ -752,6 +774,7 @@ class EngineBridge(QObject):
 
         self._sync_device_names()
         self.engine_state_changed.emit({**self._engine_payload(), "state": "starting", "text": "Starting…"})
+        self._finish_ai_load()
         ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
         self._running_block_size = self.config.block_size  # the buffer size only changes at the next start
         self.engine_state_changed.emit(self._engine_payload())
@@ -818,6 +841,7 @@ class EngineBridge(QObject):
         self._sync_device_names()
         self._remember_engine(False)  # as at launch: a start that takes the process down is not tried at every launch
         self._settings.sync()
+        self._finish_ai_load()
         ok = engine.start_engine(self._selected["input"], self._selected["output"], self._selected["monitor"])
         self._remember_engine(True)  # running, or still meant to: the next launch starts it (or waits) again
         self._running_block_size = cfg.block_size
@@ -963,7 +987,14 @@ class EngineBridge(QObject):
     def set_flag(self, name: str, value: bool) -> None:
         if name not in FLAG_NAMES:
             return
-        if name == "enable_onnx" and value and self.engine and self.engine.dsp and not self.engine.dsp.onnx_streamer.active:
+        if name == "enable_onnx" and self._ai_load is not None:
+            self._ai_load.wanted = bool(value)  # switched while a model loads: applies once it has loaded
+            if self._ai_load_next is not None:
+                self._ai_load_next.wanted = bool(value)
+            if value and not self.engine.dsp.onnx_streamer.active:
+                self.flags_changed.emit(self._flags_payload())
+                return
+        elif name == "enable_onnx" and value and self.engine and self.engine.dsp and not self.engine.dsp.onnx_streamer.active:
             # Load first, switch after: the flag stays off while the model loads, so the preset voice keeps going.
             # Switching first muted the player for the whole load (seconds: HuBERT alone is ~360 MB), because the AI
             # voice without a model is silence.
@@ -973,16 +1004,8 @@ class EngineBridge(QObject):
                 self.flags_changed.emit(self._flags_payload())
                 self.onnx_changed.emit(self._onnx_payload("No model selected."))
                 return
-            ok, msg = self.engine.dsp.onnx_streamer.load_model(self.config.onnx_model_path)
-            if not ok:
-                self.config.enable_onnx = False
-                if msg.startswith("NEED_HUBERT"):  # same as picking the model: offer the download
-                    self.hubert_download_requested.emit(self.config.onnx_model_path)
-                else:
-                    self._notify("error", "Model Load Failed", msg)
-                self.flags_changed.emit(self._flags_payload())
-                self.onnx_changed.emit(self._onnx_payload(msg))
-                return
+            self._start_ai_load(self.config.onnx_model_path, self._switch_ai_voice_on)
+            return
         setattr(self.config, name, bool(value))
         self._remember(name)  # (the ones kept between runs: see REMEMBERED)
         if name == "lite_mode":
@@ -1012,6 +1035,71 @@ class EngineBridge(QObject):
                     QTimer.singleShot(MONITOR_FADE_OUT_MS, self._stop_monitor_if_off)
         elif name == "stability_buffer" and self.engine and self.engine.is_running:
             self._notify("info", "Applies at the next start", "Restart the audio engine to use the new buffer.")
+
+    def _ai_wanted(self) -> bool:
+        """The AI voice is on, or comes on by itself once its model has loaded."""
+        return self.config.enable_onnx or (self._ai_load is not None and self._ai_load.wanted)
+
+    def _start_ai_load(self, path: str, done: Callable[[_AiLoad, bool, str], None]) -> None:
+        """
+        Loads an AI voice model on a thread of its own; ``done`` gets the result on this one. It used to load right
+        here: for those seconds (3 on a fast PC, more on a slow disk) every hotkey waited in this thread's queue, so a
+        player who pressed the mute key while the AI voice was coming on stayed live until it had loaded. Picked while
+        another one loads, the model waits its turn; of several picked meanwhile only the last one loads.
+        """
+        job = _AiLoad(path, done)
+        if self._ai_load is not None:
+            if path == self._ai_load.path:  # it is the one being loaded: no need to load it twice
+                self._ai_load.done, self._ai_load.wanted, job = done, True, None
+            self._ai_load_next = job
+            self.flags_changed.emit(self._flags_payload())
+            return
+        self._ai_load = job
+        engine = self.engine
+
+        def load() -> None:
+            try:
+                job.result = engine.load_ai_model(path)
+            except Exception as exc:  # the result must arrive whatever happens: the switch waits for it
+                job.result = (False, f"{type(exc).__name__}: {exc}")
+            self._ai_loaded.emit(job)
+
+        job.thread = threading.Thread(target=load, daemon=True, name="vcomms-ai-loader")
+        job.thread.start()
+        self.flags_changed.emit(self._flags_payload())
+        self.onnx_changed.emit(self._onnx_payload())
+
+    @pyqtSlot(object)
+    def _on_ai_loaded(self, job: _AiLoad) -> None:
+        if job is not self._ai_load:  # _finish_ai_load has already dealt with it
+            return
+        job.thread.join()
+        self._ai_load = None
+        job.done(job, *job.result)
+        following, self._ai_load_next = self._ai_load_next, None
+        if following is not None:
+            self._start_ai_load(following.path, following.done)
+            self._ai_load.wanted = following.wanted
+
+    def _finish_ai_load(self) -> None:
+        """Waits for a model that is still loading. Before starting the engine: a start makes a new DSP chain, and takes
+        over the loaded model of the old one."""
+        while self._ai_load is not None:
+            self._ai_load.thread.join()
+            self._on_ai_loaded(self._ai_load)
+
+    def _switch_ai_voice_on(self, job: _AiLoad, ok: bool, message: str) -> None:
+        """The AI voice's switch, once its model has loaded."""
+        if ok:
+            self.set_flag("enable_onnx", job.wanted)  # switched off again (or a preset picked) meanwhile: stays off
+            return
+        self.config.enable_onnx = False
+        if message.startswith("NEED_HUBERT"):  # same as picking the model: offer the download
+            self.hubert_download_requested.emit(self.config.onnx_model_path)
+        else:
+            self._notify("error", "Model Load Failed", message)
+        self.flags_changed.emit(self._flags_payload())
+        self.onnx_changed.emit(self._onnx_payload(message))
 
     @pyqtSlot()
     def _stop_monitor_if_off(self) -> None:
@@ -1177,6 +1265,8 @@ class EngineBridge(QObject):
         if self._path_test_running:
             self._notify("warning", "Test in progress", "Wait for the audio path test to finish, then reset.")
             return
+        self._ai_load_next = None
+        self._finish_ai_load()  # nothing may touch the streamer while a model loads into it
         cfg = self.config
         running = bool(self.engine.is_running)
         self._pending.clear()
@@ -1235,7 +1325,7 @@ class EngineBridge(QObject):
         }.get(hk_id)
         if slot is not None:
             if slot < len(presets):
-                if self.config.enable_onnx:
+                if self._ai_wanted():
                     # The AI voice plays instead of the presets: the hotkey changed a preset nobody could hear, in a
                     # fullscreen match where the player cannot see why. It switches to that voice now (the AI model
                     # stays loaded, so its switch or hotkey brings it back at once).
@@ -1246,7 +1336,7 @@ class EngineBridge(QObject):
         elif hk_id == listener.HK_MUTE:
             self.set_flag("mic_muted", not self.config.mic_muted)
         elif hk_id == listener.HK_AI_VOICE:
-            self.set_flag("enable_onnx", not self.config.enable_onnx)  # loads the last model picked if it must
+            self.set_flag("enable_onnx", not self._ai_wanted())  # loads the last model picked if it must
 
     def _hotkeys_payload(self) -> dict:
         cfg = self.config
@@ -1483,6 +1573,9 @@ class EngineBridge(QObject):
             self._notify("error", "Couldn't load the profile", f"{Path(path).name} is not a valid V-COMMS profile.")
             return
         self._pending.clear()
+        for job in (self._ai_load, self._ai_load_next):
+            if job is not None:
+                job.wanted = self.config.enable_onnx    # a model still loading comes on only if the profile says so
         self._scan_devices()
         self._remember_all()                            # what the profile set is the player's latest choice
         self._apply_lite()
@@ -1513,6 +1606,8 @@ class EngineBridge(QObject):
         if not cfg.enable_onnx or (streamer.active and streamer.loaded_path == cfg.onnx_model_path):
             return
         if cfg.onnx_model_path:
+            if not streamer.active:
+                cfg.enable_onnx = False  # on once it has loaded: until then the preset voice goes out, not silence
             self.load_onnx_model(cfg.onnx_model_path)  # reports success, a failure, or the HuBERT download
             return
         cfg.enable_onnx = False
@@ -1525,13 +1620,16 @@ class EngineBridge(QObject):
     def load_onnx_model(self, path: str) -> None:
         if not path:
             return
-        ok, message = self.engine.load_ai_model(path)  # beside the playing one, when the AI voice is playing
+        self._start_ai_load(path, self._use_picked_model)  # beside the playing one, when the AI voice is playing
+
+    def _use_picked_model(self, job: _AiLoad, ok: bool, message: str) -> None:
+        path = job.path
         kept = not ok and self.engine.dsp.onnx_streamer.active  # it failed, and the AI voice goes on with its model
         if kept:
             message = f"{message} The current voice model keeps playing."
         else:
             self.config.onnx_model_path = path
-            self.config.enable_onnx = ok
+            self.config.enable_onnx = ok and job.wanted
             self._remember("onnx_model_path", "enable_onnx")  # offered (or on) again at the next launch, no browsing
         self.flags_changed.emit(self._flags_payload())
         self.onnx_changed.emit(self._onnx_payload(message))
