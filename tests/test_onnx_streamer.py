@@ -3,8 +3,10 @@ sessions on the synthetic models from onnx_models.py."""
 
 from __future__ import annotations
 
+import os
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -128,6 +130,34 @@ def test_f0_any_length(seed):
 
 
 # ------------------------------------------------------------------------------------------------ loading
+def test_hubert_is_found_wherever_v_comms_put_it(isolated_home, monkeypatch, tmp_path):
+    """The installer puts it in _internal\\models, which was not looked in: a copy run from source next to an installed
+    one downloaded all 360 MB again."""
+    voice = tmp_path / "voices" / "voice.onnx"
+    voice.parent.mkdir()
+    monkeypatch.setattr(eng, "__file__", str(tmp_path / "source" / "engine.py"))
+    monkeypatch.setattr(eng.sys, "executable", str(tmp_path / "python" / "python.exe"))
+    local, roaming = Path(os.environ["LOCALAPPDATA"]), Path(os.environ["APPDATA"])
+    assert eng.find_hubert(str(voice)) is None
+    folders = [  # the last ones win over the ones before
+        local / "Programs" / "V-COMMS" / "models",
+        local / "Programs" / "V-COMMS" / "_internal" / "models",
+        tmp_path / "python" / "_internal" / "models",
+        tmp_path / "source" / "models",
+        roaming / "V-COMMS" / "models",
+        voice.parent,
+    ]
+    for name in ("hubert_base.onnx", "vec-768-layer-12.onnx"):
+        for folder in folders:
+            folder.mkdir(parents=True, exist_ok=True)
+            before = eng.find_hubert(str(voice))
+            (folder / name).write_bytes(b"an error page")  # too small to be the model
+            assert eng.find_hubert(str(voice)) == before
+            with open(folder / name, "wb") as f:
+                f.truncate(10_000_001)
+            assert eng.find_hubert(str(voice)) == str(folder / name)
+
+
 def test_load_failures_are_reported(onnx_models, tmp_path):
     streamer = eng.ONNXVoiceStreamer(48000)
     assert streamer.load_model(str(tmp_path / "missing.onnx")) == (False, "Model file not found.")

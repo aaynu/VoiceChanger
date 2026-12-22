@@ -1502,7 +1502,37 @@ RVC_INPUT_KINDS = {
 }
 
 
+HUBERT_NAMES = ("vec-768-layer-12.onnx", "hubert_base.onnx")
 RVC_OUTPUT_RATES = (32000, 40000, 44100, 48000)  # what voice models are trained at
+
+
+def find_hubert(model_path: str) -> Optional[str]:
+    """The HuBERT base model on this PC, or None: next to the voice model, where V-COMMS downloads it to, next to this
+    program, or in an installed V-COMMS (its installer puts it in _internal\\models; only "models" was looked in, so
+    running from source beside an installed copy downloaded all 360 MB a second time)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    exe_dir = os.path.dirname(sys.executable)
+    installed = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "V-COMMS")
+    folders = (
+        "models",
+        os.path.dirname(os.path.abspath(model_path)),
+        os.path.join(os.environ.get("APPDATA", ""), "V-COMMS", "models"),
+        os.path.join(here, "models"),
+        os.path.join(exe_dir, "models"),
+        os.path.join(exe_dir, "_internal", "models"),
+        os.path.join(installed, "_internal", "models"),
+        os.path.join(installed, "models"),
+        "",
+    )
+    for name in HUBERT_NAMES:
+        for folder in folders:
+            path = os.path.join(folder, name)
+            try:
+                if os.path.getsize(path) > 10_000_000 and os.path.isfile(path):
+                    return os.path.abspath(path)
+            except OSError:
+                pass
+    return None
 
 
 class ONNXVoiceStreamer:
@@ -2317,28 +2347,7 @@ class ONNXVoiceStreamer:
                         f"The AI voice needs the audio engine at 48 kHz, and it is set to {self.sr} Hz. "
                         "Set \"sample_rate\" back to 48000 in the profile."
                     )
-                # Look for HuBERT ContentVec feature extractor in models/ or model directory
-                model_dir = os.path.dirname(os.path.abspath(model_path))
-                appdata_models = os.path.join(os.environ.get("APPDATA", ""), "V-COMMS", "models")
-                localapp_models = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "V-COMMS", "models")
-                script_models = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
-                exe_models = os.path.join(os.path.dirname(sys.executable), "models")
-                internal_models = os.path.join(os.path.dirname(sys.executable), "_internal", "models")
-                candidates = [
-                    os.path.join("models", "vec-768-layer-12.onnx"),
-                    os.path.join(model_dir, "vec-768-layer-12.onnx"),
-                    os.path.join(appdata_models, "vec-768-layer-12.onnx"),
-                    os.path.join(localapp_models, "vec-768-layer-12.onnx"),
-                    os.path.join(script_models, "vec-768-layer-12.onnx"),
-                    os.path.join(exe_models, "vec-768-layer-12.onnx"),
-                    os.path.join(internal_models, "vec-768-layer-12.onnx"),
-                    "vec-768-layer-12.onnx",
-                    os.path.join("models", "hubert_base.onnx"),
-                    os.path.join(model_dir, "hubert_base.onnx"),
-                    os.path.join(appdata_models, "hubert_base.onnx"),
-                    "hubert_base.onnx",
-                ]
-                hubert_path = next((c for c in candidates if os.path.isfile(c) and os.path.getsize(c) > 10_000_000), None)
+                hubert_path = find_hubert(model_path)
                 if not hubert_path:
                     self.unload()  # do not keep the generator (hundreds of MB) resident while the download is offered
                     return False, "NEED_HUBERT:RVC model detected! HuBERT base model (vec-768-layer-12.onnx) is required."

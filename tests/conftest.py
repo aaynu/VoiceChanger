@@ -33,6 +33,13 @@ SEED_OFFSET = int(os.environ.get("VCOMMS_TEST_SEED_OFFSET", "0"))  # repeat runs
 SEEDS = list(range(SEED_OFFSET, SEED_OFFSET + ITERATIONS))
 
 
+@pytest.fixture(autouse=True)
+def no_installed_copy(tmp_path_factory, monkeypatch):
+    """A V-COMMS installed on the PC the tests run on has a HuBERT model that the engine would find."""
+    if WINDOWS:
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path_factory.getbasetemp()))
+
+
 @pytest.fixture
 def isolated_home(tmp_path, monkeypatch):
     """APPDATA, LOCALAPPDATA and HOME inside tmp_path (and the working directory too)."""
