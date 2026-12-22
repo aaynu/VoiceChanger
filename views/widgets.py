@@ -265,7 +265,7 @@ class PageBase(ScrollArea):
         self.content.setSpacing(GAP)
 
         self.titleLabel = TitleLabel(title)
-        self.captionLabel = muted(CaptionLabel(caption))
+        self.captionLabel = muted(ElidedCaption(caption))
         titles = QVBoxLayout()
         titles.setSpacing(2)
         titles.setContentsMargins(0, 0, 0, 0)
@@ -675,7 +675,10 @@ class HotkeyEditor(QWidget):
 
 
 class StatusPill(QWidget):
-    """Rounded status chip: coloured dot + text. kind: ok | idle | busy | error."""
+    """Rounded status chip: coloured dot + text. kind: ok | idle | busy | error. A long text (it names the AI model) is
+    cut in the middle where the page is narrow: at its full width it pushed Stop and Exit off the edge of the page."""
+
+    MARGINS = 46
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -683,6 +686,7 @@ class StatusPill(QWidget):
         self._text = ""
         self._kind = "idle"
         self.setFixedHeight(32)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.set_status("Stopped", "idle")
         qconfig.themeChangedFinished.connect(self.update)
 
@@ -690,8 +694,25 @@ class StatusPill(QWidget):
         if text == self._text and kind == self._kind:
             return
         self._text, self._kind = text, kind
-        self.setFixedWidth(QFontMetrics(self._font).horizontalAdvance(text) + 46)
+        self.setAccessibleName(text)
+        self.updateGeometry()
+        self._fit()
         self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(QFontMetrics(self._font).horizontalAdvance(self._text) + self.MARGINS, 32)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(min(self.sizeHint().width(), 130), 32)
+
+    def _fit(self) -> None:
+        room = max(self.width() - self.MARGINS + 1, 0)
+        self._shown = QFontMetrics(self._font).elidedText(self._text, Qt.TextElideMode.ElideMiddle, room)
+        self.setToolTip(plain_tip(self._text) if self._shown != self._text else "")
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._fit()
 
     def _dot(self) -> QColor:
         return {
@@ -716,7 +737,7 @@ class StatusPill(QWidget):
         p.drawText(
             QRectF(30, 0, self.width() - 38, self.height()),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            self._text,
+            self._shown,
         )
 
 

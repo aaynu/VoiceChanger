@@ -811,3 +811,31 @@ def test_tooltips_show_names_as_they_are_written(qapp):
         widget._elide()
         assert widget.toolTip() == "Microphone (R & D)" * 3  # nothing to escape
         widget.deleteLater()
+
+
+@pytest.mark.parametrize("width", [686, 880])
+def test_stop_and_exit_stay_on_the_live_page_whatever_the_model_is_called(window, width):
+    """The status pill was as wide as its text: with a long AI model name, or half of a 1080p screen, Exit (and part of
+    the Stop button) was past the right edge of the page, where nothing scrolls to it."""
+    from PyQt6.QtCore import QPoint
+
+    from views.live_view import LiveView
+
+    live = LiveView()
+    live.resize(width, 572)
+    live.set_presets(window.bridge._presets_payload())
+    live.show()
+    live.apply_engine_state({"state": "running", "block_size": 256, "block_ms": 5.333, "sample_rate": 48000})
+    for tag in ("Deep Shadow (Omen)", "Pitch Clean (Up / Helium-Lite)", "AI: valorant_jett_v2_48k_e500_s42500_best",
+                "AI: " + "W" * 32, "Deep Shadow (Omen)"):
+        live._tag = tag
+        live._render_engine()
+        pump(timeout=0.05)
+        assert live.canvas.width() <= live.viewport().width(), tag
+        right = live.quitButton.mapTo(live.canvas, QPoint(live.quitButton.width(), 0)).x()
+        assert right <= live.viewport().width() and live.engineButton.width() >= 188, (tag, right)
+        pill = live.statusPill
+        assert pill.accessibleName() == f"Live  ·  {tag}" and pill._shown.startswith("Live")
+        assert (pill._shown == pill._text) == (pill.width() >= pill.sizeHint().width()) == (pill.toolTip() == "")
+    assert width < 880 or pill._shown == pill._text  # a short name has its full room again
+    live.deleteLater()
