@@ -1599,6 +1599,10 @@ class ONNXVoiceStreamer:
     PREROLL_MAX_MS = 160.0
     PREROLL_FACTOR = 1.3
     PREROLL_EXTRA_MS = 15.0
+    # How often the worker looks for a whole chunk. With time.sleep, which is exact: Event.wait(0.005) takes 16 ms on
+    # Windows, and a chunk picked up that late came out of the output margin (with the GPU full the margin was down to
+    # 0 ms at its lowest over 40 s of speech, and 16 ms or more is left now)
+    POLL_S = 0.005
     PEAK_DECAY = 0.98        # per converted chunk: the slowest recent conversion forgets a spike over ~5 s of speech
 
     # f0 search range and YIN thresholds (see _extract_f0)
@@ -2022,7 +2026,7 @@ class ONNXVoiceStreamer:
                 self._in_ring.discard_unread()  # cursors raced a reset (see read_into): start from the newest input
                 continue
             if avail < total_chunk:
-                stop.wait(0.005)
+                time.sleep(self.POLL_S)
                 continue
 
             # Real-Time Bound: If input accumulated a large backlog, skip older samples
@@ -2073,7 +2077,6 @@ class ONNXVoiceStreamer:
                         prev_tail = None
                     else:
                         self._out_ring.write(np.zeros(hop, dtype=np.float32))
-                    stop.wait(0.005)
                     continue
 
                 # Humanize F0 (micro-jitter, pitch-range expansion) & apply Schmitt-trigger coarse hysteresis

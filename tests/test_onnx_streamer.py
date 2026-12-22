@@ -404,6 +404,33 @@ def test_ai_voice_starts_a_pre_roll_after_the_first_hop_not_a_whole_hop_later(on
         streamer.unload()
 
 
+def test_a_chunk_is_picked_up_as_soon_as_it_is_complete(onnx_models):
+    """The worker looked for new speech with Event.wait(0.005), which takes 16 ms on Windows: chunks were converted up to
+    that much later, out of the margin that covers slow conversions."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        waited, real = [], streamer._in_ring.peek_chunk
+
+        def peek(n):
+            waited.append(time.perf_counter() - written[0])
+            return real(n)
+
+        streamer._in_ring.peek_chunk = peek
+        written = [0.0]
+        for k in range(30):
+            time.sleep(0.02 + 0.0007 * k)  # at any moment of the worker's rounds
+            written[0] = time.perf_counter()
+            streamer._in_ring.write(np.zeros(streamer.CHUNK_SAMPLES if k == 0 else streamer.HOP_SAMPLES, np.float32))
+            deadline = time.monotonic() + 5
+            while len(waited) <= k and time.monotonic() < deadline:
+                time.sleep(0.001)
+        assert len(waited) == 30
+        assert np.median(waited) < 0.0065 and sorted(waited)[-4] < 0.011, waited
+    finally:
+        streamer.unload()
+
+
 def test_slow_conversions_widen_the_pre_roll():
     streamer = eng.ONNXVoiceStreamer(48000)
     lo, hi = eng.ONNXVoiceStreamer.PREROLL_MIN_MS, eng.ONNXVoiceStreamer.PREROLL_MAX_MS
