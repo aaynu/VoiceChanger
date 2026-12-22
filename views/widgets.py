@@ -855,6 +855,19 @@ class StatBlock(QWidget):
 # controls
 # ======================================================================================================
 
+class PageSlider(Slider):
+    """A slider that leaves the mouse wheel to its page. Scrolling the Voice page changed whatever slider came under the
+    pointer (pitch by 3.6 semitones in one pass), the team heard it, and the page stood still meanwhile. The arrow keys
+    still move it in small steps."""
+
+    def __init__(self):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # (WheelFocus took the focus while scrolling past)
+
+    def wheelEvent(self, e) -> None:
+        e.ignore()
+
+
 class SliderRow(QWidget):
     """Title on the left, live value on the right, a Fluent slider underneath. Emits (name, real value)."""
 
@@ -879,7 +892,7 @@ class SliderRow(QWidget):
         self.valueLabel = muted(CaptionLabel("0"))
         self.valueLabel.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.valueLabel.setMinimumWidth(80)
-        self.slider = Slider(Qt.Orientation.Horizontal)
+        self.slider = PageSlider()
         self.slider.setRange(int(round(minimum * scale)), int(round(maximum * scale)))
         self.slider.setAccessibleName(title)
         self.slider.valueChanged.connect(self._on_slider)

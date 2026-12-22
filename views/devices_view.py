@@ -17,12 +17,11 @@ from qfluentwidgets import (
     InfoBarPosition,
     PrimaryPushButton,
     PushButton,
-    Slider,
     SwitchButton,
 )
 
 from styles import GAP, GAP_SM
-from .widgets import Card, ElidedComboBox, GroupCard, PageBase, muted, set_switch
+from .widgets import Card, ElidedComboBox, GroupCard, PageBase, PageSlider, muted, set_switch
 
 STAGE_TITLES = {"Mic": "Microphone", "DSP": "Voice effects", "Cable": "Virtual cable"}
 STEP_ICONS = {
@@ -108,7 +107,7 @@ class DevicesView(PageBase):
         self.hearSwitch.setOnText("On")
         self.hearSwitch.setOffText("Off")
         self.hearSwitch.checkedChanged.connect(lambda checked: self.flagToggled.emit("hear_myself", checked))
-        self.gainSlider = Slider(Qt.Orientation.Horizontal)
+        self.gainSlider = PageSlider()
         self.gainSlider.setRange(0, 100)
         self.gainSlider.setValue(75)
         self.gainSlider.setFixedWidth(200)

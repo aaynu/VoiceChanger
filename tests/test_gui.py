@@ -744,3 +744,23 @@ def test_a_warning_behind_the_game_waits_for_the_player(window, monkeypatch):
     assert all(b.expiry.remainingTime() <= 8000 for b in window.toasts._bars)
     window.show_notification({"level": "warning", "title": "Seen at once", "text": ""})
     assert len(balloons) == 1 and window.toasts._bars[-1].expiry.remainingTime() <= 8000
+
+
+def test_the_mouse_wheel_scrolls_the_page_and_leaves_the_sliders_alone(window):
+    """Scrolling the Voice page with the pointer over a slider changed the voice the team hears."""
+    from PyQt6.QtCore import QPoint, QPointF
+    from PyQt6.QtGui import QWheelEvent
+
+    sliders = [row.slider for row in window.voiceView.rows.values()] + [window.devicesView.gainSlider]
+    before = [s.value() for s in sliders]
+    for slider in sliders:
+        slider.setFocus()  # also right after it was dragged
+        wheel = QWheelEvent(QPointF(20, 10), QPointF(20, 10), QPoint(0, 0), QPoint(0, -120), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        wheel.accept()
+        slider.event(wheel)
+        assert not wheel.isAccepted()  # the page behind it gets it
+    assert [s.value() for s in sliders] == before
+    pitch = window.voiceView.rows["pitch_semitones"].slider
+    key(pitch, Qt.Key.Key_Right)
+    assert pitch.value() == before[list(window.voiceView.rows).index("pitch_semitones")] + 1
