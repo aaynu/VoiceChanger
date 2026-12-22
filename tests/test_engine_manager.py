@@ -1146,6 +1146,42 @@ def test_process_isolation_is_a_no_op_off_windows():
     assert eng.allowed_cpu_count() == len(os.sched_getaffinity(0))
 
 
+def _cpus(*kinds):
+    """(threads, cache, efficiency class) per kind of core -> what _cpu_sets gives."""
+    out = []
+    for threads, cache, efficiency in kinds:
+        out += [(len(out) + k, cache, efficiency) for k in range(threads)]
+    return out
+
+
+@pytest.mark.parametrize("name, kinds, expected", [
+    ("i5-14400F: 6 P + 4 E", [(12, 0, 1), (4, 0, 0)], [12, 13, 14, 15]),
+    ("i9-14900HX: 8 P + 16 E", [(16, 0, 1), (16, 0, 0)], [28, 29, 30, 31]),
+    ("Core Ultra 7 155H: 6 P + 8 E + 2 low-power E, same class", [(12, 0, 1), (8, 0, 0), (2, 1, 0)], [16, 17, 18, 19]),
+    ("the same, low-power cores in a class of their own", [(12, 0, 2), (8, 0, 1), (2, 1, 0)], [16, 17, 18, 19]),
+    ("efficiency cores listed first", [(4, 0, 0), (8, 0, 1)], [0, 1, 2, 3]),
+    ("low-power cores are all there is besides the P-cores", [(8, 0, 1), (4, 1, 0)], [8, 9, 10, 11]),
+    ("two E-cores", [(8, 0, 1), (2, 0, 0)], [8, 9]),
+    ("one E-core is too few", [(8, 0, 1), (1, 0, 0)], []),
+    ("Ryzen 7 5800X3D: equal cores", [(16, 0, 0)], []),
+    ("Ryzen 9: two caches, equal cores", [(16, 0, 0), (16, 1, 0)], []),
+    ("four cores, eight threads", [(8, 0, 0)], []),
+    ("nothing known", [], []),
+])
+def test_only_real_efficiency_cores_are_used(name, kinds, expected):
+    """The last four threads were taken for E-cores on every CPU with twelve or more, the last two with eight or more:
+    on a Ryzen the whole app was confined to one or two of the cores the game runs on."""
+    assert eng.background_cpus(_cpus(*kinds)) == expected, name
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="asks Windows")
+def test_windows_describes_every_cpu():
+    cpus = eng._cpu_sets()
+    assert sorted(c[0] for c in cpus) == list(range(os.cpu_count())) or not cpus  # (more than 64 threads)
+    chosen = eng.background_cpus(cpus)
+    assert len(chosen) in (0, 2, 3, 4) and set(chosen) < {c[0] for c in cpus}
+
+
 def test_wasapi_settings_only_for_wasapi(fake_sd):
     assert isinstance(eng.wasapi_shared_settings(MIC), eng.sd.WasapiSettings)
     assert eng.wasapi_shared_settings(6) is None  # MME device

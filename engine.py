@@ -26,6 +26,7 @@ import math
 import os
 import queue
 import re
+import struct
 import sys
 from collections import OrderedDict
 import tempfile
@@ -1469,8 +1470,12 @@ def allowed_cpu_count() -> int:
             pass
     if sys.platform == "win32":
         try:
-            kernel32 = ctypes.windll.kernel32
+            kernel32 = ctypes.WinDLL("kernel32")
             kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            # (without these the process handle, -1 as 64 bits, "is too long to convert": every PC counted all its CPUs)
+            kernel32.GetProcessAffinityMask.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)
+            ]
             process_mask, system_mask = ctypes.c_size_t(), ctypes.c_size_t()
             if kernel32.GetProcessAffinityMask(
                 kernel32.GetCurrentProcess(), ctypes.byref(process_mask), ctypes.byref(system_mask)
@@ -2282,8 +2287,9 @@ class ONNXVoiceStreamer:
 
     @staticmethod
     def _session_threads() -> int:
-        """As many threads as the cores this process may use (it is pinned to a few on bigger PCs), at most 8."""
-        return min(8, max(2, allowed_cpu_count()))
+        """As many threads as the cores this process may use (it keeps to four efficiency cores where there are any), at
+        most 6: the others stay with the game."""
+        return min(6, max(2, allowed_cpu_count()))
 
     @property
     def hosted(self) -> bool:
@@ -4603,8 +4609,56 @@ def run_production_self_test() -> int:
     return 0
 
 
+def _cpu_sets() -> List[Tuple[int, int, int]]:
+    """(logical processor, last-level cache, efficiency class) of every CPU, as Windows describes them; [] if it does
+    not, or on a PC with several processor groups (more than 64 threads), where one mask cannot name them all."""
+    query = ctypes.WinDLL("kernel32").GetSystemCpuSetInformation
+    query.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), wintypes.HANDLE, ctypes.c_ulong]
+    query.restype = wintypes.BOOL
+    size = ctypes.c_ulong(0)
+    query(None, 0, ctypes.byref(size), None, 0)
+    if not size.value:
+        return []
+    buf = ctypes.create_string_buffer(size.value)
+    if not query(buf, size, ctypes.byref(size), None, 0):
+        return []
+    cpus, at = [], 0
+    while at + 20 <= size.value:
+        entry_size, kind, _id, group, cpu, _core, cache, _numa, efficiency = struct.unpack_from("<IIIHBBBBB", buf, at)
+        if kind == 0:  # CpuSetInformation
+            if group != 0:
+                return []
+            cpus.append((cpu, cache, efficiency))
+        if entry_size < 20:
+            break
+        at += entry_size
+    return cpus
+
+
+def background_cpus(cpus: List[Tuple[int, int, int]]) -> List[int]:
+    """The logical processors V-COMMS keeps to: up to four efficiency cores, which leaves the performance cores to the
+    game. [] when there are none to choose, and Windows places the threads. (The last four, or two, threads were taken
+    for the E-cores on every CPU. On one with equal cores, a Ryzen for example, that is one or two cores the game runs
+    on as well, and the voice, the window and the AI's CPU work were confined to them.)"""
+    if not cpus:
+        return []
+    fastest = max(c[2] for c in cpus)
+    slower = [c for c in cpus if c[2] < fastest]
+    # The low-power island of a Core Ultra (two slow cores outside the shared cache) is not for real-time work
+    main_caches = {c[1] for c in cpus if c[2] == fastest}
+    near = [c for c in slower if c[1] in main_caches]
+    if len(near) >= 2:
+        slower = near
+    if len(slower) < 2:
+        return []
+    best = max(c[2] for c in slower)  # (three kinds of cores: the quicker of the two slower ones, if there are enough)
+    if sum(c[2] == best for c in slower) >= 2:
+        slower = [c for c in slower if c[2] == best]
+    return sorted(c[0] for c in slower)[-4:]
+
+
 def configure_windows_process_isolation() -> None:
-    """Pins process to the final 2-4 E-cores on hybrid Intel HX CPUs and boosts priority."""
+    """Raises the process's priority and, on a CPU that has efficiency cores, keeps it to a few of those."""
     if sys.platform != "win32":
         return
     try:
@@ -4620,15 +4674,8 @@ def configure_windows_process_isolation() -> None:
         ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
         kernel32.SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS)
 
-        total_threads = os.cpu_count() or 24
-        if total_threads >= 12:
-            # On 12+ thread CPUs (e.g. Intel HX/H/P i5/i7/i9), pin to the last 4 threads (all E-cores)
-            # providing ample headroom for audio + GUI threads while keeping P-cores 100% free for games
-            ecore_mask = (15 << (total_threads - 4))
-            kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(ecore_mask))
-        elif total_threads >= 8:
-            # On 8-11 thread CPUs, pin to the last 2 threads
-            ecore_mask = (3 << (total_threads - 2))
-            kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(ecore_mask))
+        mask = sum(1 << cpu for cpu in background_cpus(_cpu_sets()))
+        if mask:
+            kernel32.SetProcessAffinityMask(handle, ctypes.c_size_t(mask))
     except Exception:
         pass

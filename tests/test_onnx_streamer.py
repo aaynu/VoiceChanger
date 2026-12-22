@@ -4,6 +4,8 @@ sessions on the synthetic models from onnx_models.py."""
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -279,11 +281,24 @@ def test_direct_model_failures_are_counted_and_silent(onnx_models):
     streamer.unload()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows affinity masks")
+def test_a_pinned_process_counts_its_own_cores():
+    """The count always failed on Windows ("int too long to convert") and gave every CPU of the PC: the AI voice ran
+    eight threads on the four cores V-COMMS keeps to."""
+    code = (
+        "import ctypes, engine as e; from ctypes import wintypes as w; k = ctypes.WinDLL('kernel32');"
+        "k.GetCurrentProcess.restype = w.HANDLE; k.SetProcessAffinityMask.argtypes = [w.HANDLE, ctypes.c_size_t];"
+        "assert k.SetProcessAffinityMask(k.GetCurrentProcess(), 1); print(e.allowed_cpu_count())"
+    )
+    out = subprocess.run([sys.executable, "-c", code], cwd=Path(eng.__file__).parent, capture_output=True, text=True, timeout=120)
+    assert out.stdout.strip() == "1", out.stderr
+
+
 def test_session_threads_follow_the_allowed_cores():
     import ai_host
 
     threads = eng.ONNXVoiceStreamer._session_threads()
-    assert threads == min(8, max(2, eng.allowed_cpu_count()))
+    assert threads == min(6, max(2, eng.allowed_cpu_count()))
     assert ai_host.session_options(eng._load_onnxruntime(), threads).intra_op_num_threads == threads
     assert eng.allowed_cpu_count() >= 1
 
