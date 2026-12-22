@@ -3,6 +3,7 @@ rec / playrec answers the test sets."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Callable, List, Optional
 
 import numpy as np
@@ -29,6 +30,7 @@ MIC, SPEAKERS, CABLE_IN, CABLE_OUT, HEADPHONES, HEADSET_MIC = 0, 1, 2, 3, 4, 5
 class WasapiSettings:
     def __init__(self, exclusive=False, auto_convert=False):
         self.exclusive, self.auto_convert = exclusive, auto_convert
+        self._streaminfo = SimpleNamespace(flags=64 if auto_convert else 0, threadPriority=0)
 
 
 class FakeStream:
@@ -66,6 +68,7 @@ class FakeStream:
 
 class FakeSoundDevice:
     WasapiSettings = WasapiSettings
+    _lib = SimpleNamespace(paWinWasapiThreadPriority=16, eThreadPriorityProAudio=6)
 
     def __init__(self):
         self.devices = [dict(d) for d in DEVICES]

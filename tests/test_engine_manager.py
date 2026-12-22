@@ -1133,6 +1133,27 @@ def test_wasapi_settings_only_for_wasapi(fake_sd):
     assert eng.wasapi_shared_settings(99) is None  # unknown device
 
 
+def test_the_callback_runs_as_pro_audio(fake_sd):
+    """PortAudio's default for shared mode is the multimedia scheduler's Audio task (priority 21; Pro Audio is 24)."""
+    _manager, stream, _ = started_engine(fake_sd, hear_myself=True)
+    for settings in (*stream.kwargs["extra_settings"], fake_sd.streams[-1].kwargs["extra_settings"]):
+        assert settings._streaminfo.flags & fake_sd._lib.paWinWasapiThreadPriority
+        assert settings._streaminfo.threadPriority == fake_sd._lib.eThreadPriorityProAudio
+        assert settings._streaminfo.flags & 64  # auto_convert is still asked for
+    fake_sd._lib = None  # a sounddevice without it: PortAudio's own default
+    assert eng.wasapi_shared_settings(MIC).auto_convert
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' multimedia scheduler")
+def test_the_real_sounddevice_takes_the_priority():
+    sd = pytest.importorskip("sounddevice")
+    settings = sd.WasapiSettings(auto_convert=True)
+    before = settings._streaminfo.flags
+    settings._streaminfo.flags |= sd._lib.paWinWasapiThreadPriority
+    settings._streaminfo.threadPriority = sd._lib.eThreadPriorityProAudio
+    assert settings._streaminfo.flags == before | 16 and settings._streaminfo.threadPriority == 6
+
+
 def test_a_dsp_exception_mutes_the_block_instead_of_ending_the_stream(fake_sd, monkeypatch):
     """sounddevice aborts a stream whose callback raises; the engine must keep streaming (silence, never raw mic)."""
     manager, stream, _ = started_engine(fake_sd)

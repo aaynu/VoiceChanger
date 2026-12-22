@@ -3831,7 +3831,19 @@ def wasapi_shared_settings(dev_idx: int):
         api_name = sd.query_hostapis(sd.query_devices(dev_idx)["hostapi"])["name"]
     except Exception:
         return None
-    return sd.WasapiSettings(exclusive=False, auto_convert=True) if "WASAPI" in api_name.upper() else None
+    if "WASAPI" not in api_name.upper():
+        return None
+    settings = sd.WasapiSettings(exclusive=False, auto_convert=True)
+    try:
+        # PortAudio runs a shared-mode stream's callback as an "Audio" task of Windows' multimedia scheduler (priority
+        # 21, measured) and keeps "Pro Audio" (24) for exclusive mode. The voice then waits behind every Pro Audio
+        # thread, and behind the game itself on a PC with the usual "gaming tweak" that lifts the Games task to the High
+        # category. sounddevice has no option for it, so it is set in the struct it hands to PortAudio.
+        settings._streaminfo.flags |= sd._lib.paWinWasapiThreadPriority
+        settings._streaminfo.threadPriority = sd._lib.eThreadPriorityProAudio
+    except AttributeError:  # another sounddevice version: PortAudio's default
+        pass
+    return settings
 
 
 def run_audio_path_test(
@@ -3854,13 +3866,6 @@ def run_audio_path_test(
 
     lines: List[str] = []
     passed = True
-    hostapis = sd.query_hostapis()
-
-    def shared_settings(dev_idx: int):
-        api_name = hostapis[sd.query_devices(dev_idx)["hostapi"]]["name"]
-        if "WASAPI" in api_name.upper() and hasattr(sd, "WasapiSettings"):
-            return sd.WasapiSettings(exclusive=False, auto_convert=True)
-        return None
 
     def to_db(value: float) -> float:
         return max(-80.0, 20.0 * float(np.log10(value + 1e-12)))
@@ -3877,7 +3882,7 @@ def run_audio_path_test(
         channels=mic_channels,
         dtype="float32",
         device=in_idx,
-        extra_settings=shared_settings(in_idx),
+        extra_settings=wasapi_shared_settings(in_idx),
     )
     sd.wait()
     rec = np.asarray(rec, dtype=np.float32).reshape(len(rec), -1)
@@ -3992,7 +3997,7 @@ def run_audio_path_test(
         channels=1,
         dtype="float32",
         device=(cable_rec_idx, out_idx),
-        extra_settings=shared_settings(out_idx),
+        extra_settings=wasapi_shared_settings(out_idx),
     )
     sd.wait()
     captured = captured[:, 0]
