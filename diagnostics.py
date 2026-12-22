@@ -98,7 +98,7 @@ def build_diagnostics(snapshot: Dict, log_lines: int = LOG_LINES_IN_REPORT) -> s
     lines: List[str] = [
         f"{APP_NAME} {APP_VERSION}",
         f"Windows: {windows_description()}",
-        f"CPU: {cpu_description()}",
+        f"CPU: {cpu_description()}" + (f", V-COMMS uses {s['cpus_used']}" if s.get("cpus_used") else ""),
         f"Architecture: {architecture_description()}",
         f"Python {platform.python_version()}  |  {s.get('qt_versions', 'Qt: unknown')}",
         f"Microphone: {s.get('input', '-') or '-'}",
@@ -135,8 +135,16 @@ def build_diagnostics(snapshot: Dict, log_lines: int = LOG_LINES_IN_REPORT) -> s
     if s.get("start_error"):
         lines.append(f"Last start error: {str(s['start_error'])[:600]}")
     ai = s.get("ai_model") or {}
-    if ai.get("loaded") or ai.get("errors"):
+    if ai.get("loaded") or ai.get("errors") or ai.get("restarts"):
         line = f"AI model: {'loaded (' + ai.get('kind', '') + ')' if ai.get('loaded') else 'not loaded'}"
+        if ai.get("runs_on"):
+            line += f" on {ai['runs_on']}" + ("" if ai.get("own_process") else ", inside the app's own process")
+        if ai.get("convert_ms"):
+            line += f"  |  {ai['convert_ms']:.0f} ms per {ai['hop_ms']:.0f} ms of speech, {ai['delay_ms']:.0f} ms behind the microphone"
+        if ai.get("fell_behind"):
+            line += f"  |  too slow {ai['fell_behind']} times (speech skipped)"
+        if ai.get("restarts"):
+            line += f"  |  loaded again {ai['restarts']} times after it broke"
         if ai.get("errors"):
             line += f"  |  {ai['errors']} conversion errors, last: {str(ai.get('last_error', ''))[:200]}"
         lines.append(line)

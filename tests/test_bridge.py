@@ -1190,7 +1190,14 @@ def test_ai_model_paths(bridge, onnx_models):
     assert bridge.obj.engine.dsp.onnx_streamer.active and bridge.obj.config.enable_onnx
     bridge.call("prepare_report", "Qt test")
     diag = bridge.wait("report_ready")["diagnostics"]
-    assert "AI model: loaded (RVC)" in diag
+    assert "AI model: loaded (RVC) on " in diag and "own process" not in diag and "ms of speech" not in diag  # not used yet
+    assert "skipped" not in diag and "loaded again" not in diag and f"V-COMMS uses {eng.allowed_cpu_count()}" in diag
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    streamer.fell_behind, streamer.convert_ms, bridge.obj._ai_restarts = 7, 312.4, 2
+    bridge.call("prepare_report", "Qt test")
+    diag = bridge.wait("report_ready", count=2)["diagnostics"]
+    assert "312 ms per 160 ms of speech" in diag and "ms behind the microphone" in diag and "too slow 7 times (speech skipped)" in diag
+    assert "loaded again 2 times after it broke" in diag
 
 
 def test_the_ai_voice_model_picked_is_offered_again_at_the_next_launch(isolated_home, fake_sd, qapp, onnx_models):

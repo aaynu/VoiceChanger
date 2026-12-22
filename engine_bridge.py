@@ -228,6 +228,7 @@ class EngineBridge(QObject):
         self._ai_load: Optional[_AiLoad] = None  # the AI voice model being loaded
         self._ai_load_next: Optional[_AiLoad] = None  # picked while that one was loading
         self._ai_slow_said = ""  # the model this PC was reported to be too slow for
+        self._ai_restarts = 0  # how often that happened (for the problem report)
         self._ai_restarted_at = -math.inf  # time.monotonic() when a broken AI voice was last loaded again
         self._ai_voice_kept = False  # the AI voice was on when V-COMMS last closed (see _resume_ai_voice)
         self._recover_tries = 0
@@ -965,6 +966,7 @@ class EngineBridge(QObject):
             self._ai_voice_failed("The AI voice stopped working again", reason)
             return
         self._ai_restarted_at = time.monotonic()
+        self._ai_restarts += 1
         self._start_ai_load(streamer.loaded_path or cfg.onnx_model_path, self._ai_voice_back)
         self._notify("warning", "The AI voice stopped working",
                      "The graphics driver was reset, or the graphics card ran out of memory. Your preset voice plays while "
@@ -1786,6 +1788,7 @@ class EngineBridge(QObject):
             "stability_buffer": cfg.stability_buffer,
             "engine": self.engine.read_session_stats() if self.engine else {},
             "ai_model": self._ai_model_state(),
+            "cpus_used": eng.allowed_cpu_count(),
             "qt_versions": qt_versions,
         }
 
@@ -1796,6 +1799,13 @@ class EngineBridge(QObject):
         return {
             "loaded": streamer.active,
             "kind": ("RVC" if streamer.is_rvc else "direct") if streamer.active else "",
+            "runs_on": streamer.runs_on() if streamer.active else "",
+            "own_process": streamer.hosted,
+            "convert_ms": streamer.convert_ms,
+            "hop_ms": streamer.HOP_SAMPLES * 1000.0 / streamer.sr,
+            "delay_ms": streamer.delay_ms(),
+            "fell_behind": streamer.fell_behind,
+            "restarts": self._ai_restarts,
             "errors": streamer.error_count,
             "last_error": streamer.last_error,
         }

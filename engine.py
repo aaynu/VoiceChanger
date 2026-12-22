@@ -2344,7 +2344,7 @@ class ONNXVoiceStreamer:
     def _format_provider(raw_prov: str) -> str:
         cleaned = raw_prov.replace("ExecutionProvider", "")
         if cleaned == "Dml":
-            return "GPU (DirectML / RTX)"
+            return "GPU (DirectML)"  # (any DirectX 12 card: it said RTX on a Radeon too)
         elif cleaned in ("CUDA", "Tensorrt"):
             return f"GPU ({cleaned})"
         elif cleaned == "CPU":
@@ -2429,8 +2429,7 @@ class ONNXVoiceStreamer:
                 self._expect_quick_answers()
                 self.active = True
                 self.loaded_path = model_path
-                prov_str = self._format_provider(self.session.get_providers()[0])
-                self.load_message = f"RVC Loaded on {prov_str}"
+                self.load_message = f"RVC Loaded on {self.runs_on()}"
                 return True, self.load_message
             else:
                 self.is_rvc = False
@@ -2442,14 +2441,18 @@ class ONNXVoiceStreamer:
                 self._expect_quick_answers()
                 self.active = True
                 self.loaded_path = model_path
-                prov_str = self._format_provider(self.session.get_providers()[0])
-                self.load_message = f"Direct Model Loaded on {prov_str}"
+                self.load_message = f"Direct Model Loaded on {self.runs_on()}"
                 return True, self.load_message
         except Exception as exc:
             # e.g. HuBERT fails to open after the generator did: leave nothing half loaded (is_rvc set, a session
             # held, the old worker's rings) that a status read or the next load would trip over
             self.unload()
             return False, str(exc)
+
+    def runs_on(self) -> str:
+        """What the loaded model runs on, e.g. "GPU (DirectML)" or "CPU" ("" when none is loaded)."""
+        session = self.session
+        return self._format_provider(session.get_providers()[0]) if session is not None else ""
 
     def _expect_quick_answers(self) -> None:
         """The model has run (its shaders are compiled): from now on a conversion that takes seconds is a GPU that hangs."""
