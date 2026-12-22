@@ -1,5 +1,5 @@
 V-COMMS - real-time voice changer for VALORANT voice chat
-https://github.com/aayush0000001/VoiceChanger
+https://github.com/aaynu/VoiceChanger
 
 LICENCE
 This Windows build of V-COMMS is distributed under the GNU General Public License v3, because it
@@ -23,3 +23,5 @@ INCLUDED THIRD-PARTY SOFTWARE
 - PyQt6-Fluent-Widgets (GPLv3) by zhiyiYo
 - Python (PSF licence), NumPy and SciPy (BSD), sounddevice and PortAudio (MIT),
   ONNX Runtime with DirectML (MIT) by Microsoft
+- vec-768-layer-12.onnx, the ContentVec speech model (MIT) by Kaizhi Qian and others, in the ONNX file shared by
+  NaruseMioShirakana (GPLv3)

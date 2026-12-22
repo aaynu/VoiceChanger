@@ -1,6 +1,6 @@
 # V-COMMS // Real-Time Low-Latency Tactical Voice Engine (Windows 11)
 
-[![Download Installer](https://img.shields.io/badge/Download-Windows%20Installer-2ea44f?style=for-the-badge&logo=windows)](https://github.com/aayush0000001/VoiceChanger/releases/latest)
+[![Download Installer](https://img.shields.io/badge/Download-Windows%20Installer-2ea44f?style=for-the-badge&logo=windows)](https://github.com/aaynu/VoiceChanger/releases)
 ![Platform Windows 11](https://img.shields.io/badge/Platform-Windows%2011%20(WASAPI)-0078D6?logo=windows)
 ![Latency ~115ms](https://img.shields.io/badge/Measured%20End--to--End%20Latency-~115ms-00F5D4)
 ![Vanguard Safe](https://img.shields.io/badge/Riot%20Vanguard-100%25%20Compliant-FF4655)
@@ -14,7 +14,7 @@
 If you just want to use the voice changer without installing Python or programming dependencies:
 
 1. **Download the Installer:**
-   👉 Go to **[Latest Releases](https://github.com/aayush0000001/VoiceChanger/releases/latest)** and download **`V-COMMS-Setup-<version>.exe`**.
+   👉 Go to **[Releases](https://github.com/aaynu/VoiceChanger/releases)** and download **`V-COMMS-Setup-<version>.exe`** from the newest one (at the top; 2.1, 2.2 and so on are marked *Pre-release*).
 2. **Run it:**
    If your PC doesn't have the free [VB-CABLE Virtual Audio Device](https://vb-audio.com/Cable/) yet, Setup installs it (Windows asks for permission once). No admin rights are needed otherwise.
 3. **Start V-COMMS** from the Start Menu. The first-run setup checks your microphone and the cable and runs a test.
@@ -47,7 +47,7 @@ If you want to run or modify the code directly from source:
 
 ### 2. Clone & Setup Virtual Environment
 ```powershell
-git clone https://github.com/aayush0000001/VoiceChanger.git
+git clone https://github.com/aaynu/VoiceChanger.git
 cd VoiceChanger
 
 python -m venv .venv

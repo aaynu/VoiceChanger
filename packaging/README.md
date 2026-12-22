@@ -14,7 +14,12 @@ This:
    its setup programs are signed by VB-Audio,
 4. builds `dist\installer\V-COMMS-Setup-<version>.exe` with Inno Setup 6 (`winget install JRSoftware.InnoSetup`).
 
-To release a new version, change `APP_VERSION` in `appinfo.py`. When VB-Audio publishes a new driver pack, update
+To release a new version, change `APP_VERSION` in `appinfo.py`, rewrite `release_notes.md` for it (its first line names
+the version) and push a tag such as `v2.2.0`: `.github/workflows/release.yml` builds the installer, checks the built app
+with `smoke_test.py` and publishes the release. A push to a `claude/release-*` branch does the same without publishing.
+To check a build on your own PC: `.venv-build\Scripts\python packaging\smoke_test.py dist\V-COMMS\V-COMMS.exe`.
+
+When VB-Audio publishes a new driver pack, update
 `$VBCableUrl` and `$VBCableSha256` in `build.ps1`.
 
 ## What the installer does

@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - 'v*'
+    branches:
+      - 'claude/release-**'  # a rehearsal: builds and checks everything, publishes nothing
   workflow_dispatch:
     inputs:
       release_type:
@@ -50,6 +52,28 @@ jobs:
           # then runs PyInstaller and Inno Setup (preinstalled on GitHub's Windows images)
           ./packaging/build.ps1 -Python (Get-Command python).Source
 
+      - name: Check the tag, the installer and the built app
+        shell: pwsh
+        run: |
+          $version = [regex]::Match((Get-Content appinfo.py -Raw), 'APP_VERSION\s*=\s*"([^"]+)"').Groups[1].Value
+          if ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -notmatch "^v$([regex]::Escape($version))(-|$)") {
+            throw "The tag ${{ github.ref_name }} is not version $version of appinfo.py"
+          }
+          if ((Get-Content packaging/release_notes.md -TotalCount 1) -ne "# V-COMMS $version") {
+            throw "packaging/release_notes.md is not about $version yet"
+          }
+          $setup = "dist/installer/V-COMMS-Setup-$version.exe"
+          if (-not (Test-Path $setup)) { throw "$setup was not built" }
+          # runs the exe outside the checkout, so nothing it finds next to it can hide a file missing from the package
+          $away = Join-Path $env:RUNNER_TEMP "V-COMMS test copy"
+          Copy-Item dist/V-COMMS $away -Recurse
+          ./.venv-build/Scripts/python.exe packaging/smoke_test.py "$away/V-COMMS.exe" | Tee-Object -FilePath smoke.txt
+          $code = $LASTEXITCODE
+          foreach ($line in (Select-String -Path smoke.txt -Pattern '^\[FAIL\]').Line) { "::error::$line" }
+          foreach ($line in (Select-String -Path smoke.txt -Pattern 'the model runs in it').Line) { "::notice::$line" }
+          "::notice::SHA-256 of the installer: $((Get-FileHash $setup -Algorithm SHA256).Hash)"
+          if ($code -ne 0) { exit $code }
+
       - name: Keep the installer as a build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -91,6 +115,13 @@ jobs:
             "EOF" >> $env:GITHUB_OUTPUT
           }
 
+      - name: Write the release text
+        shell: pwsh
+        env:
+          BADGE: ${{ steps.release_info.outputs.badge }}
+        run: |
+          @($env:BADGE, "", (Get-Content packaging/release_notes.md -Raw)) | Set-Content release_body.md -Encoding utf8
+
       - name: Create Release and Upload Installer
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
@@ -100,15 +131,5 @@ jobs:
           prerelease: ${{ steps.release_info.outputs.is_prerelease == 'true' }}
           tag_name: ${{ github.ref_name }}
           files: dist/installer/V-COMMS-Setup-*.exe
-          body: |
-            ${{ steps.release_info.outputs.badge }}
-            # V-COMMS // Real-Time Tactical Voice Engine for Windows
-
-            ### Install (no Python needed)
-            1. Download `V-COMMS-Setup-<version>.exe` below and run it.
-            2. If your PC doesn't have VB-CABLE yet, Setup installs it (Windows asks for permission once).
-            3. Start V-COMMS from the Start Menu. The first-run setup checks your mic and the cable.
-            4. In VALORANT: Settings > Audio > Voice Chat > Input Device = **CABLE Output (VB-Audio Virtual Cable)**.
-
-            Upgrading from v1.0.2: your profile and custom presets are copied in the first time the new version starts.
-            VB-CABLE is donationware by VB-Audio Software (www.vb-cable.com).
+          fail_on_unmatched_files: true
+          body_path: release_body.md
