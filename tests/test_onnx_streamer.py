@@ -1001,10 +1001,10 @@ def test_a_pc_too_slow_for_the_quicker_voice_keeps_the_usual_one(onnx_models, mo
             return real(*args, **kwargs)
 
         s._convert = convert
-        voice = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(24000) / 48000.0)).astype(np.float32)
+        voice = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(36000) / 48000.0)).astype(np.float32)
         for times in (1, 2, 3):
             assert s.hop_samples == 3840 and s.quick_fits
-            s._in_ring.write(voice)  # half a second of speech at once
+            s._in_ring.write(voice)  # three quarters of a second of speech at once
             deadline = time.monotonic() + 10
             while s.fell_behind < times and time.monotonic() < deadline:
                 time.sleep(0.005)
@@ -1042,3 +1042,73 @@ def test_the_quicker_voice_is_only_for_rvc_voices(onnx_models):
         assert s.hop_samples == s.DIRECT_HOP and s._out_ring._target_cushion == s.DIRECT_HOP
     finally:
         s.unload()
+
+
+def _hitching(streamer, at, ms):
+    """Conversions of the stand-in take ``ms`` at the times ``at`` (seconds of _word_starts), 20 otherwise."""
+    clock, left, real = [0.0], list(at), streamer._convert
+
+    def convert(*args, **kwargs):
+        slow = bool(left) and clock[0] >= left[0]
+        if slow:
+            left.pop(0)
+        time.sleep((ms if slow else 20.0) / 1000.0)
+        return real(*args, **kwargs)
+
+    streamer._convert = convert
+    return lambda t: clock.__setitem__(0, t)
+
+
+@pytest.mark.parametrize("quick", [False, True])
+def test_a_graphics_card_that_hitches_again_and_again_breaks_two_words_not_every_one(onnx_models, monkeypatch, quick):
+    """Each pause cut the margin down again, so every hitch left a hole of 0.2 s in a word."""
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "HITCH_APART_S", 0.5, raising=False)
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "PEAK_DECAY", 0.4)  # (5 s of speech are a few chunks here)
+    monkeypatch.setitem(eng.ONNXVoiceStreamer.QUICK_SIZES, "PEAK_DECAY", 0.6)
+    streamer = eng.ONNXVoiceStreamer(48000)
+    streamer.set_quick(quick)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        tell = _hitching(streamer, [k + 0.35 for k in range(1, 11, 2)], 140.0)
+        starts, _lengths = _word_starts(streamer, 11, tell)
+        assert streamer.error_count == 0 and streamer.fell_behind == 0
+        assert len(starts) <= 11 + 2, starts  # (a hole makes two pieces of a word)
+        assert starts[-1] - 10000 < (450 if quick else 530), starts  # and it is not later than that takes
+    finally:
+        streamer.unload()
+
+
+def test_the_wider_margin_is_kept_for_a_while_only():
+    s = eng.ONNXVoiceStreamer(48000)
+    s.is_rvc = True
+    s._update_preroll(20.0)
+    usual = s._out_ring.preroll
+    s._note_hitch(40.0)
+    s._note_hitch(130.0)
+    s._note_hitch(200.0)  # the same hitch: it slowed two chunks
+    assert s._margin_to_keep() == usual == int(60 * 48)  # once in a while: not worth being late for
+    at, slowest, again = s._hitch
+    s._hitch = (at - 60.0, slowest, again)
+    s._note_hitch(90.0)
+    assert s._margin_to_keep() == int(215 * 48)  # twice in a minute: covers the slowest of them
+    s._note_hitch(5000.0)
+    assert s._margin_to_keep() == int(250 * 48)  # never more than that
+    at, slowest, again = s._hitch
+    s._hitch = (at - s.HITCH_HOLD_S - 1.0, slowest, again)
+    assert s._margin_to_keep() == usual
+    s._note_hitch(70.0)
+    assert s._margin_to_keep() == usual
+
+
+def test_the_quicker_voice_loses_no_speech_when_the_gpu_stalls(onnx_models):
+    """It kept only half as much waiting speech as the usual voice: 0.4 s without the graphics card cost a quarter of a
+    second of what was said, and three of them in a minute switched it off."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    streamer.set_quick(True)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        _starts, lengths = _word_starts(streamer, 5, _hitching(streamer, [2.2], 420.0))
+        assert streamer.fell_behind == 0 and streamer.error_count == 0
+        assert sum(lengths) > 5 * 500 - 60, lengths
+    finally:
+        streamer.unload()

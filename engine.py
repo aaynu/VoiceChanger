@@ -1673,6 +1673,8 @@ class ONNXVoiceStreamer:
     HUBERT_LENGTH_NAME = "sample_length"  # its input's free dimension, in the vec-768-layer-12.onnx everyone uses
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
+    BACKLOG_SAMPLES = 30720  # 640 ms of speech waiting to be converted: too much, only the newest BACKLOG_KEPT is
+    BACKLOG_KEPT = 16320     # 340 ms (one hop and the chunk after it, 80 or 160 ms at a time alike)
     DIRECT_HOP = 1024        # a model that is not RVC converts this much at a time (21 ms at 48 kHz)
     DIRECT_WINDOW = 4096     # and hears this much of the newest sound for it
     DIRECT_PREROLL_MIN_MS = 20.0  # and its output starts this long after the first of them, at least
@@ -1685,6 +1687,12 @@ class ONNXVoiceStreamer:
     PREROLL_MAX_MS = 160.0
     PREROLL_FACTOR = 1.3
     PREROLL_EXTRA_MS = 15.0
+    # A conversion slower than PREROLL_MIN_MS now and then (a game that compiles shaders or loads a level) leaves a hole
+    # in a word. The second within HITCH_HOLD_S widens the margin that is kept in the pauses to what covers them, until
+    # none came for that long.
+    HITCH_HOLD_S = 180.0
+    HITCH_APART_S = 2.0      # slow conversions closer together are one hitch
+    HITCH_MARGIN_MAX_MS = 250.0
     # How often the worker looks for a whole chunk. With time.sleep, which is exact: Event.wait(0.005) takes 16 ms on
     # Windows, and a chunk picked up that late came out of the output margin (with the GPU full the margin was down to
     # 0 ms at its lowest over 40 s of speech, and 16 ms or more is left now)
@@ -1758,6 +1766,7 @@ class ONNXVoiceStreamer:
         self.fell_behind = 0  # times speech was skipped because the conversions could not keep up with it
         self._skipped_at: Tuple[float, ...] = ()  # time.monotonic() of the last three of them
         self._convert_peak_ms: float = 0.0  # the slowest recent conversion (decays; see _update_preroll)
+        self._hitch: Tuple[float, float, bool] = (0.0, 0.0, False)  # when, how many ms, and not the first (HITCH_HOLD_S)
         self._update_preroll(0.0)
 
         # Precompute raised-cosine overlap-add crossfade envelopes
@@ -2165,7 +2174,7 @@ class ONNXVoiceStreamer:
                 continue
 
             # Real-Time Bound: If input accumulated a large backlog, skip older samples
-            if avail > hop * 4:
+            if avail > self.BACKLOG_SAMPLES:
                 self.fell_behind += 1
                 self._skipped_at = (*self._skipped_at[-2:], time.monotonic())
                 if hop < type(self).HOP_SAMPLES and self._skips_often():
@@ -2175,7 +2184,7 @@ class ONNXVoiceStreamer:
                     self._skipped_at = ()
                     self._size_chunks()
                     hop, total_chunk = self.HOP_SAMPLES, self.CHUNK_SAMPLES
-                self._in_ring.skip_to_latest(total_chunk + hop)
+                self._in_ring.skip_to_latest(self.BACKLOG_KEPT)
                 prev_tail = None
                 self._reset_stream_state()
 
@@ -2227,7 +2236,7 @@ class ONNXVoiceStreamer:
                     # map holds the GPU for a moment), the output ran dry, and everything said since was played that much
                     # later. For good: after one stall of 0.4 s the voice was half a second late for the rest of the
                     # match. A pause in the speech is where it catches up, by being that much shorter.
-                    late = self._out_ring.available_read() - self._out_ring.preroll - self._block
+                    late = self._out_ring.available_read() - self._margin_to_keep() - self._block
                     self._out_ring.write(quiet[: max(spoken, hop - max(late, 0))])
                     continue
 
@@ -2249,6 +2258,7 @@ class ONNXVoiceStreamer:
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
                 self.convert_ms = (time.perf_counter() - t_convert) * 1000.0
                 self._update_preroll(self.convert_ms)
+                self._note_hitch(self.convert_ms)
                 if self._feed_generation != seen_generation:
                     continue  # this chunk is from before a pause that ended while it was converted: drop it
                 if stop.is_set():
@@ -2380,11 +2390,33 @@ class ONNXVoiceStreamer:
         the time the reader reaches it, so the margin after the first hop must cover the slowest conversion (the first
         hop is usually a pause, written at once without the model). The output used to wait for two hops instead, a
         fixed 160 ms margin: 340 ms of delay plus the conversion even when the model takes 20 ms on a GPU. A margin
-        that turns out short costs one gap, after which the reader runs that much later and the margin holds."""
+        that turns out short costs one gap, after which the reader runs that much later: the margin then holds, until a
+        pause brings it back to _margin_to_keep."""
         self._convert_peak_ms = max(float(convert_ms), self._convert_peak_ms * self.PEAK_DECAY)
         margin = self.PREROLL_FACTOR * self._convert_peak_ms + self.PREROLL_EXTRA_MS
         margin = min(max(margin, self.PREROLL_MIN_MS if self.is_rvc else self.DIRECT_PREROLL_MIN_MS), self.PREROLL_MAX_MS)
         self._out_ring.preroll = int(margin * self.sr / 1000.0)
+
+    def _note_hitch(self, convert_ms: float) -> None:
+        if convert_ms <= self.PREROLL_MIN_MS:
+            return
+        now = time.monotonic()
+        at, slowest, again = self._hitch
+        if now - at > self.HITCH_HOLD_S:
+            slowest, again = 0.0, False
+        elif now - at > self.HITCH_APART_S:
+            again = True
+        self._hitch = (now, max(slowest, convert_ms), again)
+
+    def _margin_to_keep(self) -> int:
+        """How much of what is queued a pause leaves (in samples): the pre-roll. More when conversions hitch again and
+        again: cut down to the pre-roll after each, every one of them broke a word, where only the first used to. One
+        stall in a long while is not worth being late for."""
+        at, slowest, again = self._hitch
+        if not again or time.monotonic() - at > self.HITCH_HOLD_S:
+            return self._out_ring.preroll
+        margin = min(slowest + self.PREROLL_EXTRA_MS, self.HITCH_MARGIN_MAX_MS)
+        return max(self._out_ring.preroll, int(margin * self.sr / 1000.0))
 
     def _join_head(self, prev_tail: Optional[np.ndarray], head: np.ndarray) -> np.ndarray:
         """The chunk's first 20 ms crossfaded with the previous chunk's last 20 ms (or faded in when there is none).
@@ -2747,6 +2779,7 @@ class ONNXVoiceStreamer:
         self._skipped_at = ()
         self.convert_ms = 0.0
         self._convert_peak_ms = 0.0
+        self._hitch = (0.0, 0.0, False)
         self._stop_worker()
         self.loaded_path = ""
         self.load_message = ""
