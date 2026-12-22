@@ -25,6 +25,7 @@ from .widgets import (
     StatBlock,
     StatusPill,
     icon_by_name,
+    model_folder,
     muted,
     set_switch,
 )
@@ -55,6 +56,7 @@ class LiveView(PageBase):
         self._busy = False
         self._button_key = None
         self._tag = ""
+        self._model_path = ""
         self._stats_at = 0.0
         self._tiles: Dict[str, PresetTile] = {}
         self._tile_actions: Dict[str, str] = {}   # built-in tile key -> the hotkey action that selects it
@@ -166,7 +168,7 @@ class LiveView(PageBase):
     # ------------------------------------------------------------------ slots (bridge -> view)
     def _pick_onnx_model(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Select ONNX Voice Model", str(Path.cwd()), "ONNX Models (*.onnx)"
+            self, "Select ONNX Voice Model", model_folder(self._model_path), "ONNX Models (*.onnx)"
         )
         if path:
             self.onnxModelSelected.emit(path)
@@ -196,6 +198,7 @@ class LiveView(PageBase):
     def apply_onnx(self, data: dict) -> None:
         path = data.get("path", "")
         msg = data.get("message", "")
+        self._model_path = path
         if path:
             name = Path(path).name
             if msg.startswith("NEED_HUBERT"):
@@ -257,6 +260,11 @@ class LiveView(PageBase):
                 row.contentLabel.setText(f"{keys}  ·  {caption}" if keys else caption)
                 switch = self.muteSwitch if action == "mute" else self.bypassSwitch
                 switch.setToolTip(f"Hotkey: {keys}" if keys else "No hotkey is set. Choose one in Settings > Global hotkeys.")
+            item = by_id.get("ai_voice")
+            keys = item["text"] if item and item["bound"] else ""
+            self.onnxSwitch.setToolTip(
+                f"Hotkey: {keys}" if keys else "No hotkey is set. You can choose one in Settings > Global hotkeys."
+            )
             for key, action in self._tile_actions.items():
                 item = by_id.get(action)
                 tile = self._tiles.get(key)
@@ -374,6 +382,8 @@ class LiveView(PageBase):
             self.statusPill.set_status("Starting…", "busy")
         elif state == "error":
             self.statusPill.set_status("Couldn't start", "error")
+        elif state == "waiting":  # the device stopped: the engine starts again by itself once it is back
+            self.statusPill.set_status("Waiting for your device…", "busy")
         else:
             self.statusPill.set_status("Stopped", "idle")
 

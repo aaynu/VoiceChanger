@@ -322,7 +322,230 @@ def test_a_device_that_stops_calling_back_stops_the_engine_with_a_message(isolat
         note = b.wait("notify", where=lambda n: n["title"] == "Your audio device stopped")
         assert note["level"] == "error" and "unplugged" in note["text"]
         assert not b.obj.engine.is_running and duplex.closed
-        assert b.last("engine_state_changed")["state"] == "stopped"
+        assert b.last("engine_state_changed")["state"] == "waiting"  # for the device, to start again by itself
+    finally:
+        b.close()
+
+
+def _lose_the_device(b, fake_sd):
+    """Runs the engine until its stream stops calling back, and the watchdog (checked by hand) gives up on it."""
+    duplex = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+    duplex.run_block(np.zeros((256, duplex.kwargs["channels"][0]), np.float32))
+    time.sleep(0.25)
+    for _ in range(2):  # two silent checks in a row
+        b.call("_check_audio_alive")
+        pump(timeout=0.05)
+    note = b.wait("notify", where=lambda n: n["title"] == "Your audio device stopped")
+    assert duplex.closed and b.last("engine_state_changed")["state"] == "waiting"
+    return note
+
+
+@pytest.fixture
+def watched_by_hand(monkeypatch):
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_WATCHDOG_INTERVAL_MS", 10_000_000)  # checks by hand
+    monkeypatch.setattr(engine_bridge, "AUDIO_LOST_AFTER_S", 0.2)
+    monkeypatch.setattr(engine_bridge, "AUDIO_RETRY_S", (0.0,))  # every check tries
+
+
+def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home, fake_sd, qapp, watched_by_hand):
+    """After a device stopped (a USB mic unplugged, the PC asleep, another app holding it) the player had to leave the
+    match for the tray window and press Start. The engine starts again by itself as soon as its devices are back, and
+    only on those: never quietly on another microphone."""
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)  # the USB headset's mic
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        note = _lose_the_device(b, fake_sd)
+        assert "by itself" in note["text"]
+        fake_sd.devices[5]["max_input_channels"] = 0  # unplugged
+        streams = len(fake_sd.streams)
+        for _ in range(3):
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+        assert not b.obj.engine.is_running and len(fake_sd.streams) == streams
+        assert b.last("devices_changed")["selected"]["input"] == 0  # what is there now, for a Start by hand
+        assert b.last("engine_state_changed")["state"] == "waiting"
+        fake_sd.devices[5]["max_input_channels"] = 1  # plugged back in
+        b.call("_check_audio_alive")
+        note = b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert note["text"] == "The audio engine started on Headset Microphone (USB Headset)."
+        assert b.obj.engine.is_running
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (5, 2)
+        assert b.last("devices_changed")["selected"]["input"] == 5
+        assert b.last("engine_state_changed")["state"] == "running"
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_a_problem_report_says_the_engine_waits_for_its_device_and_why_a_start_failed(isolated_home, fake_sd, qapp,
+                                                                                       watched_by_hand):
+    """A report sent while V-COMMS waited for an unplugged device said "Audio engine: stopped", and none said why the
+    last start failed: the first thing to know about a "no audio" report."""
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        _lose_the_device(b, fake_sd)
+        fake_sd.devices[5]["max_input_channels"] = 0  # still unplugged
+        for _ in range(2):
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+        b.call("prepare_report", "Qt")
+        diag = b.wait("report_ready")["diagnostics"]
+        assert "Audio engine: waiting for its devices to come back, 2 tries so far" in diag, diag
+        assert "Last start error" not in diag
+        fake_sd.fail_open = "Error opening InputStream: Device unavailable [PaErrorCode -9985]"
+        b.call("toggle_engine")  # a start by hand ends the wait, and fails
+        b.wait("notify", where=lambda n: n["title"] == "Couldn't start the audio engine")
+        b.call("prepare_report", "Qt")
+        diag = b.wait("report_ready", count=2)["diagnostics"]
+        assert "Audio engine: stopped after a failed start" in diag, diag
+        assert "Last start error: " in diag and "PaErrorCode -9985" in diag
+        fake_sd.fail_open = ""
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        b.call("prepare_report", "Qt")
+        diag = b.wait("report_ready", count=3)["diagnostics"]
+        assert "Audio engine: running" in diag and "Last start error" not in diag
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_the_ai_voice_model_stays_loaded_while_waiting_for_the_device(isolated_home, fake_sd, qapp, watched_by_hand,
+                                                                    onnx_models, monkeypatch):
+    """Starting again must not load the AI voice's model again: seconds of silence (HuBERT alone is ~360 MB)."""
+    b = Bridge()
+    try:
+        b.call("load_onnx_model", str(onnx_models["rvc_okada"]))
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        streamer = b.obj.engine.dsp.onnx_streamer
+        loads = []
+        monkeypatch.setattr(type(streamer), "load_model", lambda self, path: (loads.append(path), (False, "no"))[1])
+        _lose_the_device(b, fake_sd)
+        assert streamer.active
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert b.obj.engine.dsp.onnx_streamer is streamer and streamer.active and loads == []
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_a_headset_that_connects_after_launch_is_waited_for(isolated_home, fake_sd, qapp, watched_by_hand):
+    """A Bluetooth or USB headset often connects a few seconds after Windows signs in, after V-COMMS has started with
+    Windows: the engine left running on its mic waits for it, instead of failing to start or starting on another mic.
+    Quitting while it waits keeps it meant to run: the next launch waits again."""
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)  # the headset's mic
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    finally:
+        b.close()  # signed out with the engine running
+    fake_sd.devices[5]["max_input_channels"] = 0  # not connected yet at the next sign-in
+    streams = len(fake_sd.streams)
+    for _launch in range(2):
+        b = Bridge()
+        try:
+            note = b.wait("notify", where=lambda n: n["title"] == "Waiting for your audio device")
+            assert note["level"] == "warning"  # a tray balloon while the window is hidden
+            assert note["text"].startswith("Headset Microphone (USB Headset) isn't connected yet")
+            assert b.last("engine_state_changed")["state"] == "waiting"
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+            assert not b.obj.engine.is_running and len(fake_sd.streams) == streams
+        finally:
+            b.close()
+    b = Bridge()
+    try:
+        b.wait("notify", where=lambda n: n["title"] == "Waiting for your audio device")
+        fake_sd.devices[5]["max_input_channels"] = 1  # connected
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (5, 2)
+        assert b.last("engine_state_changed")["state"] == "running"
+    finally:
+        b.close()  # quit while running
+    b = Bridge()
+    try:
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert b.notes("warning") == []
+    finally:
+        b.close()
+
+
+def test_a_device_picked_while_waiting_is_tried_at_once_and_a_reset_ends_the_wait(isolated_home, fake_sd, qapp,
+                                                                                 watched_by_hand, monkeypatch):
+    """While the engine waits for an unplugged headset, the player picking another mic is tried at the next check,
+    not after the 30 s between tries; a reset goes back to the first-launch state: stopped, and not resumed at the
+    next launch."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_RETRY_S", (60.0,))
+    for reset in (False, True):
+        b = Bridge()
+        try:
+            b.call("select_device", "input", 5)  # the headset's mic
+            b.call("toggle_engine")
+            b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+            fake_sd.devices[5]["max_input_channels"] = 0  # unplugged
+            _lose_the_device(b, fake_sd)
+            if reset:
+                b.call("reset_all", False)
+                b.wait("notify", where=lambda n: n["title"] == "Settings reset")
+                assert b.last("engine_state_changed")["state"] == "stopped"
+                b.obj._recover_at = 0.0  # even when a try is due
+                b.call("_check_audio_alive")
+                pump(timeout=0.05)
+                assert not b.obj.engine.is_running
+            else:
+                b.call("select_device", "input", 0)  # the built-in mic, while the headset is away
+                b.call("_check_audio_alive")
+                b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+                assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (0, 2)
+                b.call("toggle_engine")
+                b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+        finally:
+            b.close()
+            fake_sd.devices[5]["max_input_channels"] = 1
+    b = Bridge()  # the launch after the reset
+    try:
+        pump(timeout=0.3)
+        assert not b.obj.engine.is_running and b.last("engine_state_changed")["state"] == "stopped"
+    finally:
+        b.close()
+
+
+def test_a_start_by_hand_while_waiting_for_the_device_ends_the_wait(isolated_home, fake_sd, qapp, watched_by_hand):
+    b = Bridge()
+    try:
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        _lose_the_device(b, fake_sd)
+        b.call("toggle_engine")  # Start, by hand
+        b.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "running")
+        streams = len(fake_sd.streams)
+        b.call("_check_audio_alive")
+        pump(timeout=0.05)
+        assert len(fake_sd.streams) == streams  # no second start of its own
+        b.call("toggle_engine")  # and Stop: it stays stopped
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+        for _ in range(3):
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+        assert not b.obj.engine.is_running and len(fake_sd.streams) == streams
+        assert b.last("engine_state_changed")["state"] == "stopped" and b.notes("success") == []
     finally:
         b.close()
 
@@ -510,6 +733,344 @@ def test_startup_profile_is_autoloaded(isolated_home, fake_sd, qapp):
         b.close()
 
 
+HEADSET_MIC_LABEL = "Headset Microphone (USB Headset) [Windows WASAPI]"
+
+
+def test_the_devices_picked_are_kept_for_the_next_run(isolated_home, fake_sd, qapp):
+    """Nothing kept the Devices page's choices between runs unless a profile was saved over the startup one: every
+    launch (Start with Windows too) went back to the first microphone Windows lists, the default buffer size and Hear
+    Myself off, so a USB headset's mic had to be picked again each time, and the voice went out on the built-in mic
+    until it was."""
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"] == {"input": 0, "output": 2, "monitor": 1}
+        b.call("select_device", "input", 5)  # the headset's mic
+        b.call("select_device", "monitor", 4)  # and its headphones for Hear Myself
+        b.call("set_block_size", 512)
+        b.call("set_flag", "hear_myself", True)
+        b.call("set_monitor_volume", 0.4)
+        assert pump(lambda: b.obj.config.monitor_volume == pytest.approx(0.4))
+    finally:
+        b.close()
+    b = Bridge()  # the next launch
+    try:
+        devices = b.last("devices_changed")
+        assert devices["selected"] == {"input": 5, "output": 2, "monitor": 4}
+        assert devices["block_size"] == 512
+        flags = b.last("flags_changed")
+        assert flags["hear_myself"] is True and flags["monitor_volume"] == pytest.approx(0.4)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        duplex = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        assert duplex.kwargs["device"] == (5, 2) and duplex.kwargs["blocksize"] == 512
+        assert pump(lambda: b.obj.engine.monitor_stream is not None)  # Hear Myself on the headphones
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_the_first_launch_starts_on_windows_default_mic_and_headphones(isolated_home, fake_sd, qapp):
+    """The Devices page and the first-run setup showed the first devices Windows lists, not the ones it uses: a
+    webcam's mic could be picked over the headset the player set as the default in Sound settings."""
+    fake_sd.hostapis[0]["default_input_device"] = 5  # the headset's mic
+    fake_sd.hostapis[0]["default_output_device"] = 4  # and its headphones
+    assert eng.AudioEngineManager.default_devices() == (5, 4)
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"] == {"input": 5, "output": 2, "monitor": 4}
+    finally:
+        b.close()
+    fake_sd.hostapis[0]["default_input_device"] = -1  # none set
+    fake_sd.hostapis[0]["default_output_device"] = 2  # the cable: never the headphones
+    assert eng.AudioEngineManager.default_devices() == (None, 2)
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"] == {"input": 0, "output": 2, "monitor": 1}
+    finally:
+        b.close()
+
+
+def test_a_kept_device_that_is_unplugged_comes_back_by_itself(isolated_home, fake_sd, qapp):
+    """While the headset is unplugged the app falls back to the first microphone; running on that one must not make it
+    the kept choice, or the headset would have to be picked again once it is back."""
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)
+        assert pump(lambda: b.obj.config.input_device_name == HEADSET_MIC_LABEL)
+    finally:
+        b.close()
+    fake_sd.devices[5]["max_input_channels"] = 0  # unplugged
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"]["input"] == 0
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (0, 2)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+    fake_sd.devices[5]["max_input_channels"] = 1  # plugged back in
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"]["input"] == 5
+    finally:
+        b.close()
+
+
+def test_the_performance_switches_are_kept_for_the_next_run(isolated_home, fake_sd, qapp):
+    """Lite mode and the Stability buffer sit on the Settings page next to the theme and Mica, which were kept between
+    runs; both went back to off at every launch, so an older PC ran without them until the player noticed."""
+    from engine_bridge import LITE_TELEMETRY_INTERVAL_MS, TELEMETRY_INTERVAL_MS
+
+    b = Bridge()
+    try:
+        b.call("set_flag", "lite_mode", True)
+        b.call("set_flag", "stability_buffer", True)
+        b.call("set_flag", "mic_muted", True)  # not kept: a launch that starts muted would look broken
+        assert pump(lambda: b.obj.config.stability_buffer and b.obj.config.mic_muted)
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        flags = b.last("flags_changed")
+        assert flags["lite_mode"] is True and flags["stability_buffer"] is True and flags["mic_muted"] is False
+        assert b.obj._telemetry_timer.interval() == LITE_TELEMETRY_INTERVAL_MS
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["latency"] == eng.STABILITY_LATENCY_S
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+        b.call("set_flag", "lite_mode", False)
+        b.call("set_flag", "stability_buffer", False)
+        assert pump(lambda: not b.obj.config.stability_buffer)
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("flags_changed")["lite_mode"] is False and b.last("flags_changed")["stability_buffer"] is False
+        assert b.obj._telemetry_timer.interval() == TELEMETRY_INTERVAL_MS
+    finally:
+        b.close()
+
+
+def test_the_engine_left_running_starts_again_at_the_next_launch(isolated_home, fake_sd, qapp):
+    """Start with Windows only had the hotkeys ready: the engine waited for Start in a window the player never opened
+    (the tray has no Start), so the game heard silence from the cable. An engine left running starts again at the next
+    launch; one the player stopped does not."""
+    b = Bridge()
+    try:
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    finally:
+        b.close()  # quitting, or Windows signing out, with the engine running
+    b = Bridge()
+    try:
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].started and b.notes("error") == []
+        b.call("toggle_engine")  # the player stops it
+        b.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        pump(timeout=0.3)
+        assert not b.obj.engine.is_running
+        assert [v["state"] for v in b.got["engine_state_changed"]] == ["stopped"]
+    finally:
+        b.close()
+
+
+def test_an_engine_that_cannot_start_again_at_launch_says_why_once(isolated_home, fake_sd, qapp, monkeypatch):
+    """The flag is off on disk while the start runs: a start that takes the whole process down (a driver crash) is not
+    tried again at every launch. A start that fails says why, and the next launch does not try again either."""
+    settings = appdata.qsettings()
+    settings.setValue("engine/running", True)
+    settings.sync()
+    on_disk = []
+    real_start = eng.AudioEngineManager.start_engine
+
+    def start_engine(self, *args):
+        on_disk.append(appdata.settings_path().read_text(encoding="utf-8"))  # what a crash right now would leave
+        return real_start(self, *args)
+
+    monkeypatch.setattr(eng.AudioEngineManager, "start_engine", start_engine)
+    fake_sd.fail_open = "Device unavailable"
+    b = Bridge()
+    try:
+        note = b.wait("notify", where=lambda n: n["level"] == "error")
+        assert note["title"] == "Couldn't start the audio engine" and "Device unavailable" in note["text"]
+        assert len(on_disk) == 1 and "running=false" in on_disk[0]
+    finally:
+        b.close()
+    fake_sd.fail_open = ""
+    b = Bridge()
+    try:
+        pump(timeout=0.3)
+        assert not b.obj.engine.is_running and len(on_disk) == 1
+    finally:
+        b.close()
+
+
+def test_the_voice_picked_and_tuned_is_kept_for_the_next_run(isolated_home, fake_sd, qapp):
+    """Every launch went back to the first built-in preset: a player who uses another voice, or tuned its sliders,
+    sounded like Omen until they noticed, and with the engine starting by itself that is the first thing heard."""
+    other = "Female Cute (Airy)"
+    b = Bridge()
+    try:
+        assert b.last("preset_changed") == eng.AppConfig().active_preset != other
+        b.call("apply_preset", other)
+        b.call("set_param", "pitch_semitones", 5.5)
+        b.call("set_param", "reverb_mix", 0.2)
+        assert pump(lambda: b.obj.config.current_params.reverb_mix == 0.2)
+    finally:
+        b.close()  # within the save delay: the moves still waiting are kept on the way out
+    b = Bridge()
+    try:
+        assert b.last("preset_changed") == other
+        params = b.last("params_changed")
+        assert params["pitch_semitones"] == 5.5 and params["reverb_mix"] == 0.2
+        untouched = {k: v for k, v in vars(eng.TACTICAL_PRESETS[other]).items() if k not in ("name", "pitch_semitones", "reverb_mix")}
+        assert {k: params[k] for k in untouched} == untouched
+        assert b.obj.engine.dsp._snapshot.params == b.obj.config.current_params  # what the engine plays
+        b.call("reset_to_preset")  # back to the preset's own sliders
+        assert pump(lambda: b.obj.config.current_params == eng.TACTICAL_PRESETS[other])
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("preset_changed") == other
+        assert b.obj.config.current_params == eng.TACTICAL_PRESETS[other]
+    finally:
+        b.close()
+
+
+def test_a_saved_preset_is_the_voice_at_the_next_launch_until_it_is_deleted(isolated_home, fake_sd, qapp, monkeypatch):
+    """The player's own preset comes back too, and a slider moved is on disk once it settles, without waiting for a
+    clean quit (a crash or a forced shutdown keeps it)."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "VOICE_SAVE_DELAY_MS", 50)
+    b = Bridge()
+    try:
+        b.call("apply_preset", "Tactical Comms (Radio)")
+        b.call("set_param", "drive_db", 3.0)
+        b.call("save_preset", "My radio")
+        b.wait("notify", where=lambda n: n["title"] == "Preset saved")
+        b.call("set_param", "output_gain_db", -2.5)
+        ini = appdata.settings_path()
+        assert pump(lambda: ini.is_file() and 'output_gain_db\\": -2.5' in ini.read_text(encoding="utf-8"), timeout=3)
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("preset_changed") == "My radio"
+        assert b.last("params_changed")["drive_db"] == 3.0 and b.last("params_changed")["output_gain_db"] == -2.5
+        b.call("delete_preset", "My radio")  # the voice falls back to the first built-in one
+        b.wait("notify", where=lambda n: n["title"] == "Preset deleted")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        first = next(iter(eng.TACTICAL_PRESETS))
+        assert b.last("preset_changed") == first and b.obj.config.current_params == eng.TACTICAL_PRESETS[first]
+    finally:
+        b.close()
+
+
+def test_a_damaged_kept_voice_is_ignored(isolated_home, fake_sd, qapp):
+    settings = appdata.qsettings()
+    default = eng.AppConfig().active_preset
+    for preset, params in (("Female Cute (Airy)", "{ broken"), ("Female Cute (Airy)", "[1, 2]"), ("", '{"pitch_semitones": 3}'),
+                           ("Female Cute (Airy)", "[" * 100000 + "]" * 100000)):
+        settings.setValue("voice/preset", preset)
+        settings.setValue("voice/params", params)
+        settings.sync()
+        b = Bridge()
+        try:
+            assert b.last("preset_changed") == default and b.notes("error") == []
+            assert b.obj.config.current_params == eng.TACTICAL_PRESETS[default]
+        finally:
+            b.close()
+    settings.setValue("voice/preset", "Female Cute (Airy)")  # numbers out of range are clamped like a profile's
+    settings.setValue("voice/params", '{"pitch_semitones": 99, "reverb_mix": "loud", "drive_db": 1e400}')
+    settings.sync()
+    b = Bridge()
+    try:
+        params = b.last("params_changed")
+        assert params["pitch_semitones"] == 12.0 and params["reverb_mix"] == eng.VoiceParameters().reverb_mix
+        assert params["drive_db"] == eng.VoiceParameters().drive_db
+    finally:
+        b.close()
+
+
+def test_damaged_kept_settings_are_ignored(isolated_home, fake_sd, qapp):
+    """settings.ini is plain text anyone can edit: a value that is not one keeps the default, as in a profile."""
+    settings = appdata.qsettings()
+    for key, value in (("devices/input", ["Headset", "Microphone"]), ("devices/block_size", "abc"),
+                       ("monitor/volume", "nan"), ("monitor/hear_myself", "maybe")):
+        settings.setValue(key, value)
+    settings.sync()
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"]["input"] == 0 and b.last("devices_changed")["block_size"] == 256
+        flags = b.last("flags_changed")
+        assert flags["hear_myself"] is False and flags["monitor_volume"] == eng.AppConfig().monitor_volume
+        assert b.notes("error") == []
+    finally:
+        b.close()
+    settings.setValue("devices/block_size", "999999")  # out of range
+    settings.setValue("monitor/volume", "2.5")  # clamped like a profile's
+    settings.setValue("monitor/hear_myself", "true")
+    settings.sync()
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["block_size"] == 256
+        assert b.last("flags_changed")["monitor_volume"] == 1.0 and b.last("flags_changed")["hear_myself"] is True
+    finally:
+        b.close()
+
+
+def test_reset_and_profiles_set_what_the_next_run_starts_with(isolated_home, fake_sd, qapp):
+    """The last choice wins over the startup profile (a snapshot from whenever it was saved); loading a profile makes
+    its settings the last choice, and a reset brings the next run back to the defaults too."""
+    appdata.roaming_dir().mkdir(parents=True, exist_ok=True)
+    eng.save_profile(eng.AppConfig(block_size=128, input_device_name=HEADSET_MIC_LABEL), appdata.profile_path())
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"]["input"] == 5 and b.last("devices_changed")["block_size"] == 128
+        b.call("select_device", "input", 0)
+        b.call("set_block_size", 512)
+        assert pump(lambda: b.obj.config.block_size == 512)
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("profile_changed")["autoloaded"] is True
+        assert b.last("devices_changed")["selected"]["input"] == 0 and b.last("devices_changed")["block_size"] == 512
+        path = isolated_home / "cwd" / "streaming.json"
+        eng.save_profile(eng.AppConfig(block_size=1024, input_device_name=HEADSET_MIC_LABEL, hear_myself=True), path)
+        b.call("load_profile", str(path))
+        b.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"]["input"] == 5 and b.last("devices_changed")["block_size"] == 1024
+        assert b.last("flags_changed")["hear_myself"] is True
+        b.call("reset_all", False)
+        b.wait("notify", where=lambda n: n["title"] == "Settings reset")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("devices_changed")["selected"] == {"input": 0, "output": 2, "monitor": 1}
+        assert b.last("devices_changed")["block_size"] == 256 and b.last("flags_changed")["hear_myself"] is False
+    finally:
+        b.close()
+
+
 def test_a_model_that_fails_while_the_ai_voice_plays_keeps_the_current_one(bridge, onnx_models):
     """Picking a model that cannot load while the AI voice played left the player with no AI voice (switched off and
     the old model gone). The current model now keeps playing and the message says so; with nothing playing, the
@@ -567,6 +1128,132 @@ def test_ai_model_paths(bridge, onnx_models):
     bridge.call("prepare_report", "Qt test")
     diag = bridge.wait("report_ready")["diagnostics"]
     assert "AI model: loaded (RVC)" in diag
+
+
+def test_the_ai_voice_model_picked_is_offered_again_at_the_next_launch(isolated_home, fake_sd, qapp, onnx_models):
+    """The model had to be browsed for again at every launch: the AI page said "No model selected." The last one is
+    kept now, so the AI voice switch alone turns it back on (the switch itself starts as the player left it)."""
+    model = str(onnx_models["rvc_okada"])
+    b = Bridge()
+    try:
+        b.call("load_onnx_model", model)
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        b.call("set_flag", "enable_onnx", False)
+        b.wait("onnx_changed", where=lambda v: not v["enabled"])
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        onnx = b.last("onnx_changed")
+        assert onnx["path"] == model and onnx["enabled"] is False and not b.obj.engine.dsp.onnx_streamer.active
+        b.call("set_flag", "enable_onnx", True)
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        assert b.obj.engine.dsp.onnx_streamer.loaded_path == model and b.notes("warning") == []
+        b.call("reset_all", False)  # and a reset forgets it
+        b.wait("notify", where=lambda n: n["title"] == "Settings reset")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("onnx_changed")["path"] == ""
+    finally:
+        b.close()
+
+
+def test_the_ai_voice_left_on_is_on_again_at_the_next_launch(isolated_home, fake_sd, qapp, onnx_models, monkeypatch):
+    """Every launch went back to a preset voice, even with the engine starting by itself: the game heard a preset
+    until the player noticed. The AI voice left on is switched on again (its model loads first, while the engine
+    already plays the preset voice); left off, it stays off. The flag is off on disk while the model loads, so a model
+    that takes the process down is not loaded again at every launch."""
+    from engine_bridge import AI_VOICE_KEY, _remembered_value
+
+    model = str(onnx_models["rvc_okada"])
+    b = Bridge()
+    try:
+        b.call("load_onnx_model", model)
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    finally:
+        b.close()
+    seen = []
+    load = eng.ONNXVoiceStreamer.load_model
+
+    def watched_load(streamer, path):
+        seen.append(_remembered_value(appdata.qsettings().value(AI_VOICE_KEY), bool))
+        return load(streamer, path)
+
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "load_model", watched_load)
+    b = Bridge()
+    try:
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")  # the engine started again too
+        streamer = b.obj.engine.dsp.onnx_streamer
+        assert streamer.active and streamer.loaded_path == model and b.obj.config.enable_onnx
+        assert seen == [False] and b.notes("error") == []
+        assert b.last("flags_changed")["enable_onnx"] is True
+        b.call("set_flag", "enable_onnx", False)
+        b.wait("onnx_changed", where=lambda v: not v["enabled"])
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        pump(timeout=0.3)
+        assert not b.obj.config.enable_onnx and not b.obj.engine.dsp.onnx_streamer.active and len(seen) == 1
+        assert b.last("onnx_changed")["path"] == model
+    finally:
+        b.close()
+
+
+def test_an_ai_voice_whose_model_is_gone_says_so_once(isolated_home, fake_sd, qapp, onnx_models, tmp_path):
+    """The AI voice was on, and its model was moved or deleted since: the launch says so (the preset voice plays), and
+    the next launch does not try again."""
+    model = tmp_path / "moved.onnx"
+    model.write_bytes(Path(onnx_models["direct"]).read_bytes())
+    b = Bridge()
+    try:
+        b.call("load_onnx_model", str(model))
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+    finally:
+        b.close()
+    model.unlink()
+    b = Bridge()
+    try:
+        b.wait("notify", where=lambda n: n["title"] == "Model Load Failed")
+        assert not b.obj.config.enable_onnx and b.last("onnx_changed")["enabled"] is False
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        pump(timeout=0.3)
+        assert b.notes("error") == [] and not b.obj.config.enable_onnx
+    finally:
+        b.close()
+
+
+def test_a_kept_ai_voice_choice_wins_over_the_startup_profile(isolated_home, fake_sd, qapp, onnx_models):
+    """Like the devices and hotkeys: the startup profile switches the AI voice on, the player switched it off last
+    time, and it stays off."""
+    model = str(onnx_models["direct"])
+    appdata.profile_path().parent.mkdir(parents=True, exist_ok=True)
+    eng.save_profile(eng.AppConfig(enable_onnx=True, onnx_model_path=model), appdata.profile_path())
+    b = Bridge()
+    try:
+        assert b.obj._profile_autoloaded and b.obj.config.enable_onnx  # no choice kept yet: the profile's
+        b.call("set_flag", "enable_onnx", False)
+        b.wait("flags_changed", where=lambda v: v["enable_onnx"] is False)
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.obj._profile_autoloaded and not b.obj.config.enable_onnx
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert not b.obj.engine.dsp.onnx_streamer.active
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
 
 
 def test_ai_voice_that_cannot_load_at_start_is_explained(bridge, onnx_models):
@@ -651,6 +1338,43 @@ def test_hotkey_presses_switch_presets_and_toggles(bridge):
     assert pump(lambda: bridge.obj.config.mic_muted)
     bridge.obj._hotkey_pressed.emit(listener.HK_MUTE)
     assert pump(lambda: not bridge.obj.config.mic_muted)
+
+
+def test_a_preset_hotkey_while_the_ai_voice_plays_switches_to_that_preset(bridge, onnx_models):
+    """With the AI voice on, the presets are bypassed: a preset hotkey changed a preset nobody could hear, in a
+    fullscreen match where the player cannot see why. It switches to that voice; the AI model stays loaded."""
+    bridge.call("load_onnx_model", str(onnx_models["rvc_okada"]))
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    streamer = bridge.obj.engine.dsp.onnx_streamer
+    second = list(eng.TACTICAL_PRESETS)[1]
+    bridge.obj._hotkey_pressed.emit(eng.Win32HotkeyListener.HK_PRESET_2)
+    bridge.wait("preset_changed", where=lambda v: v == second)
+    assert not bridge.obj.config.enable_onnx and bridge.last("flags_changed")["enable_onnx"] is False
+    assert streamer.active and bridge.obj.engine.dsp.onnx_streamer is streamer
+    bridge.call("set_flag", "enable_onnx", True)  # back at once: nothing to load
+    assert pump(lambda: bridge.obj.config.enable_onnx) and bridge.notes("warning") == []
+
+
+def test_the_ai_voice_has_a_hotkey_of_its_own(bridge, onnx_models):
+    """The AI voice could only be switched in the window: trying it, or going back to a preset, meant leaving a
+    fullscreen match. Its hotkey is not set until the player picks one (any default could belong to the game)."""
+    assert bridge.obj.config.hotkeys["ai_voice"] == "" and hk.default_bindings()["ai_voice"] == ""
+    rows = {r["id"]: r for r in bridge.last("catalog_ready")["hotkeys"]}
+    assert rows["ai_voice"]["action"] == "AI voice toggle" and rows["ai_voice"]["icon"] == "ROBOT"
+    assert rows["ai_voice"]["default_text"] == "Not set"
+    listener = eng.Win32HotkeyListener
+    bridge.obj._hotkey_pressed.emit(listener.HK_AI_VOICE)  # no model picked yet: says so
+    bridge.wait("notify", where=lambda n: n["title"] == "No Model Selected")
+    bridge.call("load_onnx_model", str(onnx_models["rvc_okada"]))
+    bridge.wait("onnx_changed", where=lambda v: v["enabled"])
+    bridge.obj._hotkey_pressed.emit(listener.HK_AI_VOICE)
+    assert pump(lambda: not bridge.obj.config.enable_onnx)
+    assert bridge.wait("flags_changed", where=lambda f: not f["enable_onnx"])
+    bridge.obj._hotkey_pressed.emit(listener.HK_AI_VOICE)
+    assert pump(lambda: bridge.obj.config.enable_onnx and bridge.obj.engine.dsp.onnx_streamer.active)
+    bridge.call("change_hotkey", "ai_voice", hk.MOD_CONTROL | hk.MOD_ALT, 0x7A)  # Ctrl + Alt + F11
+    assert pump(lambda: bridge.obj.config.hotkeys["ai_voice"] == "Ctrl+Alt+F11")
+    assert hk.to_table(bridge.obj.config.hotkeys)[listener.HK_AI_VOICE] == (hk.MOD_CONTROL | hk.MOD_ALT, 0x7A)
 
 
 def test_problem_report(bridge):

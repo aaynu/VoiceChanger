@@ -112,19 +112,27 @@ def set_native_window_icons(hwnd: int) -> None:
         user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_icon_small)
 
 
+def apply_native_window_icons(window) -> bool:
+    """
+    The exe's own icon on the window's native handle, so the taskbar button keeps it in every Windows 11 shell state.
+    Only in the built exe: run from source, the process's module is python.exe (or pythonw.exe), whose icon resource 1
+    is Python's logo, and it replaced the V-COMMS icon Qt had already given the window and its taskbar button.
+    Returns whether the icons were set.
+    """
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return False
+    try:
+        set_native_window_icons(int(window.winId()))
+    except Exception:
+        return False
+    return True
+
+
 def run_gui(background: bool = False) -> int:
     app, window = build_gui(background)
     if not background:  # started at sign-in: stay in the tray
         window.show()
-
-    # Explicitly set the native Win32 window icon handles on the HWND to ensure
-    # the taskbar button displays the icon under all Windows 11 shell states.
-    if sys.platform == "win32":
-        try:
-            set_native_window_icons(int(window.winId()))
-        except Exception:
-            pass
-
+    apply_native_window_icons(window)
     return app.exec()
 
 

@@ -173,6 +173,39 @@ def test_model_row_text(window):
     assert live.modelRow.contentLabel.fullText() == "No model selected."
 
 
+def test_the_model_picker_opens_where_the_last_model_is(window, tmp_path, monkeypatch):
+    """Both voice-model pickers open in the folder of the model picked last. With no model (or once its folder is
+    gone) they pass no folder, so Windows opens the one last used there, not the working directory (System32 for an
+    app started with Windows)."""
+    from PyQt6.QtWidgets import QFileDialog
+
+    from views.widgets import model_folder
+
+    asked = []
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda parent, title, folder, filt: (asked.append(folder), ("", ""))[1]))
+    live, settings = window.liveView, window.settingsView
+
+    def pick():
+        asked.clear()
+        live.modelButton.click()
+        settings.modelButton.click()
+        return asked
+
+    assert pick() == ["", ""]
+    models = tmp_path / "My Models"
+    models.mkdir()
+    model = models / "voice.onnx"
+    model.write_bytes(b"")
+    live.apply_onnx({"path": str(model), "enabled": False, "message": ""})
+    settings.apply_onnx({"path": str(model), "enabled": False})
+    assert pick() == [str(models), str(models)]
+    model.unlink()
+    models.rmdir()
+    assert pick() == ["", ""]
+    assert model_folder("") == "" and model_folder("voice.onnx") == ""
+    assert model_folder(str(tmp_path / "gone" / "voice.onnx")) == ""
+
+
 def test_engine_button_and_meters(window, fake_sd):
     live = window.liveView
     live.engineButton.click()
@@ -336,6 +369,17 @@ def test_hotkey_editor(window, seed):
     assert not editor.active and editor.button.text() == "Change"
 
 
+def test_the_ai_voice_hotkey_has_a_row_and_shows_on_the_live_page(window):
+    sv, lv = window.settingsView, window.liveView
+    row, editor, detail = sv._hotkey_rows["ai_voice"]
+    assert row.titleLabel.text() == "AI voice toggle" and "Not set until you pick one" in detail
+    assert editor.chip._text == "Not set"
+    assert pump(lambda: "No hotkey is set" in lv.onnxSwitch.toolTip())
+    window.bridge.hotkeys_changed.emit({**window.bridge._hotkeys_payload(), "items": [
+        {"id": "ai_voice", "text": "Ctrl + Alt + F11", "bound": True, "registered": True, "conflict": ""}]})
+    assert pump(lambda: lv.onnxSwitch.toolTip() == "Hotkey: Ctrl + Alt + F11")
+
+
 def test_appearance_controls(window):
     sv = window.settingsView
     for i, key_name in enumerate(("light", "dark", "auto")):
@@ -347,6 +391,55 @@ def test_appearance_controls(window):
     sv.liteSwitch.setChecked(True)
     assert pump(lambda: window._lite)
     assert all(t.backgroundColorAni.duration() == 0 for t in window.liveView._tiles.values())
+
+
+def test_lite_mode_is_still_on_at_the_next_launch(isolated_home, fake_sd, qapp):
+    """The theme and Mica were kept between runs and Lite mode, on the same page, was not: an older PC got the full
+    fades and Mica back at every launch until the player switched it on again."""
+    w = build_window()
+    try:
+        w.settingsView.liteSwitch.setChecked(True)
+        assert pump(lambda: w._lite and w.bridge.config.lite_mode)
+    finally:
+        close_window(w)
+    w = build_window()
+    try:
+        assert pump(lambda: w._lite) and w.settingsView.liteSwitch.isChecked()
+        assert all(t.backgroundColorAni.duration() == 0 for t in w.liveView._tiles.values())
+    finally:
+        close_window(w)
+
+
+def test_the_engine_starts_and_stops_from_the_tray(window):
+    """With the window hidden in the tray (Start with Windows, or closed) the engine could only be started by opening
+    the window first: the tray menu had Restore and Exit only."""
+    from qfluentwidgets import FluentIcon
+
+    window.hide()
+    action = window.trayEngineAction
+    assert action in window.tray.contextMenu().actions()
+    assert action.text() == "Start engine" and action.isEnabled()
+    action.trigger()
+    assert pump(lambda: action.text() == "Stop engine" and window.bridge.engine.is_running)
+    assert action.fluentIcon is FluentIcon.PAUSE and not window.isVisible()
+    action.trigger()
+    assert pump(lambda: action.text() == "Start engine" and not window.bridge.engine.is_running)
+    assert action.fluentIcon is FluentIcon.POWER_BUTTON
+    window.apply_path_test_state({"running": True})  # the test owns the devices meanwhile
+    assert not action.isEnabled()
+    window.apply_path_test_state({"running": False})
+    assert action.isEnabled()
+
+
+def test_waiting_for_a_lost_device_is_shown(window):
+    """While the engine waits for its device to come back (it starts again by itself), the Live page and the tray say
+    so instead of a plain Stopped, and Start stays available for another device."""
+    payload = dict(window.bridge._engine_payload(), state="waiting", running=False)
+    window.bridge.engine_state_changed.emit(payload)
+    assert pump(lambda: window.liveView.statusPill._text == "Waiting for your device…")
+    assert window.liveView.engineButton.isEnabled() and window.liveView.engineButton.text() == "Start audio engine"
+    assert "waiting" in window.tray.toolTip()
+    assert window.engineNavItem.text() == "Start engine" and window.engineNavItem.isEnabled()
 
 
 def test_ai_note_is_current(window):
@@ -527,6 +620,44 @@ def test_quitting_mid_download_stops_the_download_first(window, monkeypatch):
     assert quick.cancelled.is_set() and quick.isFinished()
     assert stuck.cancelled.is_set() and stuck.isRunning() and stuck.parent() is None  # let go, not destroyed
     assert stuck.wait(5000)  # it ends on its own (and before this test hands the window to the fixture)
+
+
+def test_escape_on_the_download_dialog_cancels_the_download(window, monkeypatch):
+    """Esc closed the HuBERT dialog without cancelling the download (only the Cancel button did): ~360 MB went on
+    downloading unseen, and when it finished the model loaded and switched the AI voice on by itself."""
+    import main_window
+    from PyQt6.QtCore import QThread
+
+    class SlowWorker(QThread):
+        progress = pyqtSignal(int, float, float)
+        finished = pyqtSignal(bool, str)
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self.cancelled = threading.Event()
+
+        def cancel(self):
+            self.cancelled.set()
+
+        def run(self):
+            self.cancelled.wait(10)
+
+    monkeypatch.setattr(main_window, "HuBERTDownloadWorker", SlowWorker)
+    for dismiss in ("escape", "cancel button"):
+        window.prompt_hubert_download("voice.onnx")
+        dialog = window.findChildren(main_window.HuBERTDownloadDialog)[-1]
+        assert pump(lambda: dialog.isVisible())
+        dialog.yesButton.click()
+        worker = window._hubert_workers[-1]
+        assert worker.isRunning() and not worker.cancelled.is_set()
+        if dismiss == "escape":
+            key(dialog, Qt.Key.Key_Escape)
+        else:
+            dialog.cancelButton.click()
+        assert pump(lambda: not dialog.isVisible()), dismiss
+        assert worker.cancelled.is_set(), dismiss
+        assert worker.wait(5000)
+    assert not window.bridge.config.enable_onnx
 
 
 def test_second_launch_shows_the_window(window):
