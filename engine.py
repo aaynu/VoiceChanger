@@ -4488,6 +4488,12 @@ PROFILE_LIMITS: Dict[str, Tuple[float, float]] = {
 }
 
 
+# What a profile neither sets nor keeps: the two switches of the moment. A profile saved earlier, loaded in the middle
+# of a match, opened the microphone of a player who had muted it, and one saved while muted (or bypassed) started V-COMMS
+# silent (or with the untouched voice) at every launch, whatever the switch said at the last quit.
+PROFILE_SKIPS = ("mic_muted", "bypass_effects")
+
+
 def _is_number(value) -> bool:
     """A finite int or float that a float can hold. JSON integers have no size limit: a hand-edited profile with a
     400-digit number used to raise OverflowError at the first float() of it, out of load_profile_into, and the app
@@ -4542,7 +4548,7 @@ def load_profile_into(config: AppConfig, path: Path) -> bool:
         return False
     updates = {}
     for f in fields(AppConfig):
-        if f.name in ("current_params", "hotkeys") or f.name not in raw:
+        if f.name in ("current_params", "hotkeys", *PROFILE_SKIPS) or f.name not in raw:
             continue
         updates[f.name] = _profile_value(f.name, getattr(config, f.name), raw[f.name])
     params_raw = raw.get("current_params")
@@ -4558,7 +4564,7 @@ def load_profile_into(config: AppConfig, path: Path) -> bool:
 def save_profile(config: AppConfig, path: Path) -> None:
     """Atomic, like the preset library and hotkeys.json: the old file stays whole until the new one is complete."""
     path = Path(path)
-    data = json.dumps(asdict(config), indent=2)
+    data = json.dumps({k: v for k, v in asdict(config).items() if k not in PROFILE_SKIPS}, indent=2)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

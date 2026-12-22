@@ -1774,3 +1774,28 @@ def test_flags_and_telemetry(bridge):
     count = len(bridge.got["status_updated"])
     pump(timeout=0.3)
     assert len(bridge.got["status_updated"]) == count
+
+
+# ------------------------------------------------------------------------------------------------ iterations 141-160
+def test_a_profile_never_touches_the_mute_or_bypass_switch(isolated_home, fake_sd, qapp):
+    """A profile saved earlier and loaded in the middle of a match opened the microphone of a player who had muted it, and
+    one saved while muted started every launch muted, though the player had unmuted before quitting."""
+    old = appdata.profile_path().parent / "old.json"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    # what V-COMMS wrote until now: both switches are in the file
+    old.write_text(json.dumps({"mic_muted": False, "bypass_effects": False, "monitor_volume": 0.4}), encoding="utf-8")
+    appdata.profile_path().write_text(json.dumps({"mic_muted": True, "bypass_effects": True}), encoding="utf-8")
+    b = Bridge()
+    try:
+        assert b.obj._profile_autoloaded and not b.obj.config.mic_muted and not b.obj.config.bypass_effects
+        for flag in ("mic_muted", "bypass_effects"):
+            b.call("set_flag", flag, True)
+        assert pump(lambda: b.obj.config.mic_muted and b.obj.config.bypass_effects)
+        b.call("load_profile", str(old))
+        assert pump(lambda: b.obj.config.monitor_volume == 0.4)
+        assert b.obj.config.mic_muted and b.obj.config.bypass_effects and b.last("flags_changed")["mic_muted"] is True
+        b.call("save_profile", str(old))
+        b.wait("notify", where=lambda n: n["title"] == "Profile saved")
+        assert not {"mic_muted", "bypass_effects"} & set(json.loads(old.read_text(encoding="utf-8")))
+    finally:
+        b.close()
