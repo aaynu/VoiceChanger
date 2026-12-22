@@ -395,6 +395,13 @@ class Toasts:
         expiry.setSingleShot(True)
         expiry.timeout.connect(lambda b=bar: self._expire(b))
         expiry.start(duration_ms)
+        bar.expiry = expiry
+
+    def expire_within(self, duration_ms: int) -> None:
+        """No toast stays longer than this from now on."""
+        for bar in self._bars:
+            if bar.expiry.remainingTime() > duration_ms:
+                bar.expiry.start(duration_ms)
 
     def relayout(self) -> None:
         y = self.TOP

@@ -9,6 +9,7 @@ import ctypes
 import gc
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, QRectF, Qt, QTimer, QUrl, pyqtSignal
@@ -98,6 +99,10 @@ def make_app_icon() -> QIcon:
     return icon
 
 
+WARNING_TOAST_MS = 8000
+UNSEEN_TOAST_MS = 30 * 60 * 1000  # a warning in a window behind the game stays until the player is back at it
+
+
 class MainWindow(FluentWindow):
     # window -> bridge (the only way the shell talks to the engine besides the views' own signals)
     engineToggleRequested = pyqtSignal()
@@ -110,6 +115,7 @@ class MainWindow(FluentWindow):
     # Qt sends change events while the base class is still being constructed, before __init__ gets to set these
     _lite = False
     _trim_timer = None
+    _unseen = ()
     _path_test_busy = False   # the audio path test owns the devices: no Start or Stop meanwhile
 
     def __init__(self) -> None:
@@ -132,6 +138,7 @@ class MainWindow(FluentWindow):
         self._theme_key = saved_theme
         self._mica_pref = settings.value("appearance/mica", True, type=bool)
         self._last_error_toast = 0.0
+        self._unseen: deque = deque(maxlen=Toasts.MAX_VISIBLE)  # messages that came while the window was away
         self._lite = False   # Lite mode: set by apply_flags once the bridge reports the saved setting
         self._trim_timer = QTimer(self)
         self._trim_timer.setSingleShot(True)
@@ -377,12 +384,27 @@ class MainWindow(FluentWindow):
             )
 
     def show_notification(self, data: dict) -> None:
+        """A toast in the window. A warning that nobody can see there (the window is minimized, in the tray, or behind the
+        game) is a tray message too, and is there when the player comes back to the window: "Your audio device stopped"
+        used to come and go inside a minimized window, and nothing said later why the team had heard nothing."""
         level, title, text = data["level"], data["title"], data.get("text", "")
-        if not self.isVisible():
-            if level in ("error", "warning"):
-                self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Warning, 4000)
-            return
-        self.toasts.show(level, title, text, 8000 if level in ("error", "warning") else 4000)
+        important = level in ("error", "warning")
+        on_screen = self.isVisible() and not self.isMinimized()
+        looked_at = on_screen and QApplication.activeWindow() is not None
+        if important and not looked_at:
+            self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Warning, 4000)
+        if on_screen:
+            self.toasts.show(level, title, text, UNSEEN_TOAST_MS if important and not looked_at else
+                             WARNING_TOAST_MS if important else 4000)
+        elif important or self._unseen:  # (what follows a warning, "Your voice is back", belongs to it)
+            self._unseen.append((level, title, f"{text} ({time.strftime('%H:%M')})".strip()))
+
+    def _show_unseen(self) -> None:
+        """The player is back at the window: the messages that came meanwhile, for as long as any other toast."""
+        unseen, self._unseen = list(self._unseen), deque(maxlen=Toasts.MAX_VISIBLE)
+        for level, title, text in unseen:
+            self.toasts.show(level, title, text, WARNING_TOAST_MS)
+        self.toasts.expire_within(WARNING_TOAST_MS)
 
     # ------------------------------------------------------------------ problem reports
     def request_report(self) -> None:
@@ -502,6 +524,8 @@ class MainWindow(FluentWindow):
         costs the audio engine nothing (hotkeys and audio keep running regardless)."""
         window_shown = self.isVisible() and not self.isMinimized()
         if window_shown:  # state changes that arrived while nobody could see them (hotkeys in a match)
+            if self.isActiveWindow():
+                self._show_unseen()
             if self._trim_timer is not None:
                 self._trim_timer.stop()
             for page in (self.liveView, self.voiceView, self.devicesView, self.settingsView):

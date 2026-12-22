@@ -701,3 +701,46 @@ def test_the_first_window_is_whole_on_the_screen(isolated_home, qapp, monkeypatc
     assert QRect(*area).contains(QRect(w.pos(), w.size())), (w.pos(), w.size())
     assert w.width() == min(1100, area[2]) and w.minimumHeight() <= area[3]
     w.deleteLater()
+
+
+def test_a_warning_nobody_could_see_is_there_when_the_player_is_back(window, monkeypatch):
+    """The headset drops out in the middle of a match: the message came and went inside the minimized window."""
+    balloons = []
+    monkeypatch.setattr(window.tray, "showMessage", lambda title, *rest: balloons.append(title))
+    titles = lambda: [b.title for b in window.toasts._bars]  # noqa: E731
+    notify = lambda level, title: window.show_notification({"level": level, "title": title, "text": "x"})  # noqa: E731
+    for away in (window.showMinimized, window.hide):
+        for bar in list(window.toasts._bars):
+            bar.close()
+        balloons.clear()
+        away()
+        pump(timeout=0.05)
+        notify("success", "3 inputs found")  # nothing to come back for
+        notify("error", "Your audio device stopped")
+        notify("success", "Your voice is back")
+        assert balloons == ["Your audio device stopped"] and titles() == []
+        window.showNormal()
+        monkeypatch.setattr(window, "isActiveWindow", lambda: True)  # (the test PC may keep another window in front)
+        window._sync_telemetry()
+        assert titles() == ["Your audio device stopped", "Your voice is back"]
+        window._sync_telemetry()
+        assert len(titles()) == 2  # once
+
+
+def test_a_warning_behind_the_game_waits_for_the_player(window, monkeypatch):
+    import main_window
+
+    balloons, active = [], [None]
+    monkeypatch.setattr(window.tray, "showMessage", lambda title, *rest: balloons.append(title))
+    monkeypatch.setattr(main_window.QApplication, "activeWindow", staticmethod(lambda: active[0]))
+    monkeypatch.setattr(window, "isActiveWindow", lambda: active[0] is not None)
+    window.show_notification({"level": "warning", "title": "Your audio device stopped", "text": ""})
+    window.show_notification({"level": "info", "title": "Applies at the next start", "text": ""})
+    assert balloons == ["Your audio device stopped"]
+    left = [b.expiry.remainingTime() for b in window.toasts._bars]
+    assert left[0] > 60_000 and left[1] <= 4000
+    active[0] = window
+    window._sync_telemetry()  # the player clicks the window
+    assert all(b.expiry.remainingTime() <= 8000 for b in window.toasts._bars)
+    window.show_notification({"level": "warning", "title": "Seen at once", "text": ""})
+    assert len(balloons) == 1 and window.toasts._bars[-1].expiry.remainingTime() <= 8000
