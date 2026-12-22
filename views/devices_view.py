@@ -12,7 +12,6 @@ from qfluentwidgets import (
     ComboBox,
     FluentIcon,
     IndeterminateProgressBar,
-    InfoBar,
     InfoBarIcon,
     InfoBarPosition,
     PrimaryPushButton,
@@ -21,7 +20,7 @@ from qfluentwidgets import (
 )
 
 from styles import GAP, GAP_SM
-from .widgets import Card, ElidedComboBox, GroupCard, PageBase, PageSlider, muted, set_switch
+from .widgets import Card, ElidedComboBox, GroupCard, PageBase, PageSlider, PlainInfoBar, muted, set_switch
 
 STAGE_TITLES = {"Mic": "Microphone", "DSP": "Voice effects", "Cable": "Virtual cable"}
 STEP_ICONS = {
@@ -32,7 +31,7 @@ STEP_ICONS = {
 }
 
 
-class InlineInfoBar(InfoBar):
+class InlineInfoBar(PlainInfoBar):
     """InfoBar that sits in a layout. The stock one shrinks to its text, so ask for the full row width instead."""
 
     def __init__(self, *args, **kwargs):

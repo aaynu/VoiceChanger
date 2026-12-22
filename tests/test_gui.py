@@ -764,3 +764,50 @@ def test_the_mouse_wheel_scrolls_the_page_and_leaves_the_sliders_alone(window):
     pitch = window.voiceView.rows["pitch_semitones"].slider
     key(pitch, Qt.Key.Key_Right)
     assert pitch.value() == before[list(window.voiceView.rows).index("pitch_semitones")] + 1
+
+
+def test_a_name_from_a_shared_file_is_shown_as_it_is_written(window, tmp_path):
+    """Qt draws a label's text as HTML when it looks like it: a preset file from someone else, named '<img src=...>', put
+    that picture into the toast, the tile and the Voice page (and could name one on another computer)."""
+    from PyQt6.QtGui import QTextDocument
+    from PyQt6.QtWidgets import QLabel, QWidget
+
+    import presets as pr
+
+    name = '<img src="a.png"><b>x</b>'
+    path = tmp_path / "shared.json"
+    pr.write_export(path, name, eng.TACTICAL_PRESETS["Female Natural (Clear)"])
+    window.liveView.presetImportRequested.emit(str(path))
+    assert pump(lambda: window.bridge.config.active_preset == name and name in window.liveView._tiles)
+    window.stackedWidget.setCurrentWidget(window.voiceView)
+    pump(timeout=0.05)
+    window.liveView._delete_preset(name)
+    window.show_notification({"level": "info", "title": name, "text": name})
+    shown = [label for label in window.findChildren(QLabel) if "<img" in label.text() or "<b>" in label.text()]
+    assert len(shown) >= 5  # the import's toast, this one's title and text, the page's caption, the dialog (and the tile)
+    for label in shown:
+        assert label.textFormat() == Qt.TextFormat.PlainText, label.text()
+    tips = [w.toolTip() for w in window.findChildren(QWidget) if "img" in w.toolTip()]
+    for tip in tips:
+        doc = QTextDocument()
+        doc.setHtml(tip) if Qt.mightBeRichText(tip) else doc.setPlainText(tip)
+        assert "<img" in doc.toPlainText(), tip
+
+
+def test_tooltips_show_names_as_they_are_written(qapp):
+    from PyQt6.QtGui import QTextDocument
+
+    from views.widgets import ElidedCaption, ElidedComboBox
+
+    name = '<img src="a.png"> a very long device name & <b>more</b>'
+    for widget in (ElidedCaption(name), ElidedComboBox(120)):
+        widget.setText(name)
+        widget.resize(60, 30)
+        widget._elide()
+        doc = QTextDocument()
+        doc.setHtml(widget.toolTip())
+        assert Qt.mightBeRichText(widget.toolTip()) and doc.toPlainText() == name
+        widget.setText("Microphone (R & D)" * 3)
+        widget._elide()
+        assert widget.toolTip() == "Microphone (R & D)" * 3  # nothing to escape
+        widget.deleteLater()

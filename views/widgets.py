@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -82,10 +83,22 @@ from styles import (
 # small helpers
 # ======================================================================================================
 
+def plain(label: QLabel) -> QLabel:
+    """Shows its text as it is written. A Qt label takes text that looks like HTML for HTML, and names come from files and
+    devices: a shared preset named '<img src=...>' put that picture into the window, wherever the picture was."""
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    return label
+
+
+def plain_tip(text: str) -> str:
+    """The same for a tooltip, which has no such setting."""
+    return html.escape(text) if Qt.mightBeRichText(text) else text
+
+
 def muted(label: CaptionLabel) -> CaptionLabel:
     """Secondary text colour, light/dark aware."""
     label.setTextColor(QColor(96, 96, 96), QColor(206, 206, 206))
-    return label
+    return plain(label)
 
 
 def icon_by_name(name: str, default=FluentIcon.MICROPHONE):
@@ -127,6 +140,7 @@ class _ElideMixin:
     def _start_eliding(self, text: str) -> None:
         self._full = ""
         self._mode = Qt.TextElideMode.ElideRight
+        plain(self)
         self.setText(text)
 
     def setElideMode(self, mode: Qt.TextElideMode) -> None:
@@ -147,7 +161,7 @@ class _ElideMixin:
         shown = metrics.elidedText(self._full, self._mode, max(self.width() - 2, 24))
         if shown != self.text():
             QLabel.setText(self, shown)
-        self.setToolTip(self._full if shown != self._full else "")
+        self.setToolTip(plain_tip(self._full) if shown != self._full else "")
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
@@ -357,6 +371,15 @@ class ReflowGrid(QWidget):
 # notifications
 # ======================================================================================================
 
+class PlainInfoBar(InfoBar):
+    """InfoBar for text with names in it (see ``plain``)."""
+
+    def _adjustText(self) -> None:  # sets the text of both labels; called by the constructor, too
+        plain(self.titleLabel)
+        plain(self.contentLabel)
+        super()._adjustText()
+
+
 class Toasts:
     """
     Transient InfoBars at the window's top-right, without the library's slide and fade animations. Those
@@ -382,7 +405,7 @@ class Toasts:
             oldest = self._bars[0]
             oldest.close()
             self._forget(oldest)  # does nothing when closing it already removed it
-        bar = InfoBar(icon, title, text, Qt.Orientation.Horizontal, True, -1, InfoBarPosition.NONE, self._window)
+        bar = PlainInfoBar(icon, title, text, Qt.Orientation.Horizontal, True, -1, InfoBarPosition.NONE, self._window)
         bar.setGraphicsEffect(None)  # InfoBar keeps an opacity effect attached, which forces offscreen rendering
         bar.closedSignal.connect(lambda b=bar: self._forget(b))
         self._bars.append(bar)
@@ -952,7 +975,7 @@ class ElidedComboBox(ComboBox):
         metrics = QFontMetrics(self.font())
         shown = metrics.elidedText(self._full, Qt.TextElideMode.ElideMiddle, max(self.width() - 52, 40))
         QPushButton.setText(self, shown)
-        self.setToolTip(self._full if shown != self._full else "")
+        self.setToolTip(plain_tip(self._full) if shown != self._full else "")
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
