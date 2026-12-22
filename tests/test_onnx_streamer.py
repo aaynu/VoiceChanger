@@ -927,3 +927,118 @@ def test_the_voice_catches_up_after_the_gpu_stalled(onnx_models):
         assert all(420 < n < 700 for n in (lengths[0], *lengths[-3:])), lengths  # a pause got shorter, no word did
     finally:
         streamer.unload()
+
+
+def test_the_quicker_voice_is_switched_while_you_talk(onnx_models):
+    """The AI voice ran a quarter of a second behind the mic, whatever the graphics card. With the switch in Settings on
+    it converts 80 ms at a time instead of 160, and comes out that much sooner. The model stays loaded."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        assert streamer.hop_samples == 7680 and streamer.quick_fits
+        host, usual = streamer._host, streamer.delay_ms()
+        plan = [(2.7, True), (5.7, False)]
+
+        def switch(t):
+            if plan and t >= plan[0][0]:
+                streamer.set_quick(plan.pop(0)[1])
+
+        starts, lengths = _word_starts(streamer, 9, switch)
+        assert streamer.error_count == 0, streamer.last_error
+        assert len(starts) == 9, starts
+        behind = [start - 1000 * k for k, start in enumerate(starts)]
+        slow, quick = behind[:3] + behind[6:], behind[3:6]
+        assert max(quick) < min(slow) - 40 and np.mean(slow) - np.mean(quick) > 60, behind
+        assert all(420 < n < 700 for n in lengths), lengths  # no word lost its start, its end or anything between
+        assert streamer._host is host and streamer.hop_samples == 7680 and streamer.delay_ms() < usual + 30
+    finally:
+        streamer.unload()
+
+
+@pytest.mark.parametrize("seed", SEEDS[:2])
+def test_the_quicker_voice_has_the_right_pitch_and_no_gaps(onnx_models, seed):
+    rng = np.random.default_rng(seed)
+    streamer = eng.ONNXVoiceStreamer(48000)
+    streamer.set_quick(True)  # (kept through a load)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    try:
+        f, semis = float(rng.uniform(100, 280)), float(rng.uniform(-5, 5))
+        streamer.set_pitch(semis)
+        raw = (0.2 * signal.sawtooth(2 * np.pi * f * np.arange(48000) / 48000)).astype(np.float32)
+        out = _stream(streamer, raw)
+        first = int(np.flatnonzero(np.abs(out) > 1e-6)[0])
+        assert streamer.error_count == 0 and streamer.fell_behind == 0, streamer.last_error
+        assert 4800 - 256 <= first < 7680 + 2880, first
+        assert streamer.delay_ms() == pytest.approx(
+            100.0 + streamer._out_ring.preroll / 48.0 + streamer.convert_ms
+        )
+        steady = out[first + 960 :]
+        steady = steady[: len(steady) // 480 * 480].reshape(-1, 480)
+        level = np.sqrt(np.mean(steady * steady, axis=1))
+        assert level.min() > 0.3 * np.median(level)
+        want = f * 2 ** (semis / 12)
+        middles = [out[a + 1400 : a + 3440] for a in range(first, len(out) - 3840, 3840)]
+        assert abs(np.median([tone_freq(m) for m in middles]) - want) / want < 0.03
+    finally:
+        streamer.unload()
+
+
+def test_a_pc_too_slow_for_the_quicker_voice_keeps_the_usual_one(onnx_models, monkeypatch):
+    """Found out at loading, or later, when a game leaves too little of the graphics card: then after three gaps in a
+    minute. Switched off and on again, it is tried once more."""
+    model = str(onnx_models["rvc_okada"])
+    s = eng.ONNXVoiceStreamer(48000)
+    s.set_quick(True)
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "QUICK_CONVERT_MS", 0.001)
+    assert s.load_model(model)[0] and s.quick and not s.quick_fits and s.hop_samples == 7680
+    monkeypatch.undo()
+    assert s.load_model(model)[0] and s.quick_fits and s.hop_samples == 3840
+    try:
+        real, slow = s._convert, [0.12]
+
+        def convert(*args, **kwargs):
+            time.sleep(slow[0])
+            return real(*args, **kwargs)
+
+        s._convert = convert
+        voice = (0.2 * signal.sawtooth(2 * np.pi * 150 * np.arange(24000) / 48000.0)).astype(np.float32)
+        for times in (1, 2, 3):
+            assert s.hop_samples == 3840 and s.quick_fits
+            s._in_ring.write(voice)  # half a second of speech at once
+            deadline = time.monotonic() + 10
+            while s.fell_behind < times and time.monotonic() < deadline:
+                time.sleep(0.005)
+        deadline = time.monotonic() + 10
+        while s._in_ring.available_read() >= 8640 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert s.fell_behind == 3 and not s.quick_fits and s.hop_samples == 7680 and s.too_slow() == ""
+        assert s._out_ring._target_cushion == 7680 and len(s._ctx_16k) in (1280, 10240)
+        s.set_quick(False)
+        s.set_quick(True)
+        assert not s.quick_fits  # the last conversion took 120 ms: not now
+        slow[0] = 0.0
+        s._in_ring.write(voice)
+        deadline = time.monotonic() + 10
+        while s.convert_ms > 40.0 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        s.set_quick(False)
+        s.set_quick(True)
+        assert s.quick_fits
+        s.process_into(np.zeros(256, np.float32))
+        deadline = time.monotonic() + 10
+        while s.hop_samples != 3840 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert s.hop_samples == 3840 and s.error_count == 0, s.last_error
+    finally:
+        s.unload()
+
+
+def test_the_quicker_voice_is_only_for_rvc_voices(onnx_models):
+    """Any other model converts 21 ms at a time already."""
+    s = eng.ONNXVoiceStreamer(48000)
+    s.set_quick(True)
+    assert s.load_model(str(onnx_models["direct"]))[0]
+    try:
+        assert s.hop_samples == s.DIRECT_HOP and s._out_ring._target_cushion == s.DIRECT_HOP
+    finally:
+        s.unload()

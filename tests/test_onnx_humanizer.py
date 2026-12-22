@@ -227,20 +227,23 @@ def gpu_streamer(monkeypatch, delay=0.0):
     return s, logs
 
 
-@pytest.mark.parametrize("gpu", [True, False])
-def test_hubert_hears_the_sound_right_before_each_chunk(onnx_models, monkeypatch, gpu):
+@pytest.mark.parametrize("gpu, quick", [(True, False), (False, False), (True, True), (False, True)])
+def test_hubert_hears_the_sound_right_before_each_chunk(onnx_models, monkeypatch, gpu, quick):
     """80 ms of the past was all HuBERT got to tell sounds apart by. On a GPU it is 640 ms, for 1 ms more per chunk; the
     generator still gets the frames of the last 80 ms and the chunk. What it hears is the stream itself, no gap or
-    repeat, over quiet stretches (which are not converted) too."""
+    repeat, over quiet stretches (which are not converted) too. The quicker voice converts half as much at a time, and
+    both models get as much sound as ever: it can be switched while they stay loaded."""
     s, logs = gpu_streamer(monkeypatch)
+    if quick:
+        s.set_quick(True)
     if not gpu:
         monkeypatch.setattr(OnGPU, "get_providers", lambda self: ["CPUExecutionProvider"])
     assert s.load_model(str(onnx_models["rvc_okada"]))[0]
     try:
         s._stop_worker()
         s._reset_stream_state()
-        past = 10240 if gpu else 1280
-        assert len(s._ctx_16k) == past
+        past = (10240 if gpu else 1280) + (1280 if quick else 0)
+        assert len(s._ctx_16k) == past and s.hop_samples == (3840 if quick else 7680)
         rng = np.random.default_rng(7)
         hops = 14
         audio = (0.1 * rng.standard_normal(s.HOP_SAMPLES * hops + s.CHUNK_SAMPLES)).astype(np.float32)
@@ -256,6 +259,7 @@ def test_hubert_hears_the_sound_right_before_each_chunk(onnx_models, monkeypatch
             fed = logs["hubert"][-1]["source"].ravel()
             at = k * s.HOP_SAMPLES_16K
             assert np.array_equal(fed[160:-160], heard[at : at + past + s.CHUNK_SAMPLES_16K]), k
+            assert len(fed) == (13120 if gpu else 4160) + 320
             assert next(v for v in logs["voice"][-1].values() if v.ndim == 3).shape == (1, 26, 768)
     finally:
         s.unload()

@@ -332,6 +332,7 @@ class AppConfig:
     enable_onnx: bool = False
     lite_mode: bool = False          # for older PCs: slower meters, no fades or Mica, memory trimmed while hidden
     stability_buffer: bool = False   # asks Windows for a bigger audio buffer: fewer dropouts, a little more delay
+    quick_ai: bool = False           # the AI voice converts 80 ms at a time instead of 160: less delay, more GPU work
     hotkeys: Dict[str, str] = field(default_factory=hk.default_bindings)  # action id -> "Ctrl+Alt+F1" ("" = Not set)
     current_params: VoiceParameters = field(
         default_factory=lambda: VoiceParameters(**asdict(TACTICAL_PRESETS["Deep Shadow (Omen)"]))
@@ -1695,7 +1696,23 @@ class ONNXVoiceStreamer:
     F0_MAX_HZ = 1100.0
     YIN_THRESHOLD = 0.15        # a dip of the normalised difference below this is a period
     BROKEN_AFTER = 5            # conversions failed in a row (0.8 s of speech): the model will not recover by itself
+    HANGOVER_CHUNKS = 2         # chunks still converted after the voiced end of a word
+    MEAN_F0_KEEP = 0.88         # how much of the speaker's mean pitch and level so far stays with each chunk
+    MEAN_LEVEL_KEEP = 0.90
     YIN_LOOSE_THRESHOLD = 0.35  # no dip that deep: the deepest one still counts if it is below this (breathy voice)
+
+    # The quicker AI voice (a switch in Settings): 80 ms of speech at a time, 80 ms less delay. The models hear as much
+    # sound as ever, only more of it from the past, so both keep the shapes they were loaded with and it can be switched
+    # while the voice plays. Measured with a real voice on an RTX 5060: as close to the conversion of the whole recording
+    # as with 160 ms, 184 ms behind the mic instead of 263, for 21% of the GPU instead of 16% (12% without a voice).
+    QUICK_SIZES = {
+        "HOP_SAMPLES": 3840, "CHUNK_SAMPLES": 4800, "CTX_SAMPLES_48K": 7680,
+        "HOP_SAMPLES_16K": 1280, "CHUNK_SAMPLES_16K": 1600, "CTX_SAMPLES_16K": 2560, "HUBERT_PAST_16K": 11520,
+        "CHUNK_FRAMES_100HZ": 10, "CTX_FRAMES_100HZ": 16,
+        # what is counted in chunks lasts as long as before
+        "HANGOVER_CHUNKS": 4, "BROKEN_AFTER": 10, "PEAK_DECAY": 0.99, "MEAN_F0_KEEP": 0.938, "MEAN_LEVEL_KEEP": 0.949,
+    }
+    QUICK_CONVERT_MS = 40.0  # half of its hop: a PC that needs longer for a chunk keeps the usual sizes
 
     _slow_gpu = False  # found by the first model loaded (see SLOW_CONVERT_MS), and true for the next ones too
 
@@ -1727,6 +1744,10 @@ class ONNXVoiceStreamer:
         self._failed_in_a_row = 0
         self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
         self._block: int = 256  # and how much it takes at a time
+        self.quick = False  # the quicker AI voice is wanted (see QUICK_SIZES)
+        self.quick_fits = False  # and the PC converts quickly enough for it
+        self._resized = False  # the sizes change: the callback starts the output afresh, as after a pause
+        self._long_past = False  # HuBERT hears HUBERT_PAST_16K, not CTX_SAMPLES_16K
         self.loaded_path = ""  # the model file currently loaded ("" when none)
         self.load_message = ""  # what the load of that model said ("RVC Loaded on ...")
         # After a pause the callback publishes where the new audio starts (then bumps the generation); the worker skips
@@ -1786,6 +1807,30 @@ class ONNXVoiceStreamer:
         self.current_pitch_semitones = float(semitones)
         self.current_formant_semitones = float(formant_semitones)
 
+    def set_quick(self, on: bool) -> None:
+        """Switches the quicker AI voice on or off, also while the voice plays: that costs a gap as short as the delay."""
+        if bool(on) == self.quick:
+            return
+        self.quick = bool(on)
+        self.quick_fits = self._quick_enough()  # (it may have been given up: tried again)
+        self._resized = True
+
+    def _quick_enough(self) -> bool:
+        return 0.0 < (self.convert_ms or self._convert_peak_ms) <= self.QUICK_CONVERT_MS
+
+    def _size_chunks(self) -> None:
+        """Takes up the sizes the voice is converted in from now on. The worker's (or done while there is none)."""
+        quick = self.quick and self.quick_fits and self.is_rvc
+        for name, value in self.QUICK_SIZES.items():
+            if quick:
+                setattr(self, name, value)
+            else:
+                self.__dict__.pop(name, None)  # (the class has the usual ones)
+        past = self.HUBERT_PAST_16K if self._long_past else self.CTX_SAMPLES_16K
+        if len(self._ctx_16k) != past:
+            self._ctx_16k = np.zeros(past, dtype=np.float32)
+        self._out_ring._target_cushion = self.hop_samples
+
     def _reset_stream_state(self) -> None:
         self._ctx_16k.fill(0.0)
         self._rnd_cache = None
@@ -1811,7 +1856,7 @@ class ONNXVoiceStreamer:
         self._stop_worker()
         self._in_ring.reset()
         self._out_ring.reset()
-        self._out_ring._target_cushion = self.hop_samples
+        self._size_chunks()
         self._reset_stream_state()
         stop = threading.Event()
         self._stop_event = stop
@@ -1871,7 +1916,7 @@ class ONNXVoiceStreamer:
                 self._mean_log_f0 = curr_log_mean
                 self._slow_chunk_rms = max(chunk_rms, 0.008)
                 self._prosody_primed = True
-            self._mean_log_f0 = 0.88 * self._mean_log_f0 + 0.12 * curr_log_mean
+            self._mean_log_f0 = self.MEAN_F0_KEEP * self._mean_log_f0 + (1.0 - self.MEAN_F0_KEEP) * curr_log_mean
 
             # Subtle prosodic expressiveness when shifting up (e.g. male -> female RVC)
             range_scale = 1.08 if self.current_pitch_semitones > 1.5 else (0.95 if self.current_pitch_semitones < -1.5 else 1.0)
@@ -1934,9 +1979,9 @@ class ONNXVoiceStreamer:
 
     def _phase_locked_splice(self, synth_full: np.ndarray, prev_tail: Optional[np.ndarray]) -> np.ndarray:
         """
-        Extracts CHUNK_SAMPLES (8640) from context-padded synth_full (12480), starting at index CTX_SAMPLES_48K
-        (3840) or up to MAX_WSOLA_LAG samples before it, wherever its head best matches ``prev_tail`` (WSOLA phase
-        locking by cross-correlation). Read at one constant offset, so the pitch is exactly the model's.
+        Extracts CHUNK_SAMPLES from context-padded synth_full (12480), starting at index CTX_SAMPLES_48K or up to
+        MAX_WSOLA_LAG samples before it, wherever its head best matches ``prev_tail`` (WSOLA phase locking by
+        cross-correlation). Read at one constant offset, so the pitch is exactly the model's.
         """
         total_chunk = self.CHUNK_SAMPLES
         idx0 = self.CTX_SAMPLES_48K
@@ -1997,7 +2042,7 @@ class ONNXVoiceStreamer:
         self, synth: np.ndarray, raw_chunk: np.ndarray, pitch_18: np.ndarray, chunk_rms: float
     ) -> np.ndarray:
         """
-        Post-vocoder acoustic conditioning on the 180 ms (8640-sample) chunk:
+        Post-vocoder acoustic conditioning on the chunk (180 ms, or 100 with the quicker voice):
           1. Delay-aligned unvoiced sibilant (/s/, /sh/, /f/) & plosive (/p/, /t/, /k/) high-band bypass
           2. Pitch-synchronous glottal chink aspiration air (5.0 - 10.8 kHz modulated by glottal pulses)
           3. Lombard vocal-effort dynamic spectral tilt & smooth syllable envelope restoration
@@ -2018,7 +2063,7 @@ class ONNXVoiceStreamer:
             emphasized[1:] = raw_hf[1:] - 0.35 * raw_hf[:-1]
             raw_hf = emphasized
 
-        # Per-frame (18 x 480 samples = 10 ms) unvoiced consonant blend mask, all frames at once
+        # Per-frame (480 samples = 10 ms) unvoiced consonant blend mask, all frames at once
         frame_len = 480
         n_frames = min(len(pitch_flat), n // frame_len)
         frames = raw_chunk[: n_frames * frame_len].reshape(n_frames, frame_len)
@@ -2057,7 +2102,8 @@ class ONNXVoiceStreamer:
         # tremolo is one more periodic pattern that makes a voice sound machine-made.)
 
         # 3. Lombard Effort-Coupled Spectral Tilt & Smooth Dynamic Envelope Following
-        self._slow_chunk_rms = 0.90 * self._slow_chunk_rms + 0.10 * max(chunk_rms, 0.008)
+        keep = self.MEAN_LEVEL_KEEP
+        self._slow_chunk_rms = keep * self._slow_chunk_rms + (1.0 - keep) * max(chunk_rms, 0.008)
         effort = float(np.clip((chunk_rms - self._slow_chunk_rms) / (self._slow_chunk_rms + 0.012), -0.8, 1.0))
         tilt_coeff = float(np.clip(-0.14 * effort, -0.16, 0.16))
         if abs(tilt_coeff) > 0.01 and n > 1:
@@ -2087,9 +2133,8 @@ class ONNXVoiceStreamer:
 
     def _rvc_worker_loop(self, stop: Optional[threading.Event] = None) -> None:
         stop = stop or self._stop_event
-        hop = self.HOP_SAMPLES
         overlap = self.OVERLAP_SAMPLES
-        total_chunk = self.CHUNK_SAMPLES
+        hop, total_chunk = self.HOP_SAMPLES, self.CHUNK_SAMPLES
         prev_tail: Optional[np.ndarray] = None
         seen_generation = self._feed_generation
 
@@ -2103,8 +2148,10 @@ class ONNXVoiceStreamer:
             generation = self._feed_generation
             if generation != seen_generation:
                 # the callback paused (mute / bypass / AI off) and resumed: speech still queued from before the pause
-                # must not be converted and played now
+                # must not be converted and played now. (Or the quicker voice was switched on or off.)
                 seen_generation = generation
+                self._size_chunks()
+                hop, total_chunk = self.HOP_SAMPLES, self.CHUNK_SAMPLES
                 self._in_ring.skip_to(self._resume_write_pos)
                 prev_tail = None
                 self._reset_stream_state()
@@ -2119,14 +2166,21 @@ class ONNXVoiceStreamer:
 
             # Real-Time Bound: If input accumulated a large backlog, skip older samples
             if avail > hop * 4:
-                self._in_ring.skip_to_latest(total_chunk + hop)
                 self.fell_behind += 1
                 self._skipped_at = (*self._skipped_at[-2:], time.monotonic())
+                if hop < type(self).HOP_SAMPLES and self._skips_often():
+                    # the quicker voice is too much for this PC (with this game): back to the usual one, which gets a
+                    # fair try. (The output has run dry long ago: it starts again with the new sizes.)
+                    self.quick_fits = False
+                    self._skipped_at = ()
+                    self._size_chunks()
+                    hop, total_chunk = self.HOP_SAMPLES, self.CHUNK_SAMPLES
+                self._in_ring.skip_to_latest(total_chunk + hop)
                 prev_tail = None
                 self._reset_stream_state()
 
             try:
-                # Read total_chunk (180ms) and advance by hop (160ms) so consecutive chunks share 20ms overlap
+                # Read total_chunk and advance by hop so consecutive chunks share 20ms overlap
                 chunk = self._in_ring.peek_chunk(total_chunk)
                 self._in_ring.advance_read(hop)
 
@@ -2135,7 +2189,9 @@ class ONNXVoiceStreamer:
 
                 # Extract Pitch & Energy for Unvoiced-Consonant-Aware Voice Activity Gate
                 chunk_rms = float(np.sqrt(np.mean(chunk * chunk) + 1e-12))
-                nsff0, pitch = self._extract_f0(audio_16k, target_len=18, semitones=self.current_pitch_semitones)
+                nsff0, pitch = self._extract_f0(
+                    audio_16k, target_len=self.CHUNK_FRAMES_100HZ, semitones=self.current_pitch_semitones
+                )
                 voiced_frames = int(np.count_nonzero(pitch > 1))
 
                 # Detect unvoiced consonants (/s/, /sh/, /f/, /p/, /t/, /k/) via high-frequency energy & crest factor
@@ -2146,7 +2202,8 @@ class ONNXVoiceStreamer:
                 has_unvoiced_consonant = (chunk_rms >= 0.0045) and ((hf_rms / (chunk_rms + 1e-7) > 0.42) or (crest > 4.5))
 
                 if voiced_frames > 0 or has_unvoiced_consonant:
-                    self._speech_hangover = 2 if voiced_frames > 0 else max(self._speech_hangover, 1)
+                    held = self.HANGOVER_CHUNKS
+                    self._speech_hangover = held if voiced_frames > 0 else max(self._speech_hangover, held // 2)
                 elif self._speech_hangover > 0 and chunk_rms >= 0.0035:
                     self._speech_hangover -= 1
                 else:
@@ -2293,12 +2350,15 @@ class ONNXVoiceStreamer:
         """How much of the voice the loaded model converts at a time."""
         return self.HOP_SAMPLES if self.is_rvc else self.DIRECT_HOP
 
+    def _skips_often(self) -> bool:
+        skipped = self._skipped_at
+        return len(skipped) == 3 and time.monotonic() - skipped[0] <= self.GAPS_WITHIN_S
+
     def too_slow(self) -> str:
         """Why the AI voice has gaps, or "" while it keeps up (or only falls behind now and then: the PC woke from sleep,
         a game loaded a map)."""
         slow, hop_ms = self.convert_ms, self.hop_samples * 1000.0 / self.sr
-        skipped = self._skipped_at
-        if not self.active or slow <= hop_ms or len(skipped) < 3 or time.monotonic() - skipped[0] > self.GAPS_WITHIN_S:
+        if not self.active or slow <= hop_ms or not self._skips_often():
             return ""
         on = "processor" if self.session.get_providers()[0] == "CPUExecutionProvider" else "graphics card"
         return f"Every {hop_ms:.0f} ms of speech takes this PC's {on} {slow:.0f} ms to convert"
@@ -2359,7 +2419,8 @@ class ONNXVoiceStreamer:
         """
         Converts one 180 ms chunk at 48 kHz through HuBERT and the RVC generator, returning CHUNK_SAMPLES (8640).
         Both hear some of the past before it (no added latency): the generator 80 ms, HuBERT 640 ms on a GPU. The
-        result is joined to the previous chunk by phase-locked WSOLA splicing.
+        result is joined to the previous chunk by phase-locked WSOLA splicing. (The quicker voice: 100 ms chunks, and
+        80 ms more of the past for both.)
         """
         total_chunk = self.CHUNK_SAMPLES
         if audio_16k is None:
@@ -2378,7 +2439,7 @@ class ONNXVoiceStreamer:
         feats_50hz = self.hubert_session.run(None, {self.hubert_input_name: h_inp})[0]
         if feats_50hz.ndim == 2:
             feats_50hz = feats_50hz[np.newaxis, ...]
-        if use_ctx:  # the generator gets the last 80 ms of the past, as many frames as ever: its cost stays the same
+        if use_ctx:  # the generator gets the end of the past, as many frames as ever: its cost stays the same
             feats_50hz = feats_50hz[:, -(self.TOTAL_FRAMES_100HZ // 2) :]
 
         # Smooth 100 Hz feature interpolation (replaces staircase np.repeat)
@@ -2451,7 +2512,7 @@ class ONNXVoiceStreamer:
                 value = np.array([0])
             else:
                 # Persistent shifting flow noise: overlapping frames share identical noise realization
-                hop_frames = 16  # 160 ms @ 100 Hz
+                hop_frames = self.HOP_SAMPLES // 480  # at 100 Hz
                 if self._rnd_cache is None or self._rnd_cache.shape != (1, channels, frames):
                     self._rnd_cache = self._rng.standard_normal((1, channels, frames)).astype(np.float32)
                 elif frames > hop_frames:
@@ -2526,6 +2587,8 @@ class ONNXVoiceStreamer:
         self.error_count = 0
         self._failed_in_a_row = 0
         self.last_error = ""
+        self.quick_fits = False  # found out below
+        self._size_chunks()
         try:
             self.session = self._open_session(model_path)
             inputs = self.session.get_inputs()
@@ -2555,8 +2618,9 @@ class ONNXVoiceStreamer:
                     return False, "NEED_HUBERT:RVC model detected! HuBERT base model (vec-768-layer-12.onnx) is required."
 
                 on_gpu = self.session.get_providers()[0] != "CPUExecutionProvider"
-                past = self.HUBERT_PAST_16K if on_gpu and not ONNXVoiceStreamer._slow_gpu else self.CTX_SAMPLES_16K
-                self._ctx_16k = np.zeros(past, dtype=np.float32)
+                self._long_past = on_gpu and not ONNXVoiceStreamer._slow_gpu
+                self._size_chunks()
+                past = len(self._ctx_16k)
                 self.hubert_session = self._open_session(
                     hubert_path, {self.HUBERT_LENGTH_NAME: past + self.CHUNK_SAMPLES_16K + 320}
                 )
@@ -2570,11 +2634,12 @@ class ONNXVoiceStreamer:
                     self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
                     # and once more, timed (the first run includes compiling the kernels): it sizes the output margin
                     test_ms = float("inf")
+                    enough = self.QUICK_CONVERT_MS if on_gpu else self.SLOW_CONVERT_MS
                     for _ in range(3):  # (the best of a few when it looks slow: a game may be loading a map right now)
                         t_test = time.perf_counter()
                         self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
                         test_ms = min(test_ms, (time.perf_counter() - t_test) * 1000.0)
-                        if test_ms <= self.SLOW_CONVERT_MS:
+                        if test_ms <= enough:
                             break
                     if test_ms > self.SLOW_CONVERT_MS and past > self.CTX_SAMPLES_16K:
                         # (loaded again from scratch: DirectML crashes when the newer of two sessions is let go)
@@ -2583,6 +2648,7 @@ class ONNXVoiceStreamer:
                         return self.load_model(model_path)
                     self._convert_peak_ms = 0.0
                     self._update_preroll(test_ms)
+                    self.quick_fits = self._quick_enough()
                 except Exception as exc:
                     self.unload()
                     return False, f"The voice model could not run a test chunk ({type(exc).__name__}: {exc})."
@@ -2657,8 +2723,8 @@ class ONNXVoiceStreamer:
         return None
 
     def delay_ms(self) -> float:
-        """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms), and the
-        output starts the pre-roll after the first hop is queued, so the first sample of each hop comes out
+        """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms, or 100 with
+        the quicker voice), and the output starts the pre-roll after the first hop is queued, so the first sample of each hop comes out
         (CHUNK + pre-roll) / rate later (240 ms at 48 kHz with a fast model: 60 ms of pre-roll), plus the conversion
         itself. A model that is not RVC converts 21 ms at a time instead (about 45 ms with a fast one)."""
         if not self.active:
@@ -2788,7 +2854,8 @@ class ONNXVoiceStreamer:
         # 0. The callback stopped feeding us for a while (mic muted, bypass, AI voice switched off): whatever is still
         #    queued for output is speech from before that pause. Drop it instead of playing it on resume.
         now = time.perf_counter()
-        if now - self._last_feed_t > self.STALE_OUTPUT_S:
+        if now - self._last_feed_t > self.STALE_OUTPUT_S or self._resized:
+            self._resized = False
             self._out_ring.discard_unread()
             self._resume_write_pos = self._in_ring._write_pos  # first, then the generation the worker watches
             self._feed_generation += 1
@@ -3527,6 +3594,7 @@ class AudioEngineManager:
         self.last_error = ""
         self.failed_device = ""  # the device last_error is about, when only one of them did not open
         self.dsp = RealTimeDSPChain(config.sample_rate)
+        self.apply_quick_ai()
         self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=self.MONITOR_MAX_LAG)
         self._stream_block_size: int = int(config.block_size)  # the block size the running streams were opened with
         self._stream_rate: int = int(config.sample_rate)  # and their sample rate
@@ -3957,6 +4025,7 @@ class AudioEngineManager:
         try:
             self.dsp = RealTimeDSPChain(self.config.sample_rate)
             self.dsp.update_parameters(self.config.current_params)
+            self.apply_quick_ai()
             # The AI model (and HuBERT, ~360 MB) is only loaded when the AI voice is on; switching it on later loads it
             # then (EngineBridge.set_flag). Loading it on every start costs seconds and memory for a voice not in use.
             self.onnx_message = ""
@@ -4124,6 +4193,7 @@ class AudioEngineManager:
         if not ok:
             return False, message
         new.set_pitch(old.current_pitch_semitones, old.current_formant_semitones)
+        new.set_quick(self.config.quick_ai)
         dsp = self.dsp
         dsp.switch_ai_streamer(new)  # the callback fades the current voice out over its next block, then switches
         deadline = time.perf_counter() + self.AI_SWITCH_WAIT_S
@@ -4134,6 +4204,12 @@ class AudioEngineManager:
             dsp._next_streamer = None
         old.unload()
         return True, message
+
+    def apply_quick_ai(self) -> None:
+        """Hands the switch for the quicker AI voice to the voice that plays, and to one about to take over."""
+        for streamer in (self.dsp.onnx_streamer, self.dsp._next_streamer):
+            if streamer is not None:
+                streamer.set_quick(self.config.quick_ai)
 
     def _loaded_ai_to_keep(self) -> Optional["ONNXVoiceStreamer"]:
         """The loaded AI model, when a restart would load that same one again (AI voice on, same file, same rate)."""

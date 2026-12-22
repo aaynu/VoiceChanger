@@ -392,6 +392,12 @@ def test_appearance_controls(window):
     sv.liteSwitch.setChecked(True)
     assert pump(lambda: window._lite)
     assert all(t.backgroundColorAni.duration() == 0 for t in window.liveView._tiles.values())
+    assert not sv.quickAiSwitch.isChecked()
+    sv.quickAiSwitch.setChecked(True)
+    assert pump(lambda: window.bridge.config.quick_ai and window.bridge.engine.dsp.onnx_streamer.quick)
+    window.switchTo(sv)
+    sv.flagToggled.emit("quick_ai", False)  # (as from a profile that is loaded)
+    assert pump(lambda: not sv.quickAiSwitch.isChecked() and not window.bridge.engine.dsp.onnx_streamer.quick)
 
 
 def test_lite_mode_is_still_on_at_the_next_launch(isolated_home, fake_sd, qapp):

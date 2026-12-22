@@ -16,6 +16,7 @@ import pytest
 from PyQt6.QtCore import Q_ARG, QCoreApplication, QMetaObject, Qt
 
 import appdata
+import diagnostics
 import engine as eng
 import hotkeys as hk
 import presets as pr
@@ -1973,5 +1974,50 @@ def test_a_profile_never_touches_the_mute_or_bypass_switch(isolated_home, fake_s
         b.call("save_profile", str(old))
         b.wait("notify", where=lambda n: n["title"] == "Profile saved")
         assert not {"mic_muted", "bypass_effects"} & set(json.loads(old.read_text(encoding="utf-8")))
+    finally:
+        b.close()
+
+
+def test_the_quicker_ai_voice_is_a_switch_that_is_kept(isolated_home, fake_sd, qapp, onnx_models):
+    b = Bridge()
+    try:
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        b.call("load_onnx_model", str(onnx_models["rvc_okada"]))
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        assert b.last("flags_changed")["quick_ai"] is False and not b.obj.engine.dsp.onnx_streamer.quick
+        b.call("set_flag", "quick_ai", True)
+        b.wait("flags_changed", where=lambda f: f["quick_ai"] is True)
+        first = b.obj.engine.dsp.onnx_streamer
+        assert first.quick and first.quick_fits
+        b.call("load_onnx_model", str(onnx_models["rvc_okada"]))  # the next model takes over with it
+        assert pump(lambda: b.obj.engine.dsp.onnx_streamer is not first and not first.active, timeout=20)
+        assert pump(lambda: b.obj._ai_load is None) and b.obj.engine.dsp.onnx_streamer.quick
+        b.call("_check_audio_alive")
+        pump(timeout=0.05)
+        assert not [n for n in b.notes("info") if "usual delay" in n["title"]]
+        b.obj.engine.dsp.onnx_streamer.quick_fits = False  # the game left too little of the graphics card
+        for _ in range(3):
+            b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "The AI voice keeps its usual delay")
+        pump(timeout=0.05)
+        assert len([n for n in b.notes("info") if "usual delay" in n["title"]]) == 1  # once
+        assert "quicker voice on" in diagnostics.build_diagnostics(b.obj._diagnostics_snapshot("Qt"))
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    finally:
+        b.close()
+    b = Bridge()
+    try:
+        assert b.last("flags_changed")["quick_ai"] is True and b.obj.engine.dsp.onnx_streamer.quick
+        profile = appdata.profile_path().parent / "usual.json"
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        profile.write_text(json.dumps({"quick_ai": False}), encoding="utf-8")
+        b.call("load_profile", str(profile))
+        assert pump(lambda: not b.obj.engine.dsp.onnx_streamer.quick) and b.last("flags_changed")["quick_ai"] is False
+        b.call("set_flag", "quick_ai", True)
+        assert pump(lambda: b.obj.engine.dsp.onnx_streamer.quick)
+        b.call("reset_all", False)
+        assert pump(lambda: not b.obj.engine.dsp.onnx_streamer.quick and not b.obj.config.quick_ai)
     finally:
         b.close()

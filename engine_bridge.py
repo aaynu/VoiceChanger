@@ -53,7 +53,7 @@ HOTKEY_CAPTURE_TIMEOUT_MS = 15000  # safety net: hotkeys are switched off while 
 
 BLOCK_SIZES = (128, 256, 512)
 DEVICE_ROLES = ("input", "output", "monitor")
-FLAG_NAMES = ("bypass_effects", "mic_muted", "hear_myself", "enable_onnx", "lite_mode", "stability_buffer")
+FLAG_NAMES = ("bypass_effects", "mic_muted", "hear_myself", "enable_onnx", "lite_mode", "stability_buffer", "quick_ai")
 PARAM_NAMES = tuple(f for f in eng.VoiceParameters.__dataclass_fields__ if f != "name")
 
 # What the UI shows for each preset: (one-line description, Fluent icon name). The DSP numbers live in
@@ -98,6 +98,7 @@ REMEMBERED = (
     ("performance/stability_buffer", "stability_buffer", bool),
     # the AI voice model picked last, offered again (the AI voice itself starts off: loading it takes seconds)
     ("ai/model_path", "onnx_model_path", str),
+    ("ai/quick", "quick_ai", bool),
 )
 
 
@@ -235,6 +236,7 @@ class EngineBridge(QObject):
         self._ai_load: Optional[_AiLoad] = None  # the AI voice model being loaded
         self._ai_load_next: Optional[_AiLoad] = None  # picked while that one was loading
         self._ai_slow_said = ""  # the model this PC was reported to be too slow for
+        self._quick_said = False  # it was said that the quicker AI voice is too much for this PC
         self._ai_restarts = 0  # how often a broken AI voice was loaded again (for the problem report)
         self._ai_restarted_at = -math.inf  # time.monotonic() when a broken AI voice was last loaded again
         self._ai_voice_kept = False  # the AI voice was on when V-COMMS last closed (see _resume_ai_voice)
@@ -647,6 +649,7 @@ class EngineBridge(QObject):
             "monitor_volume": cfg.monitor_volume,
             "lite_mode": cfg.lite_mode,
             "stability_buffer": cfg.stability_buffer,
+            "quick_ai": cfg.quick_ai,
         }
 
     def _apply_lite(self) -> None:
@@ -1077,6 +1080,12 @@ class EngineBridge(QObject):
             self._notify("warning", "The AI voice has gaps",
                          f"{reason}, so words get lost. A preset voice has no such trouble. Lower graphics settings in the "
                          "game or closing other programs may help.")
+        if streamer.quick and streamer.is_rvc and not streamer.quick_fits and not self._quick_said:
+            self._quick_said = True
+            applog.get_logger().info("The quicker AI voice is too much for this PC: the usual one plays")
+            self._notify("info", "The AI voice keeps its usual delay",
+                         "This PC does not convert speech fast enough for the quicker AI voice at the moment. To try it "
+                         "once more, switch it off and on again in Settings.")
 
     def _ai_voice_back(self, job: _AiLoad, ok: bool, message: str) -> None:
         self._ai_restarted_at = time.monotonic()
@@ -1235,6 +1244,9 @@ class EngineBridge(QObject):
         self._remember(name)  # (the ones kept between runs: see REMEMBERED)
         if name == "lite_mode":
             self._apply_lite()
+        elif name == "quick_ai":
+            self._quick_said = False
+            self.engine.apply_quick_ai()
         elif name == "enable_onnx":
             self.onnx_changed.emit(self._onnx_payload())
             self._tick()
@@ -1544,6 +1556,7 @@ class EngineBridge(QObject):
         for key, _role in LAST_DEVICE_KEYS:
             self._settings.remove(key)
         self._apply_lite()
+        self.engine.apply_quick_ai()
         self._hk_conflicts.clear()                      # the defaults came back with the loop above
         self._hotkey_commit(persist=True, restored=True)
         if self._profile_path.is_file():                # the file that is loaded on every start
@@ -1837,6 +1850,7 @@ class EngineBridge(QObject):
         self._adopt_gate()
         self._remember_all()                            # what the profile set is the player's latest choice
         self._apply_lite()
+        self.engine.apply_quick_ai()
         self.engine.dsp.update_parameters(self.config.current_params)
         if self.config.hotkeys != hotkeys_before:       # the profile carries its own hotkeys
             self._hk_conflicts.clear()
@@ -1943,6 +1957,7 @@ class EngineBridge(QObject):
             "convert_ms": streamer.convert_ms,
             "hop_ms": streamer.hop_samples * 1000.0 / streamer.sr,
             "delay_ms": streamer.delay_ms(),
+            "quick": streamer.quick,
             "fell_behind": streamer.fell_behind,
             "restarts": self._ai_restarts,
             "errors": streamer.error_count,

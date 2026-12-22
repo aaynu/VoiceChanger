@@ -141,6 +141,8 @@ def build_diagnostics(snapshot: Dict, log_lines: int = LOG_LINES_IN_REPORT) -> s
             line += f" on {ai['runs_on']}" + ("" if ai.get("own_process") else ", inside the app's own process")
         if ai.get("convert_ms"):
             line += f"  |  {ai['convert_ms']:.0f} ms per {ai['hop_ms']:.0f} ms of speech, {ai['delay_ms']:.0f} ms behind the microphone"
+        if ai.get("quick"):
+            line += "  |  quicker voice on"
         if ai.get("fell_behind"):
             line += f"  |  too slow {ai['fell_behind']} times (speech skipped)"
         if ai.get("restarts"):
