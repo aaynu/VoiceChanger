@@ -419,8 +419,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     kind = connection.PipeConnection if sys.platform == "win32" else connection.Connection
     conn = kind(handle)
-    import onnxruntime
-
+    try:
+        import onnxruntime
+    except Exception as exc:
+        # Told to the app, which gives the reason. Raised, it opened the packaged app's "Unhandled exception" box over
+        # the game, and the app waited 40 s for an answer that could not come while the box was open.
+        try:
+            conn.recv()
+            conn.send((False, (type(exc).__name__, str(exc))))
+        except (EOFError, OSError):
+            pass
+        return 1
     serve(conn, onnxruntime)
     return 0
 

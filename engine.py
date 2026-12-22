@@ -2418,6 +2418,7 @@ class ONNXVoiceStreamer:
                     if test_ms > self.SLOW_CONVERT_MS and past > self.CTX_SAMPLES_16K:
                         # (loaded again from scratch: DirectML crashes when the newer of two sessions is let go)
                         ONNXVoiceStreamer._slow_gpu = True
+                        inputs = h_inps = None  # (these keep a session of this process alive)
                         return self.load_model(model_path)
                     self._convert_peak_ms = 0.0
                     self._update_preroll(test_ms)

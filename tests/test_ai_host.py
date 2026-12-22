@@ -328,6 +328,17 @@ def test_a_program_that_cannot_start_is_reported(monkeypatch, tmp_path):
         ai_host.AIHost()
 
 
+def test_a_broken_onnxruntime_is_reported_with_its_reason(monkeypatch, tmp_path):
+    """One of its DLLs missing (quarantined by an antivirus): the error went to nobody, or in the installed app into a
+    box over the game, with the app waiting 40 s for the process behind it."""
+    (tmp_path / "onnxruntime.py").write_text("raise ImportError('DLL load failed while importing it')", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    started = time.monotonic()
+    with pytest.raises(ai_host.HostUnavailable, match="DLL load failed"):
+        ai_host.AIHost()
+    assert time.monotonic() - started < 20
+
+
 def test_the_exe_hands_the_ai_process_over(monkeypatch):
     """The installed app starts itself with HOST_ARG: that must never reach the window or the single-instance check."""
     import vcomms_main
