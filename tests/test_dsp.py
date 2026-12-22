@@ -1603,3 +1603,51 @@ def test_presets_keep_the_voice_level(name):
     y = np.concatenate([chain.process_block(x[i * 256 : (i + 1) * 256]).copy() for i in range(80)])[-256 * 30 :]
     gain_db = 20 * np.log10(np.sqrt(np.mean(y**2)) / np.sqrt(np.mean(x[-256 * 30 :] ** 2)))
     assert -4.0 < gain_db < 4.0, f"{name}: {gain_db:.1f} dB"
+
+
+# ------------------------------------------------------------------------------------------------ iterations 141-160
+def spoken(freq=120.0, seconds=1.0, sr=SR, amp=0.3, seed=0):
+    """A buzz with a voice's formants (glottal pulses through three resonances), peak ``amp``."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * sr)
+    phase = np.cumsum(freq * (1 + 0.01 * np.sin(2 * np.pi * 5 * np.arange(n) / sr)) / sr) + rng.random()
+    x = np.diff(np.floor(phase), prepend=0.0)
+    for f, bw in ((600.0, 90.0), (1200.0, 110.0), (2600.0, 160.0)):
+        r = np.exp(-np.pi * bw / sr)
+        x = signal.lfilter([1 - r], [1, -2 * r * np.cos(2 * np.pi * f / sr), r * r], x)
+    return (x * (amp / np.abs(x).max())).astype(np.float32)
+
+
+def float_state(obj, seen=None):
+    """(name, array) for every float array an effect keeps, its parts' included."""
+    seen = set() if seen is None else seen
+    for name, value in vars(obj).items():
+        parts = value if isinstance(value, (list, tuple)) else [value]
+        for part in parts:
+            if id(part) in seen:
+                continue
+            seen.add(id(part))
+            if isinstance(part, np.ndarray) and part.dtype.kind == "f":
+                yield f"{type(obj).__name__}.{name}", part
+            elif type(part).__module__ == eng.__name__ and hasattr(part, "__dict__"):
+                yield from float_state(part, seen)
+
+
+@pytest.mark.parametrize("quiet", ["digital silence", "a hiss under the gate"])
+@pytest.mark.parametrize("name", ["Deep Shadow (Omen)", "Cybernetic Agent (KAY/O)", "Female Cute (Airy)"])
+def test_silence_leaves_no_denormal_numbers_in_the_effects(name, quiet):
+    """Muted, or simply not talking, the reverb and the filters filled with denormal numbers (all 7,000 samples of the
+    reverb after a few seconds) and stayed that way: a block then took five times as long as one of speech."""
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.TACTICAL_PRESETS[name])
+    voice = spoken(seconds=1.0)
+    rest = np.zeros(20 * SR, np.float32)
+    if quiet != "digital silence":
+        rest += (3e-4 * np.random.default_rng(0).standard_normal(len(rest))).astype(np.float32)
+    x = np.concatenate([voice, rest])
+    for i in range(0, len(x) - 255, 256):
+        out = chain.process_block(x[i : i + 256])
+    tiny = np.finfo(np.float32).tiny
+    bad = {n: int(((a != 0) & (np.abs(a) < tiny)).sum()) for n, a in float_state(chain) if a.dtype == np.float32}
+    assert len(bad) > 40 and sum(bad.values()) <= 2, {k: v for k, v in bad.items() if v}
+    assert np.abs(out).max() < 1e-12  # nobody can hear what keeps them away
