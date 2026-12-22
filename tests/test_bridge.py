@@ -897,7 +897,8 @@ def test_a_start_by_hand_while_waiting_for_the_device_ends_the_wait(isolated_hom
         pump(timeout=0.05)
         assert len(fake_sd.streams) == streams  # no second start of its own
         b.call("toggle_engine")  # and Stop: it stays stopped
-        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+        # (not b.wait: that finds the "stopped" sent at startup, so on a busy PC the checks came before the stop)
+        assert pump(lambda: b.last("engine_state_changed")["state"] == "stopped")
         for _ in range(3):
             b.call("_check_audio_alive")
             pump(timeout=0.05)
