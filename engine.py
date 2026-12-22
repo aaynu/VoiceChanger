@@ -1529,6 +1529,7 @@ class ONNXVoiceStreamer:
     CTX_FRAMES_100HZ = 8
     CHUNK_FRAMES_100HZ = 18
     TOTAL_FRAMES_100HZ = CTX_FRAMES_100HZ + CHUNK_FRAMES_100HZ  # 26 frames (fixed shape for DirectML/ORT)
+    HUBERT_LENGTH_NAME = "sample_length"  # its input's free dimension, in the vec-768-layer-12.onnx everyone uses
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
     STALE_OUTPUT_S = 0.25    # a gap this long between callback feeds means queued output is from before a pause
@@ -2246,7 +2247,7 @@ class ONNXVoiceStreamer:
         """The loaded model runs in a process of its own (see ai_host), so another one can load beside it."""
         return self._host is not None
 
-    def _open_session(self, model_path: str):
+    def _open_session(self, model_path: str, fixed: Optional[Dict[str, int]] = None):
         """Loads one model file: in this streamer's AI process, or in this process when that one cannot be started (an
         antivirus blocking it). There the voice stops while it loads, and a second model must never load beside a
         playing one (see ai_host and AudioEngineManager.load_ai_model)."""
@@ -2256,13 +2257,8 @@ class ONNXVoiceStreamer:
             except ai_host.HostUnavailable as exc:
                 applog.get_logger().warning("The AI voice runs inside V-COMMS itself: %s", exc)
         if self._host is not None:
-            return self._host.open(model_path, self._session_threads())
-        rt = _load_onnxruntime()
-        return rt.InferenceSession(
-            model_path,
-            sess_options=ai_host.session_options(rt, self._session_threads()),
-            providers=ai_host.provider_order(rt.get_available_providers()),
-        )
+            return self._host.open(model_path, self._session_threads(), fixed)
+        return ai_host.open_session(_load_onnxruntime(), model_path, self._session_threads(), fixed)
 
     @staticmethod
     def _format_provider(raw_prov: str) -> str:
@@ -2334,7 +2330,9 @@ class ONNXVoiceStreamer:
                     self.unload()  # do not keep the generator (hundreds of MB) resident while the download is offered
                     return False, "NEED_HUBERT:RVC model detected! HuBERT base model (vec-768-layer-12.onnx) is required."
 
-                self.hubert_session = self._open_session(hubert_path)
+                self.hubert_session = self._open_session(
+                    hubert_path, {self.HUBERT_LENGTH_NAME: self.CTX_SAMPLES_16K + self.CHUNK_SAMPLES_16K + 320}
+                )
                 h_inps = self.hubert_session.get_inputs()
                 self.hubert_input_name = h_inps[0].name if h_inps else "source"
                 self._hubert_dtype = _ORT_DTYPES.get(getattr(h_inps[0], "type", ""), np.float32) if h_inps else np.float32

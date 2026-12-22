@@ -175,6 +175,25 @@ def test_a_model_that_only_fails_is_reported_broken(onnx_models):
     assert streamer.broken() == ""  # nothing loaded: nothing broken
 
 
+def test_fixed_sizes_are_used_and_optional(onnx_models, tmp_path):
+    """DirectML compiles a model of fixed sizes into one GPU program: HuBERT ran in 2.9 ms instead of 6.9."""
+    path = str(onnx_models["hubert"])
+    n = 4480
+    x = {"source": np.random.default_rng(0).standard_normal((1, 1, n)).astype(np.float32)}
+    host = ai_host.AIHost()
+    try:
+        free, fixed, unknown = host.open(path), host.open(path, 2, {"N": n}), host.open(path, 2, {"no_such_size": n})
+        assert free.get_inputs()[0].shape == [1, 1, "N"] and fixed.get_inputs()[0].shape == [1, 1, n]
+        assert np.allclose(free.run(None, x)[0], fixed.run(None, x)[0], atol=1e-4)
+        assert unknown.run(None, x)[0].shape == free.run(None, x)[0].shape
+        with pytest.raises(ai_host.ModelError):  # it really is fixed
+            fixed.run(None, {"source": x["source"][:, :, :3200]})
+        # sizes the model does not work with: it is loaded without them
+        assert host.open(path, 2, {"T": 3, "N": n}).run(None, x)[0].shape == (1, (n - 400) // 320 + 1, 768)
+    finally:
+        host.close()
+
+
 def test_errors_keep_the_name_onnxruntime_gave_them(tmp_path):
     host = ai_host.AIHost()
     try:

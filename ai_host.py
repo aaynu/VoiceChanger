@@ -74,8 +74,9 @@ def provider_order(available: Sequence[str]) -> List[str]:
     return [p for p in wanted if p in available]
 
 
-def session_options(rt, threads: int):
+def session_options(rt, threads: int, fixed: Optional[Dict[str, int]] = None):
     """
+    ``fixed``: sizes for the model's named free dimensions (a name it does not have is ignored).
     ``threads`` CPU threads for the parts that run on the CPU. They must not spin-wait between runs: a spinning pool
     would burn the few cores V-COMMS keeps to (away from the game) and starve the audio thread.
     """
@@ -88,7 +89,22 @@ def session_options(rt, threads: int):
         opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
     except Exception:
         pass
+    for name, size in (fixed or {}).items():
+        opts.add_free_dimension_override_by_name(name, int(size))
     return opts
+
+
+def open_session(rt, path: str, threads: int, fixed: Optional[Dict[str, int]] = None):
+    """An InferenceSession on the best provider there is. DirectML compiles a model whose sizes are ``fixed`` into one GPU
+    program and otherwise records every layer again on each run (HuBERT: 2.9 against 6.9 ms, most of it CPU time). A
+    model that does not load with them fixed (some exports' shapes do not work out) loads without."""
+    providers = provider_order(rt.get_available_providers())
+    if fixed:
+        try:
+            return rt.InferenceSession(path, sess_options=session_options(rt, threads, fixed), providers=providers)
+        except Exception:
+            pass
+    return rt.InferenceSession(path, sess_options=session_options(rt, threads), providers=providers)
 
 
 def describe_nodes(args) -> List[tuple]:
@@ -208,10 +224,10 @@ class AIHost:
     def alive(self) -> bool:
         return not self._closed and self._proc.poll() is None
 
-    def open(self, path: str, threads: int = 2) -> RemoteSession:
+    def open(self, path: str, threads: int = 2, fixed: Optional[Dict[str, int]] = None) -> RemoteSession:
         key = self._next_key
         self._next_key += 1
-        return RemoteSession(self, key, self.call("open", key, path, threads, timeout=LOAD_TIMEOUT_S))
+        return RemoteSession(self, key, self.call("open", key, path, threads, fixed, timeout=LOAD_TIMEOUT_S))
 
     def call(self, *request, timeout: float):
         with self._lock:
@@ -322,11 +338,8 @@ def serve(conn, rt) -> None:
                 key, output_names, feed = args
                 answer = sessions[key].run(output_names, feed)
             elif kind == "open":
-                key, path, threads = args
-                session = rt.InferenceSession(
-                    path, sess_options=session_options(rt, threads), providers=provider_order(rt.get_available_providers())
-                )
-                sessions[key] = session
+                key, path, threads, fixed = args
+                session = sessions[key] = open_session(rt, path, threads, fixed)
                 answer = {
                     "inputs": describe_nodes(session.get_inputs()),
                     "outputs": describe_nodes(session.get_outputs()),
