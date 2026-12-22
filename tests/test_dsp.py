@@ -200,6 +200,66 @@ def test_mirror_buffer_view_is_the_last_window(seed):
 
 
 # ------------------------------------------------------------------------------------------------ pitch shifter
+def test_pitch_shifter_interpolates_between_samples_cleanly():
+    """The shifter reads its delay line between samples with a Catmull-Rom cubic. Its quadratic term had the second
+    difference twice over, so the curve missed the next sample by half of it at every step: a sine read at a moving
+    fractional position came out with an error of -30 dB at 3 kHz and -11 dB at 9 kHz (harsh, metallic highs on every
+    pitched preset). Now -62 and -30 dB, what this interpolator can do."""
+    sh = eng.CubicPeriodLockedPitchShifter(SR)
+    n = 256
+    k = np.arange(sh.CAPACITY)
+    steps = np.arange(n)
+    for freq, worst_db in ((1000, -85.0), (3000, -58.0), (9000, -27.0)):
+        sh.buffer[:] = np.sin(2 * np.pi * freq * k / SR).astype(np.float32)
+        out = np.zeros(n, np.float32)
+        nxt = sh._interp_cubic_head(6000, n, 1000.37, -0.3, sh._da[:n], sh._ra[:n], out)
+        exact = np.sin(2 * np.pi * freq * (steps - (steps * -0.3 + 1000.37) + 6000) / SR)
+        err_db = 20 * np.log10(np.sqrt(np.mean((out - exact) ** 2)) / np.sqrt(0.5))
+        assert err_db < worst_db, (freq, err_db)
+        assert abs(nxt - (1000.37 - 0.3 * n)) < 1e-3
+
+
+def test_pitch_shifter_runs_closer_behind_the_voice_without_clamped_splices():
+    """The shifted voice is as late as the heads' delay: 28 ms at -4.2 semitones (the delay never came below ~670
+    samples) and ~20 ms at +8. The delay window is now lower, and a splice only considers jumps that land inside the
+    allowed range: the best match outside it used to be clamped onto the limit, a jump to a random phase."""
+    k = np.arange(SR * 3)
+    f0 = 120.0 * 2 ** (0.25 * np.sin(2 * np.pi * 0.7 * k / SR))  # a voice gliding +-3 semitones
+    phase = 2 * np.pi * np.cumsum(f0) / SR
+    voice = sum((0.12 / h) * np.sin(h * phase) for h in range(1, 25)).astype(np.float32)
+    for semis, worst_ms in ((-4.2, 22.0), (8.0, 18.5)):
+        sh = eng.CubicPeriodLockedPitchShifter(SR)
+        landed = []
+        search = sh._find_period_locked_delay
+        sh._find_period_locked_delay = lambda w, search_dir: landed.append(search(w, search_dir)) or landed[-1]
+        delays = []
+        y = voice.copy()
+        for i in range(0, len(y) - 255, 256):
+            sh.process_into(y[i : i + 256], semis)
+            delays.append(sh.delay_a)
+        assert np.mean(delays[40:]) / SR * 1000 < worst_ms, (semis, np.mean(delays[40:]) / SR * 1000)
+        assert len(landed) > 20
+        assert all(sh.SPLICE_MIN + 1.0 < d < sh.SPLICE_MAX - 1.0 for d in landed), (semis, min(landed), max(landed))
+
+
+def test_shifted_pitch_does_not_depend_on_loudness():
+    """The shifter used to bend the pitch up by up to 0.14 semitone whenever a block was louder than the recent level,
+    and down when quieter (a "stress inflection"): the start of nearly every word got the same scoop. The shift is the
+    slider's now, whatever the level does: loud and quiet syllables of a steady tone come out at the same pitch."""
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(pitch_semitones=5.5, gate_threshold_db=-70.0, hpf_cutoff_hz=20.0,
+                                                lpf_cutoff_hz=16000.0))
+    seg = int(0.15 * SR)
+    k = np.arange(seg * 16)
+    x = (np.where((k // seg) % 2 == 1, 0.25, 0.03) * np.sin(2 * np.pi * 200.0 * k / SR)).astype(np.float32)
+    y = np.concatenate([chain.process_block(x[i : i + 256].copy()).copy() for i in range(0, len(x) - 255, 256)])
+    phase = np.unwrap(np.angle(signal.hilbert(y.astype(np.float64))))
+    pitch = {0: [], 1: []}  # quiet, loud
+    for j in range(2, 15):  # the middle of each syllable, clear of the level steps (the shifted voice is ~20 ms late)
+        a, b = j * seg + int(0.05 * SR), j * seg + int(0.14 * SR)
+        pitch[j % 2].append(12 * np.log2((phase[b] - phase[a]) / (2 * np.pi * (b - a) / SR)))
+    assert abs(np.mean(pitch[1]) - np.mean(pitch[0])) < 0.04  # was +0.10 semitone
+
 def test_pitch_shifter_bypass_below_threshold():
     ps = eng.CubicPeriodLockedPitchShifter(SR)
     x = tone(220, 256)
@@ -218,8 +278,8 @@ def band_centroid(x, centre, sr=SR):
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_pitch_shifter_moves_the_pitch(seed):
-    """The shifter the presets use lands on the requested pitch (its laryngeal drift is a few cents, its splices are
-    in phase, so the energy centroid around the target sits on it) and stays bounded."""
+    """The shifter the presets use lands on the requested pitch (its splices are in phase, so the energy centroid
+    around the target sits on it) and stays bounded."""
     rng = np.random.default_rng(seed)
     semis = float(rng.choice([-1, 1]) * rng.uniform(2.0, 12.0))
     f = float(rng.uniform(150, 600))
@@ -227,7 +287,7 @@ def test_pitch_shifter_moves_the_pitch(seed):
     x = tone(f, SR)  # one second
     y = x.copy()
     for i in range(0, SR - 255, 256):
-        ps.process_into(y[i : i + 256], semis, 0.2)
+        ps.process_into(y[i : i + 256], semis)
     want = f * 2 ** (semis / 12)
     got = band_centroid(y[SR // 4 :], want)
     assert abs(got - want) / want < 0.02, (f, semis, got, want)
@@ -242,10 +302,10 @@ def test_pitch_shifter_allocates_no_sample_buffers(seed):
     ps = eng.CubicPeriodLockedPitchShifter(SR)
     x = (0.2 * rng.standard_normal(n)).astype(np.float32)
     for _ in range(20):  # splices included
-        ps.process_into(x.copy(), 7.0, 0.05)
+        ps.process_into(x.copy(), 7.0)
     with traced_peak() as m:
         for _ in range(40):
-            ps.process_into(x.copy(), 7.0, 0.05)
+            ps.process_into(x.copy(), 7.0)
     # Allowed: pocketfft's own ~19 KB workspace while a splice is searched (the same for every block size). Not
     # allowed: per-block arrays (one index array alone would be 8 KB at 1024)
     assert m["peak"] < 24 * 1024, m["peak"]
@@ -369,6 +429,35 @@ def test_dsp_chain_random_settings_are_safe(seed):
         assert np.max(np.abs(y)) <= 0.891 + 1e-6
 
 
+
+def test_output_stage_is_clean_below_the_knee_and_smooth_above():
+    """The output limiter was a tanh over the whole range: every sample was bent, so even a normal voice went out with
+    odd harmonics (THD -42 dB at a 0.3 peak) and peaks lost up to 2 dB. It is now exactly linear up to -6 dBFS and
+    only bends what goes past it, smoothly (no corner) and never past the -1 dBFS ceiling."""
+    neutral = eng.VoiceParameters(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+    k = np.arange(SR)
+    for amp, worst_thd_db in ((0.3, -80.0), (0.45, -80.0), (0.8, -20.0)):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(neutral)
+        x = (amp * np.sin(2 * np.pi * 1000.0 * k / SR)).astype(np.float32)
+        y = np.concatenate([chain.process_block(x[i : i + 256]).copy() for i in range(0, SR, 256)])[SR // 2 :]
+        spec = np.abs(np.fft.rfft(y * np.hanning(len(y))))
+        bin_hz = SR / len(y)
+        peak = lambda f: spec[int(round(f / bin_hz)) - 3 : int(round(f / bin_hz)) + 4].max()  # noqa: E731
+        thd = 20 * np.log10(np.sqrt(sum(peak(1000.0 * h) ** 2 for h in range(2, 12))) / peak(1000.0))
+        assert thd < worst_thd_db, (amp, thd)
+        assert np.max(np.abs(y)) <= 0.891 + 1e-6
+    chain = eng.RealTimeDSPChain(SR)
+    ramp = np.linspace(-3.0, 3.0, 2048).astype(np.float32)
+    out = ramp.copy()
+    chain._soft_limit(out, np.zeros(2048, np.float32), np.zeros(2048, np.float32))
+    assert np.all(np.diff(out) >= 0)  # monotonic, so never a fold-back
+    slope = np.diff(out) / np.diff(ramp)
+    assert np.max(np.abs(np.diff(slope))) < 0.02  # no corner at the knee
+    huge = np.array([np.inf, -1e30, 3e38, 0.25], np.float32)
+    chain._soft_limit(huge, np.zeros(4, np.float32), np.zeros(4, np.float32))
+    assert np.allclose(huge, [0.891, -0.891, 0.891, 0.25], atol=1e-6)
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_every_preset_stays_under_the_ceiling(seed):
     rng = np.random.default_rng(seed)
@@ -395,6 +484,36 @@ def test_noise_gate_closes_on_silence_and_opens_on_voice(seed):
         y = chain.process_block(tone(200, 256, amp=0.2))
     assert np.max(np.abs(y)) > 0.1
 
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_noise_gate_holds_steady_on_a_level_hovering_at_its_threshold(seed):
+    """A level sitting at the threshold (a word's tail, fan noise) flipped the gate open and shut block by block, and
+    the fast attack pumped its gain a little at every opening: a flutter at the block rate. With hysteresis it picks
+    a state and keeps it."""
+    rng = np.random.default_rng(seed)
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(gate_threshold_db=-54.0))
+    env = []
+    for _ in range(400):
+        level_db = -54.0 + rng.uniform(-1.0, 1.0)  # +-1 dB around the threshold, block to block
+        chain.process_block((rng.standard_normal(256) * 10 ** (level_db / 20)).astype(np.float32))
+        env.append(chain.gate_env)
+    assert np.mean(np.abs(np.diff(env[100:]))) < 0.005
+
+
+def test_noise_gate_rides_through_the_closure_before_a_plosive():
+    """The ~20 ms of silence before a "t" or a "k" started the gate's release, so the burst came in turned down."""
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(gate_threshold_db=-50.0))
+    for _ in range(20):
+        chain.process_block(tone(200, 256, amp=0.2))
+    for _ in range(4):  # 21 ms closure
+        chain.process_block(np.zeros(256, np.float32))
+    assert chain.gate_env > 0.999
+    for _ in range(40):  # a real pause still closes it
+        chain.process_block(np.zeros(256, np.float32))
+    assert chain.gate_env < 0.1
 
 @pytest.mark.parametrize("seed", SEEDS)
 def test_ai_voice_without_a_model_is_silent_never_raw(seed):
@@ -444,7 +563,6 @@ def test_preset_table_is_consistent():
         for key, (lo, hi) in eng.PARAM_RANGES.items():
             assert lo <= getattr(p, key) <= hi, (name, key)
     assert set(eng.PARAM_RANGES) == {k for k in asdict(eng.VoiceParameters()) if k != "name"}
-    assert eng.HOTKEY_PRESET_COUNT == 4
     copy = eng.preset_parameters("Deep Shadow (Omen)")
     copy.pitch_semitones = 99
     assert eng.TACTICAL_PRESETS["Deep Shadow (Omen)"].pitch_semitones != 99
@@ -581,7 +699,7 @@ def test_period_locked_shifter_splices_stay_in_phase_on_a_voice():
         ps._find_period_locked_delay = spy
         y = voice.copy()
         for i in range(0, len(y), 256):
-            ps.process_into(y[i : i + 256], semitones, 0.05)
+            ps.process_into(y[i : i + 256], semitones)
         assert len(corrs) > 5, semitones
         settled = corrs[2:]  # the first splices can come while the delay line still holds the silence before the voice
         assert min(settled) > 0.95, (semitones, min(settled))
@@ -602,7 +720,7 @@ def test_period_locked_shifter_heads_never_hit_the_delay_limits():
             lo = hi = ps.delay_a
             y = x.copy()
             for i in range(0, len(y), n):
-                ps.process_into(y[i : i + n], semitones, 0.05)
+                ps.process_into(y[i : i + n], semitones)
                 lo, hi = min(lo, ps.delay_a), max(hi, ps.delay_a)
             assert not clamps, (semitones, n, clamps[:3])
             assert lo > 100 and hi < 2300, (semitones, n, lo, hi)
@@ -653,25 +771,91 @@ def test_noise_gate_gain_ramps_instead_of_stepping(seed):
     assert jumps.max() < 0.05, jumps.max()
 
 
+def test_noise_gate_lets_the_start_of_a_word_through():
+    """Opening, the gate's gain used to ramp across the whole first block, so the first 5 ms of every word after a
+    pause (where a word-initial "p", "t" or "k" burst lives) went out at a third of its level on average. It now
+    rises in 1 ms, still without a step."""
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.VoiceParameters(gate_threshold_db=-50.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0))
+    for _ in range(40):
+        chain.process_block(np.zeros(256, np.float32))
+    word = tone(300, 256, amp=0.2)
+    out = chain.process_block(word.copy())
+    ref = signal.sosfilt(chain._snapshot.band_sos.astype(np.float64), word.astype(np.float64))
+    assert np.sum(out.astype(np.float64) ** 2) / np.sum(ref**2) > 0.3  # was ~0.15 (mean gain 1/3)
+    assert np.max(np.abs(np.diff(out))) < 2 * np.max(np.abs(np.diff(ref)))  # no click
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_consonant_restore_blend_ramps_and_lands_on_the_new_amount(seed):
     """The sibilant / plosive restore mixes used to switch amount at the block edge. The ramped blend must follow
-    x * (1 - duck * b) + src * b exactly, with b going from the last block's amount to this one's."""
+    x - duck * b * x_band + src * b exactly, with b going from the last block's amount to this one's."""
     rng = np.random.default_rng(seed)
     chain = eng.RealTimeDSPChain(SR)
     n = int(rng.choice([64, 256, 1024]))
     x = rng.standard_normal(n).astype(np.float32)
     src = rng.standard_normal(n).astype(np.float32)
+    x_band = rng.standard_normal(n).astype(np.float32)
     prev, new, duck = float(rng.uniform(0, 0.7)), float(rng.uniform(0, 0.7)), float(rng.choice([0.55, 1.0]))
     b = prev + (new - prev) * np.arange(1, n + 1) / n
-    want = x * (1 - duck * b) + src * b
+    want = x - duck * b * x_band + src * b
     got = x.copy()
-    chain._blend_ramped(got, src, prev, new, duck, np.zeros(n, np.float32), np.zeros(n, np.float32))
+    chain._blend_ramped(got, src, prev, new, duck, x_band, np.zeros(n, np.float32), np.zeros(n, np.float32))
     assert np.allclose(got, want, atol=1e-5)
     untouched = x.copy()
-    chain._blend_ramped(untouched, src, 0.0, 0.005, duck, np.zeros(n, np.float32), np.zeros(n, np.float32))
+    chain._blend_ramped(untouched, src, 0.0, 0.005, duck, x_band, np.zeros(n, np.float32), np.zeros(n, np.float32))
     assert np.array_equal(untouched, x)  # both amounts negligible: nothing mixed in
 
+
+def test_consonant_restore_leaves_the_voice_body_alone_at_an_onset():
+    """The restore crossfades the input's band above 4.2 kHz in at sibilants and syllable onsets, but it used to duck
+    the whole shifted voice to make room: at every onset the vowel's body below 3.5 kHz dropped by up to 2-3 dB for a
+    block or several. Only the same band of the shifted voice may make way now."""
+    t = np.arange(int(0.5 * SR)) / SR
+    # bright enough above 4.2 kHz (~12% of the level) for its onset to count as a burst and get restored
+    vowel = sum(np.sin(2 * np.pi * 140 * k * t) / k ** 0.6 for k in range(1, 100)).astype(np.float32) * 0.03
+    x = np.concatenate([np.zeros(int(0.2 * SR), np.float32), vowel])  # a loud onset after silence
+    params = eng.preset_parameters("Female Natural (Clear)")
+    outs, restores = [], []
+    for restore_on in (True, False):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(params)
+        if not restore_on:
+            chain._blend_ramped = lambda *a, **k: None
+        ys = []
+        for s in range(0, len(x) - 255, 256):
+            ys.append(chain.process_block(x[s : s + 256].copy()).copy())
+            restores.append(chain._prev_restore)
+        outs.append(np.concatenate(ys))
+    assert max(restores) > 0.1  # the restore did run
+    lp = signal.butter(6, 3500, fs=SR, output="sos")
+    on = int(0.2 * SR)
+    a, b = (signal.sosfilt(lp, y)[on : on + int(0.12 * SR)] for y in outs)  # the vowel's first 120 ms
+    ea = np.array([np.sum(a[i : i + 256] ** 2) for i in range(0, len(a) - 255, 256)])
+    eb = np.array([np.sum(b[i : i + 256] ** 2) for i in range(0, len(b) - 255, 256)])
+    voiced = eb > 0.01 * eb.max()  # (the shifted voice arrives ~20 ms after the onset)
+    assert voiced.sum() > 10
+    assert np.max(np.abs(10 * np.log10(ea[voiced] / eb[voiced]))) < 0.2
+
+def test_onset_restore_needs_a_burst_not_just_a_level_jump():
+    """Every syllable onset (14% of speech blocks) got 40% of the input's band above 4.2 kHz crossfaded in, though
+    nearly all were vowel onsets with almost nothing there: the real voice's own harmonics at its real pitch, a faint
+    mistuned edge. Only an onset that brings high band with it (a burst) is restored now."""
+    def max_restore(x):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(eng.preset_parameters("Female Natural (Clear)"))
+        amounts = []
+        for s in range(0, len(x) - 255, 256):
+            chain.process_block(x[s : s + 256].copy())
+            amounts.append(chain._prev_restore)
+        return max(amounts[len(silence) // 256 :])  # from the onset on
+    t = np.arange(int(0.3 * SR)) / SR
+    silence = np.zeros(int(0.2 * SR), np.float32)
+    dark_vowel = sum(np.sin(2 * np.pi * 140 * k * t) / k for k in range(1, 15)).astype(np.float32) * 0.08  # an /u/
+    assert max_restore(np.concatenate([silence, dark_vowel])) < 0.1  # was 0.4
+    rng = np.random.default_rng(3)
+    burst = signal.sosfilt(signal.butter(2, [1500, 6000], btype="bandpass", fs=SR, output="sos"),
+                           rng.standard_normal(int(0.015 * SR))).astype(np.float32) * 0.3  # a /k/-like burst
+    assert max_restore(np.concatenate([silence, burst, dark_vowel])) > 0.1
 
 def test_output_gain_change_ramps_over_one_block():
     """Switching preset (or moving the gain slider) can change the output gain by up to 24 dB: it is ramped over the
@@ -819,7 +1003,8 @@ def test_gate_and_onset_timing_do_not_depend_on_the_block_size():
         # during the release (well after the word, all three decaying): the same decay per 512 samples, which is the
         # 256-block tuning applied twice (0.92^2 for the gate, 0.88^2 for the slow level). A larger block may start
         # the release up to one block later (it detects the end of the word once per block); the rate is what changed.
-        assert np.allclose(env[23:32] / env[22:31], 0.92 ** 2, atol=2e-3), (n, env[22:32])
+        # (The gate holds for GATE_HOLD_S before it releases, so its release is compared from 2-3 x 512 later.)
+        assert np.allclose(env[25:34] / env[24:33], 0.92 ** 2, atol=2e-3), (n, env[24:34])
         ref_slow = traces[256][1]
         # (the slow level decays toward the quiet floor, so its ratio drifts a little: compare with the 256 buffer)
         assert np.allclose(slow[23:32] / slow[22:31], ref_slow[23:32] / ref_slow[22:31], atol=2e-3), (n, slow[22:32])
@@ -856,30 +1041,67 @@ def test_drive_change_crossfades_over_one_block():
     assert abs(np.median(d[ok2] / c[ok2]) - target) < 0.03 * target  # then the drive is simply on
 
 
-def test_pitch_and_formant_smoothing_do_not_depend_on_the_block_size():
-    """The shifter's level tracker and the formant engine's envelope smoothing advanced once per piece (at most 256
-    samples), so with the 128 buffer they ran twice as fast. A tone of exactly 375 Hz repeats every 128 samples, so
-    every analysis frame is identical whatever the hop, and the smoothing states must match at shared instants."""
+def test_formant_smoothing_does_not_depend_on_the_block_size():
+    """The formant engine's envelope smoothing advanced once per piece (at most 256 samples), so with the 128 buffer it
+    ran twice as fast. A tone of exactly 375 Hz repeats every 128 samples, so every analysis frame is identical
+    whatever the hop, and the smoothing states must match at shared instants."""
     k = np.arange(512 * 16)
     x = (0.1 * np.sin(2 * np.pi * 375.0 * k / SR)).astype(np.float32)
     states = {}
     for n in (128, 256):
-        ps = eng.CubicPeriodLockedPitchShifter(SR)
         fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
-        trk, smooth = [], []
+        smooth = []
         for i in range(0, len(x), n):
-            blk = x[i : i + n]
-            ps.process_into(blk.copy(), -4.0, 0.08 if i < 512 * 8 else 0.01)  # loud, then quiet: the tracker moves
-            fe.process_into(blk.copy(), -4.0, -2.0)
+            fe.process_into(x[i : i + n].copy(), -4.0, -2.0)
             if (i + n) % 512 == 0:
-                trk.append(ps.env_tracker)
                 smooth.append(fe.smooth_delta.copy())
-        states[n] = (np.array(trk), np.array(smooth))
-    assert np.allclose(states[128][0], states[256][0], rtol=1e-4)
-    # the first analyses see a half-empty window (different at each hop); compare once that start-up has died away
-    assert np.allclose(states[128][1][5:], states[256][1][5:], atol=2e-3)
+        states[n] = np.array(smooth)
+    # the first analyses see a partly empty window (different at each hop); compare once that start-up has died away
+    # (the 1024-sample window takes two of these blocks to fill, and the envelope goes through two smoothers)
+    assert np.allclose(states[128][9:], states[256][9:], atol=2e-3)
 
 
+
+def test_formant_correction_is_held_through_a_pause():
+    """In a pause the engine followed the envelope of silence, which walked the correction back to flat within ~60 ms,
+    so every word started with its formants uncorrected. The last word's correction is held until the voice returns,
+    and a slider moved during the pause is still taken up at once."""
+    k = np.arange(int(0.4 * SR))
+    vowel = sum(np.sin(2 * np.pi * 150 * h * k / SR) * (1 + 3 * np.exp(-(((150 * h - 700) / 150) ** 2))) / h
+                for h in range(1, 40)).astype(np.float32) * 0.03
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    for i in range(0, len(vowel) - 255, 256):
+        fe.process_into(vowel[i : i + 256].copy(), 5.5, 2.4)
+    held = fe.smooth_delta.copy()
+    assert np.abs(held).max() > 0.3  # a real correction to hold
+    for _ in range(4):  # the 1024-sample analysis window still holds the word's tail
+        fe.process_into(np.zeros(256, np.float32), 5.5, 2.4)
+    tail = fe.smooth_delta.copy()
+    assert np.abs(tail - held).max() < 0.1
+    for _ in range(60):  # 320 ms of silence
+        fe.process_into(np.zeros(256, np.float32), 5.5, 2.4)
+    assert np.array_equal(fe.smooth_delta, tail)
+    fe.process_into(np.zeros(256, np.float32), -4.0, -2.0)  # new preset during the pause
+    assert not np.allclose(fe.smooth_delta, held)
+
+def test_formant_filter_holds_still_on_a_steady_vowel():
+    """The vocal-tract filter is re-estimated every piece from a short window, so on a perfectly steady vowel it still
+    moved with where the pitch pulses fell in that window: ~0.6 dB every 5.3 ms here, a random modulation at the piece
+    rate heard as grit between the harmonics. Two smoothers in cascade hold it within a third of that."""
+    k = np.arange(256 * 120)
+    vowel = np.zeros(len(k))
+    for h in range(1, 40):  # 150 Hz, formant bumps near 700 and 1200 Hz
+        f = 150.0 * h
+        amp = (1 + 3 * np.exp(-(((f - 700) / 150) ** 2)) + 2 * np.exp(-(((f - 1200) / 200) ** 2))) / h
+        vowel += amp * np.sin(2 * np.pi * f * k / SR + 0.7 * h * h)
+    x = (0.1 * vowel / np.sqrt(np.mean(vowel**2))).astype(np.float32)
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    shapes = []
+    for i in range(120):
+        fe.process_into(x[i * 256 : (i + 1) * 256].copy(), 5.5, 2.4)
+        shapes.append(20 * np.log10(np.abs(np.fft.rfft(fe._h_min, 512)) + 1e-9)[2:200])
+    moves = np.sqrt(np.mean(np.diff(np.array(shapes[40:]), axis=0) ** 2, axis=1))
+    assert moves.mean() < 0.35, moves.mean()
 
 def test_chain_lets_the_reverb_fade_out_and_clear_when_a_preset_turns_it_off():
     """The chain skipped the reverb whenever the mix was 0, so the reverb never saw the switch-off: no fade-out, and
@@ -1138,7 +1360,7 @@ def test_pitch_shift_engages_and_disengages_with_a_crossfade(pitches):
     out = []
     for i in range(90):
         blk = voice(i)
-        ps.process_into(blk, before if i < 60 else after, 0.05)
+        ps.process_into(blk, before if i < 60 else after)
         out.append(blk)
     d = np.abs(np.diff(np.concatenate(out).astype(np.float64)))
     typical = max(d[edge - 3000 : edge - 2].max(), d[edge + 512 : edge + 3500].max())
@@ -1221,6 +1443,73 @@ def test_formant_engine_keeps_the_level_of_a_nearly_flat_setting():
     assert abs(gain_db) < 1.0
     assert fe._h_min[0] > 0.5  # the main tap survives the taper
 
+
+
+def test_formant_correction_moves_f1_back_after_a_big_shift():
+    """Resampling the voice up 8 semitones moves an /a/'s F1 from 700 to ~1110 Hz; with formants at 0 the correction
+    should put it back. Measured over 10.7 ms with a 0.5 ms lifter, the envelope smeared F1 and F2 into one hump
+    (the voice's harmonics are 1-2 analysis bins apart) and the correction won back only 5 dB of the 13 dB the shift
+    moved between the two bands. Over 21 ms, with a 1.33 ms lifter, it wins back 8."""
+    n = 256 * 100
+    k = np.arange(n)
+    voice = np.zeros(n)
+    for h in range(1, 82):  # 110 Hz, formants 700 / 1220 / 2600 Hz
+        f = 110.0 * h
+        env = sum(
+            a / np.sqrt((1 - (f / fc) ** 2) ** 2 + (f / (fc * q)) ** 2)
+            for fc, q, a in ((700, 8, 1.0), (1220, 10, 0.5), (2600, 12, 0.25))
+        )
+        voice += env / h * np.sin(2 * np.pi * f * k / SR + h * h)
+    x = (0.1 * voice / np.sqrt(np.mean(voice**2))).astype(np.float32)
+    shifter = eng.CubicPeriodLockedPitchShifter(SR)
+    fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+    shifted, corrected = x.copy(), x.copy()
+    for i in range(100):
+        blk = shifted[i * 256 : (i + 1) * 256]
+        shifter.process_into(blk, 8.0)
+        out = blk.copy()
+        fe.process_into(out, 8.0, 0.0)
+        corrected[i * 256 : (i + 1) * 256] = out
+
+    def f1_over_shifted_f1(y):
+        y = y[256 * 40 :]
+        spec = np.abs(np.fft.rfft(y * np.hanning(len(y)))) ** 2
+        f = np.fft.rfftfreq(len(y), 1 / SR)
+        return 10 * np.log10(spec[(f >= 550) & (f < 850)].sum() / spec[(f >= 950) & (f < 1350)].sum())
+
+    assert f1_over_shifted_f1(shifted) < -5.0  # the shift did move F1 up
+    assert f1_over_shifted_f1(corrected) - f1_over_shifted_f1(shifted) > 6.5
+
+
+def test_formant_correction_keeps_every_voice_at_its_level():
+    """The correction was held at 0 dB on average (in dB, over 190-4200 Hz), so its effect on loudness depended on the
+    voice: a correction that lifts the formants and cuts the weak bins between them made one voice 3.5 dB louder and
+    another 0.5 dB quieter at +8 semitones. It now keeps each voice's energy, to within a dB for a voice with sparse
+    harmonics (the chest resonance of the deep presets is left out here: it adds to the voice on purpose)."""
+    k = np.arange(256 * 60)
+
+    def voice(f0, bumps):
+        out = np.zeros(len(k))
+        for h in range(1, int(7000 / f0)):
+            f = f0 * h
+            out += (1 + sum(a * np.exp(-(((f - fc) / bw) ** 2)) for fc, bw, a in bumps)) / h * np.sin(
+                2 * np.pi * f * k / SR + h * h
+            )
+        return (0.1 * out / np.sqrt(np.mean(out**2))).astype(np.float32)
+
+    voices = [
+        voice(120.0, [(700, 150, 3), (1200, 200, 2)]),
+        voice(210.0, [(300, 100, 4), (2300, 250, 3)]),
+        voice(160.0, [(500, 120, 2), (1800, 200, 3), (2600, 250, 2)]),
+    ]
+    for pitch, formant in ((3.0, 1.2), (5.5, 2.4), (8.0, 3.3), (0.0, 0.3)):
+        for x in voices:
+            fe = eng.PsychoacousticFormantAndGlottalEngine(SR)
+            y = x.copy()
+            for i in range(60):
+                fe.process_into(y[i * 256 : (i + 1) * 256], pitch, formant)
+            gain_db = 20 * np.log10(np.sqrt(np.mean(y[-256 * 20 :] ** 2)) / np.sqrt(np.mean(x[-256 * 20 :] ** 2)))
+            assert abs(gain_db) < 1.0, (pitch, formant, gain_db)
 
 @pytest.mark.parametrize("name", list(eng.TACTICAL_PRESETS))
 def test_presets_keep_the_voice_level(name):

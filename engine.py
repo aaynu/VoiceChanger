@@ -37,13 +37,15 @@ from typing import Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 import hotkeys as hk
 
 # NumPy and SciPy start a BLAS thread pool per logical CPU and reserve about 60 MB of address space for each: over 700 MB
-# of committed memory on a 12-core PC, for nothing, because the DSP only handles 256-sample vectors, which BLAS never
-# splits across threads. This has to be set before NumPy is imported (a variable the player already set wins).
+# of committed memory on a 12-core PC, for nothing, because the DSP only handles 256-sample vectors and small matrices.
+# One thread also keeps the formant engine's matrix-vector products (up to 514 x 64) on the audio thread instead of
+# handing them to a pool. This has to be set before NumPy is imported (a variable the player already set wins).
 for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_blas_var, "1")
 
 import numpy as np
 from scipy import signal
+from scipy.ndimage import maximum_filter1d
 from scipy.signal._signaltools import _sosfilt
 
 try:
@@ -74,10 +76,10 @@ def _rfft_into(x: np.ndarray, out: np.ndarray) -> np.ndarray:
 
 
 def _irfft_into(spec: np.ndarray, out: np.ndarray) -> np.ndarray:
-    """irfft(spec, len(out)) written into ``out`` (float32) without a temporary on NumPy 2."""
+    """irfft(spec) of length ``out.shape[-1]`` written into ``out`` (float32) without a temporary on NumPy 2."""
     if _FFT_OUT:
-        return np.fft.irfft(spec, len(out), out=out)
-    out[:] = np.fft.irfft(spec, len(out))
+        return np.fft.irfft(spec, out.shape[-1], out=out)
+    out[:] = np.fft.irfft(spec, out.shape[-1])
     return out
 
 
@@ -160,7 +162,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.07,
         drive_db=1.4,
-        output_gain_db=1.5,
+        output_gain_db=-1.0,
     ),
     "Tactical Comms (Radio)": VoiceParameters(
         name="Tactical Comms (Radio)",
@@ -173,7 +175,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=11.0,
-        output_gain_db=-1.5,
+        output_gain_db=-2.0,
     ),
     "Cybernetic Agent (KAY/O)": VoiceParameters(
         name="Cybernetic Agent (KAY/O)",
@@ -186,7 +188,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.22,
         reverb_mix=0.06,
         drive_db=3.0,
-        output_gain_db=1.0,
+        output_gain_db=-0.2,
     ),
     "Pitch Clean (Up / Helium-Lite)": VoiceParameters(
         name="Pitch Clean (Up / Helium-Lite)",
@@ -199,7 +201,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=0.0,
-        output_gain_db=0.5,
+        output_gain_db=2.7,
     ),
     "Female Natural (Clear)": VoiceParameters(
         name="Female Natural (Clear)",
@@ -212,7 +214,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=0.0,
-        output_gain_db=1.0,
+        output_gain_db=3.2,
     ),
     "Female Bright (Young)": VoiceParameters(
         name="Female Bright (Young)",
@@ -225,7 +227,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.0,
         drive_db=0.0,
-        output_gain_db=0.5,
+        output_gain_db=3.6,
     ),
     "Female Husky (Low)": VoiceParameters(
         name="Female Husky (Low)",
@@ -238,7 +240,7 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.02,
         drive_db=0.8,
-        output_gain_db=1.0,
+        output_gain_db=1.3,
     ),
     "Female Cute (Airy)": VoiceParameters(
         name="Female Cute (Airy)",
@@ -251,10 +253,9 @@ TACTICAL_PRESETS: Dict[str, VoiceParameters] = {
         ring_mod_mix=0.0,
         reverb_mix=0.02,
         drive_db=0.0,
-        output_gain_db=0.5,
+        output_gain_db=4.6,
     ),
 }
-HOTKEY_PRESET_COUNT = 4  # the first four presets have Ctrl+Alt+F1..F4; the rest are picked from the window
 
 
 @dataclass
@@ -529,17 +530,24 @@ class ZeroRollMirrorBuffer:
 
 class CubicPeriodLockedPitchShifter:
     """
-    4-Point Hermite Cubic Period-Locked WSOLA Pitch Shifter with Physiological Laryngeal Micro-Drift.
+    4-Point Hermite Cubic Period-Locked WSOLA Pitch Shifter.
     - 4-point Catmull-Rom / Hermite cubic spline interpolation via in-place Horner scheme eliminates
       linear-lerp high-frequency droop (-0.36 dB vs -1.60 dB at 9 kHz) and ultrasonic image aliasing.
     - Sub-sample parabolic cross-correlation refinement locks phase to < 0.05 sample error during crossfades.
     - Stochastic LCG splice boundary hysteresis prevents periodic grain-rate modulation on sustained vowels.
     - Processes in pieces of at most 256 samples so large blocks (up to MAX_BLOCK_SIZE = 2048) never drift out of bounds.
+    - Shifts by exactly the slider's amount: no LFO and no level-driven pitch bend of its own (see _shift_piece).
     """
 
     CAPACITY = 8192
     MASK = 8191
     MAX_PIECE = 256
+    NEIGHBOURS = np.array([[-1], [0], [1], [2]], dtype=np.intp)
+    # Catmull-Rom: maps the neighbours [y(-1), y(0), y(1), y(2)] to the Horner coefficients [y0, c1, c2, c3] of
+    # y(t) = y0 + t (c1 + t (c2 + t c3)), so that y(0) = y0, y(1) = y1 and the slopes are (y1 - y-1) / 2, (y2 - y0) / 2
+    CATMULL_ROM = np.array(
+        [[0.0, 1.0, 0.0, 0.0], [-0.5, 0.0, 0.5, 0.0], [1.0, -2.5, 2.0, -0.5], [-0.5, 1.5, -1.5, 0.5]], dtype=np.float32
+    )
     XFADE_LEN = 256
     REF_LEN = 256
     MIN_JUMP = 260    # ~185 Hz fundamental period @ 48 kHz
@@ -547,6 +555,15 @@ class CubicPeriodLockedPitchShifter:
     SPAN = (MAX_JUMP - MIN_JUMP) + REF_LEN  # 1024 samples
     DELAY_FLOOR = 64.0    # head delay limits (a backstop: see _safe_delay)
     DELAY_CEIL = 4096.0
+    # Where the heads run. Pitch down, the delay grows to about UPPER_BOUND, then a splice jumps it back by a few pitch
+    # periods; pitch up, it shrinks to about LOWER_BOUND and jumps forward. The shifted voice is as late as the delay:
+    # with 1700 / 500 it ran 28 ms behind at -4.2 semitones (the delay never came below ~670) and 19-20 ms at +5.5 / +8.
+    # 1300 / 330 take ~8.5 and ~3.4 ms off that with the same splices (same jumps, same rate, the same in-phase match on
+    # speech), now that a splice can only pick a jump that lands inside [SPLICE_MIN, SPLICE_MAX].
+    UPPER_BOUND = 1300.0
+    LOWER_BOUND = 330.0
+    SPLICE_MIN = 160.0
+    SPLICE_MAX = 1850.0
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -555,11 +572,8 @@ class CubicPeriodLockedPitchShifter:
         self.delay_a: float = 1024.0
         self.delay_b: float = 1024.0
         self.xfade_pos: int = self.XFADE_LEN
-        self.lfo_phase1: float = 0.0
-        self.lfo_phase2: float = 0.0
-        self.env_tracker: float = 0.02
-        self.upper_bound: float = 1720.0
-        self.lower_bound: float = 480.0
+        self.upper_bound: float = self.UPPER_BOUND + 20.0
+        self.lower_bound: float = self.LOWER_BOUND - 20.0
         self._jitter_state: int = 0x5DEECE66D
         self._steps = np.arange(self.MAX_PIECE, dtype=np.float32)
         self._da = np.zeros(self.MAX_PIECE, dtype=np.float32)
@@ -567,24 +581,17 @@ class CubicPeriodLockedPitchShifter:
         self._ra = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._rb = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._floor = np.zeros(self.MAX_PIECE, dtype=np.float32)
-        self._im1 = np.zeros(self.MAX_PIECE, dtype=np.intp)
         self._i0 = np.zeros(self.MAX_PIECE, dtype=np.intp)
-        self._i1 = np.zeros(self.MAX_PIECE, dtype=np.intp)
-        self._i2 = np.zeros(self.MAX_PIECE, dtype=np.intp)
-        self._ym1 = np.zeros(self.MAX_PIECE, dtype=np.float32)
-        self._y0 = np.zeros(self.MAX_PIECE, dtype=np.float32)
-        self._y1 = np.zeros(self.MAX_PIECE, dtype=np.float32)
-        self._y2 = np.zeros(self.MAX_PIECE, dtype=np.float32)
-        self._c1 = np.zeros(self.MAX_PIECE, dtype=np.float32)
-        self._c2 = np.zeros(self.MAX_PIECE, dtype=np.float32)
-        self._c3 = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        # the four neighbours of every read position and their cubic's coefficients, as (4, n) rows of flat buffers
+        self._idx4 = np.zeros(4 * self.MAX_PIECE, dtype=np.intp)
+        self._y4 = np.zeros(4 * self.MAX_PIECE, dtype=np.float32)
+        self._coef4 = np.zeros(4 * self.MAX_PIECE, dtype=np.float32)
         self._va = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._vb = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._gain_b = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._gain_a = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._xf_norm = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._splice_corr: float = 1.0  # how well the current crossfade's two heads match (1: in phase, 0: unrelated)
-        self._prosody: float = 0.0      # the stress inflection, in semitones, smoothed across pieces
         self._ref_pad = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_buf = np.zeros(self.SPAN, dtype=np.float32)
         self._cand_sq = np.zeros(self.SPAN + 1, dtype=np.float32)
@@ -655,7 +662,16 @@ class CubicPeriodLockedPitchShifter:
         np.sqrt(norm_corr, out=norm_corr)
         np.divide(corr, norm_corr, out=norm_corr)
 
-        best_i = int(np.argmax(norm_corr))
+        # Only jumps that land inside [SPLICE_MIN, SPLICE_MAX] compete: the best match outside was clamped onto the
+        # limit, a jump to a random phase (a crackle) instead of the best match that fits.
+        if search_dir == -1:
+            lo, hi = 0, int(self.delay_a - self.MIN_JUMP - self.SPLICE_MIN)
+        else:
+            lo, hi = int(math.ceil(self.delay_a + self.MAX_JUMP - self.SPLICE_MAX)), len(norm_corr) - 1
+        lo, hi = max(lo, 0), min(hi, len(norm_corr) - 1)
+        if lo > hi:  # (cannot happen with the bounds in use; then the nearest jump that fits)
+            lo = hi = min(max(lo, 0), len(norm_corr) - 1)
+        best_i = lo + int(np.argmax(norm_corr[lo : hi + 1]))
         sub_shift = 0.0
         if 0 < best_i < len(norm_corr) - 1:
             l_val, m_val, r_val = float(norm_corr[best_i - 1]), float(norm_corr[best_i]), float(norm_corr[best_i + 1])
@@ -676,17 +692,26 @@ class CubicPeriodLockedPitchShifter:
             target = self.delay_a - (float(self.MIN_JUMP) + best_offset)
         else:
             target = self.delay_a + (float(self.MAX_JUMP) - best_offset)
-        return float(min(max(target, 420.0), 1850.0))
+        return float(min(max(target, self.SPLICE_MIN), self.SPLICE_MAX))
 
     def _interp_cubic_head(
         self, w: int, n: int, delay_start: float, rate: float,
         d_arr: np.ndarray, r_arr: np.ndarray, out_val: np.ndarray,
     ) -> float:
+        """Reads a head (delay ``delay_start``, moving by ``rate`` per sample) for the n samples recorded at ``w`` into
+        ``out_val``, by Catmull-Rom interpolation between the four neighbours of each position. Returns the delay the
+        next piece starts at.
+        The quadratic coefficient used to be computed as y-1 - 2 y0 + y1 - c3 instead of half that second difference
+        minus c3, so the curve missed y1 at the end of every sample interval by half the second difference: a jump at
+        every sample whose size grows with the square of the frequency. On a sine read at a moving fractional position
+        the error was -30 dB at 3 kHz, -18 dB at 6 kHz and -11 dB at 9 kHz (a correct Catmull-Rom: -62, -42, -30 dB):
+        harsh, buzzing, metallic high frequencies on every pitched preset, sibilants worst."""
         steps = self._steps[:n]
         fl = self._floor[:n]
-        im1, i0, i1, i2 = self._im1[:n], self._i0[:n], self._i1[:n], self._i2[:n]
-        ym1, y0, y1, y2 = self._ym1[:n], self._y0[:n], self._y1[:n], self._y2[:n]
-        c1, c2, c3 = self._c1[:n], self._c2[:n], self._c3[:n]
+        i0 = self._i0[:n]
+        idx4 = self._idx4[: 4 * n].reshape(4, n)
+        y4 = self._y4[: 4 * n].reshape(4, n)
+        coef = self._coef4[: 4 * n].reshape(4, n)
 
         np.multiply(steps, rate, out=d_arr)
         np.add(d_arr, delay_start, out=d_arr)
@@ -694,51 +719,29 @@ class CubicPeriodLockedPitchShifter:
         np.add(r_arr, float(w), out=r_arr)
         np.floor(r_arr, out=fl)
         np.copyto(i0, fl, casting="unsafe")
-        np.subtract(r_arr, fl, out=r_arr)
+        np.subtract(r_arr, fl, out=r_arr)                # t, the fraction past y0
 
-        np.subtract(i0, 1, out=im1)
-        np.add(i0, 1, out=i1)
-        np.add(i0, 2, out=i2)
-        np.bitwise_and(im1, self.MASK, out=im1)
-        np.bitwise_and(i0, self.MASK, out=i0)
-        np.bitwise_and(i1, self.MASK, out=i1)
-        np.bitwise_and(i2, self.MASK, out=i2)
+        np.add(self.NEIGHBOURS, i0, out=idx4)
+        np.bitwise_and(idx4, self.MASK, out=idx4)
+        np.take(self.buffer, idx4, out=y4, mode="clip")
+        np.dot(self.CATMULL_ROM, y4, out=coef)
 
-        np.take(self.buffer, im1, out=ym1, mode="clip")
-        np.take(self.buffer, i0, out=y0, mode="clip")
-        np.take(self.buffer, i1, out=y1, mode="clip")
-        np.take(self.buffer, i2, out=y2, mode="clip")
-
-        np.subtract(y1, ym1, out=c1)
-        np.multiply(c1, 0.5, out=c1)
-
-        np.subtract(y2, ym1, out=c3)
-        np.multiply(c3, 0.5, out=c3)
-        np.subtract(y0, y1, out=c2)
-        np.multiply(c2, 1.5, out=c2)
-        np.add(c3, c2, out=c3)
-
-        np.subtract(ym1, y0, out=c2)
-        np.add(c2, y1, out=c2)
-        np.subtract(c2, y0, out=c2)
-        np.subtract(c2, c3, out=c2)
-
-        np.multiply(c3, r_arr, out=out_val)
-        np.add(out_val, c2, out=out_val)
+        np.multiply(coef[3], r_arr, out=out_val)
+        np.add(out_val, coef[2], out=out_val)
         np.multiply(out_val, r_arr, out=out_val)
-        np.add(out_val, c1, out=out_val)
+        np.add(out_val, coef[1], out=out_val)
         np.multiply(out_val, r_arr, out=out_val)
-        np.add(out_val, y0, out=out_val)
+        np.add(out_val, coef[0], out=out_val)
 
         return float(d_arr[-1] + rate)
 
-    def process_into(self, x: np.ndarray, semitones: float, block_rms: float = 0.02) -> None:
+    def process_into(self, x: np.ndarray, semitones: float) -> None:
         n = len(x)
         if n <= self.MAX_PIECE:
-            self._process_piece(x, semitones, block_rms)
+            self._process_piece(x, semitones)
             return
         for start in range(0, n, self.MAX_PIECE):
-            self._process_piece(x[start : start + self.MAX_PIECE], semitones, block_rms)
+            self._process_piece(x[start : start + self.MAX_PIECE], semitones)
 
     def record(self, x: np.ndarray) -> None:
         """Keeps the delay line current without touching ``x`` (while the AI voice, not the shifter, uses the input).
@@ -746,7 +749,7 @@ class CubicPeriodLockedPitchShifter:
         self._write(x)
         self._engaged = False
 
-    def _process_piece(self, x: np.ndarray, semitones: float, block_rms: float) -> None:
+    def _process_piece(self, x: np.ndarray, semitones: float) -> None:
         n = len(x)
         w = self.write_idx
         self._write(x)
@@ -754,7 +757,7 @@ class CubicPeriodLockedPitchShifter:
         active = abs(semitones) >= 0.05
         if active == self._engaged:
             if active:
-                self._shift_piece(x, w, semitones, block_rms)
+                self._shift_piece(x, w, semitones)
                 self._last_semitones = semitones
             return
         # Engaging or disengaging (to or from a pitch-0 preset such as Radio): the shifted voice is delayed by ~20 ms,
@@ -762,7 +765,7 @@ class CubicPeriodLockedPitchShifter:
         # voice's largest sample-to-sample move. Crossfade the two across this piece instead.
         direct = self._direct[:n]
         np.copyto(direct, x)
-        self._shift_piece(x, w, semitones if active else self._last_semitones, block_rms)
+        self._shift_piece(x, w, semitones if active else self._last_semitones)
         ramp = self._engage_ramp[:n]  # the shifted voice's weight: 1/n .. 1 coming in, 1 - 1/n .. 0 going out
         np.multiply(self._steps1[:n], 1.0 / n, out=ramp)
         if not active:
@@ -774,26 +777,16 @@ class CubicPeriodLockedPitchShifter:
         if active:
             self._last_semitones = semitones
 
-    def _shift_piece(self, x: np.ndarray, w: int, semitones: float, block_rms: float) -> None:
+    def _shift_piece(self, x: np.ndarray, w: int, semitones: float) -> None:
         """Writes the shifted voice for the piece just recorded at ``w`` into ``x``."""
         n = len(x)
-        dt = float(n) / float(self.sr)
-        self.lfo_phase1 = (self.lfo_phase1 + 2.0 * math.pi * 4.7 * dt) % (2.0 * math.pi)
-        self.lfo_phase2 = (self.lfo_phase2 + 2.0 * math.pi * 1.9 * dt) % (2.0 * math.pi)
-        laryngeal_drift = 0.045 * math.sin(self.lfo_phase1) + 0.025 * math.cos(self.lfo_phase2)
-
-        # tuned per 256-sample piece at 48 kHz; scaled to this piece's duration so a 128 buffer tracks equally fast
-        keep = 0.92 ** (n * 187.5 / self.sr)
-        self.env_tracker = keep * self.env_tracker + (1.0 - keep) * max(block_rms, 0.005)
-        stress_ratio = min(max((block_rms - self.env_tracker) / (self.env_tracker + 0.01), -0.8), 1.2)
-        # Smoothed over ~25 ms: the raw per-block value jumped with every block's level (most of all on breath and
-        # fricative noise), so the pitch stepped up to 0.25 semitone every 5 ms, a rough, warbling edge on the voice.
-        # Stress is a syllable-scale inflection, so a short lag costs nothing.
-        glide = 1.0 - math.exp(-n / (0.025 * self.sr))
-        self._prosody += glide * (stress_ratio * (0.12 if semitones > 0 else 0.06) - self._prosody)
-
-        eff_semitones = semitones + laryngeal_drift + self._prosody
-        pitch_ratio = 2.0 ** (eff_semitones / 12.0)
+        # The shift is the slider's, exactly. The voice coming in is a human one: its intonation, stress and aperiodic
+        # micro-variation are carried through by the shift, which only scales them. Two additions on top used to make
+        # it less so: a "laryngeal micro-drift" (4.7 and 1.9 Hz sine LFOs, +-7 cents: a periodic wobble no speaking voice
+        # has) and a "stress inflection" that bent the pitch up by up to 0.14 semitone whenever a block was louder than
+        # the recent level, i.e. at the start of nearly every word and on loud consonants, then let it sag back over
+        # ~100 ms: the same scoop on every word, which the speaker never made.
+        pitch_ratio = 2.0 ** (semitones / 12.0)
         rate = 1.0 - pitch_ratio
 
         if self.xfade_pos >= self.XFADE_LEN:
@@ -805,11 +798,11 @@ class CubicPeriodLockedPitchShifter:
             if rate > 0.0 and ahead > self.upper_bound:
                 self.delay_b = self._find_period_locked_delay(w, search_dir=-1)
                 self.xfade_pos = 0
-                self.upper_bound = 1700.0 + self._next_bound_jitter()
+                self.upper_bound = self.UPPER_BOUND + self._next_bound_jitter()
             elif rate < 0.0 and ahead < self.lower_bound:
                 self.delay_b = self._find_period_locked_delay(w, search_dir=1)
                 self.xfade_pos = 0
-                self.lower_bound = 500.0 + 0.5 * self._next_bound_jitter()
+                self.lower_bound = self.LOWER_BOUND + 0.5 * self._next_bound_jitter()
 
         va = self._va[:n]
         next_da = self._interp_cubic_head(w, n, self.delay_a, rate, self._da[:n], self._ra[:n], va)
@@ -878,18 +871,59 @@ class PsychoacousticFormantAndGlottalEngine:
       the piriform fossa and lip radiation above 3.6 kHz so head size always sounds naturally human.
     - Glottal Open-Quotient (OQ) shaping models female H1-H2 fundamental softness and aspiration air sheen,
       or male glottal closure density + phase-coherent sub-glottal chest resonance (70-145 Hz).
+    - The correction is the shifted voice's envelope (21 ms window, peak-dilated, 64-quefrency lifter) warped back,
+      level-neutral by energy, smoothed by two one-pole stages, held through pauses, and applied as a 200-tap
+      minimum-phase FIR crossfaded across each piece.
     """
 
-    N_FFT = 512
+    N_FFT = 512       # the filter's FFT convolution (the piece plus at least 256 samples of history)
     BINS = 257
-    LIFTER_CUT = 24   # 0.50 ms quefrency cutoff @ 48 kHz: captures F1..F5, rejects F0 harmonics
-    FIR_TAPS = 96     # 2.00 ms causal minimum-phase impulse response
+    # The envelope is measured over 21 ms (two to four pitch periods of a voice) instead of the convolution's 10.7 ms.
+    # With one period or so in the window, the estimate swung with where the glottal pulses fell, and the shifted
+    # voice's harmonics were too close (1-2 bins of 94 Hz) to bridge without smearing F1 and F2 into one hump: the
+    # correction hardly moved the formants back (the resampled F1 of an /a/ stayed where it was at +8 semitones).
+    ANALYSIS_N = 1024
+    ANALYSIS_BINS = 513
+    DILATE = 4        # bins of 47 Hz either side: bridges the harmonics of voices up to ~375 Hz, as 2 of 94 Hz did
+    # 1.33 ms quefrency cutoff @ 48 kHz: fine enough to separate F1 from F2, still below the shortest pitch period it
+    # meets (~2 ms, a 500 Hz voice)
+    LIFTER_CUT = 64
+    FIR_TAPS = 200    # 4.2 ms causal minimum-phase impulse response (a finer envelope rings longer; < the 257 allowed)
     MAX_PIECE = 256
+    # The envelope is re-estimated every piece, so each estimate still depends a little on where the pulses fall: with
+    # one smoother the filter moved ~1 dB every 5.3 ms on a perfectly steady vowel, a random modulation at the piece rate
+    # that put noise 15-20 dB above the shifter's own between the voice's harmonics (a rough, gritty, "processed"
+    # texture). Two cascaded one-pole smoothers, 0.6 per 256-sample piece each, hold it to a third of that.
+    SMOOTH_KEEP = 0.6
+    QUIET_MS = 1e-6  # mean square of a piece below which there is no voice to follow (-60 dBFS)
+
+    @staticmethod
+    def _cosine_bases(n_a: int, n_f: int, cut: int):
+        """The lifter keeps 64 quefrencies, so the cepstrum is a short cosine series and the four FFTs that went in and
+        out of it (two of 1024 points, two of 512) computed ~16x more than was kept. These matrices compute only what is
+        kept, from the same formulas (irfft of a real spectrum, rfft of an even cepstrum): ~25 us less per piece."""
+        k = np.arange(cut, dtype=np.float64)
+        w_a = np.full(n_a // 2 + 1, 2.0)
+        w_a[0] = w_a[-1] = 1.0
+        j_a = np.arange(n_a // 2 + 1, dtype=np.float64)
+        cep = np.cos(2.0 * np.pi * np.outer(k, j_a) / n_a) * (w_a / n_a)        # log |spectrum| -> quefrency 0..cut-1
+        b = np.arange(n_f // 2 + 1, dtype=np.float64)
+        v = np.full(cut, 2.0)
+        v[0] = 1.0
+        env = np.cos(2.0 * np.pi * np.outer(b, k) / n_f) * v                   # ... -> envelope on the filter's bins
+        w_f = np.full(n_f // 2 + 1, 2.0)
+        w_f[0] = w_f[-1] = 1.0
+        fold = np.cos(2.0 * np.pi * np.outer(k, b) / n_f) * (w_f / n_f) * v[:, None]   # log gain -> folded cepstrum
+        ang = 2.0 * np.pi * np.outer(b, k) / n_f
+        spec = np.stack([np.cos(ang), -np.sin(ang)], axis=1).reshape(2 * len(b), cut)  # ... -> complex64 bins, interleaved
+        return tuple(np.ascontiguousarray(m, dtype=np.float32) for m in (cep, env, fold, spec))
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
+        self._to_cep, self._to_env, self._to_fold, self._to_spec = self._BASES
         self.mirror = ZeroRollMirrorBuffer(window_size=self.N_FFT)
-        self.win = np.hanning(self.N_FFT).astype(np.float32)
+        self.analysis = ZeroRollMirrorBuffer(window_size=self.ANALYSIS_N)
+        self.win = np.hanning(self.ANALYSIS_N).astype(np.float32)
         self.bin_idx = np.arange(self.BINS, dtype=np.float32)
         self.freqs_hz = self.bin_idx * (float(sample_rate) / float(self.N_FFT))
 
@@ -911,19 +945,22 @@ class PsychoacousticFormantAndGlottalEngine:
         # (Radio's 11 dB drive never saturated, and the bypass toggle jumped up by as much)
         self.win_tap = signal.windows.tukey(self.FIR_TAPS, alpha=0.2).astype(np.float32)
         self.win_tap[: self.FIR_TAPS // 2] = 1.0
-        self.smooth_delta = np.zeros(self.BINS, dtype=np.float32)
+        self.smooth_delta = np.zeros(self.BINS, dtype=np.float32)  # the envelope correction the filter is made from
+        self._smooth_stage1 = np.zeros(self.BINS, dtype=np.float32)  # the first of the two smoothers
         # The vocal-tract filter runs as an FFT convolution over the analysis window (which ends with the piece and
         # holds >= 256 samples of history, so the piece never wraps), crossfading from the last piece's filter to this
         # one's. No filter state is carried, so a new filter never meets state left by the old one.
         self._tract_on = False  # the last piece was filtered (False: the plain voice went out)
-        self._h_pad = np.zeros(self.N_FFT, dtype=np.float32)
-        self._seg_spec = np.zeros(self.BINS, dtype=np.complex64)
+        self._held = False      # the last piece held the correction (no voice in it)
+        # row 0: the piece's frame, row 1: the new filter's taps, zero-padded; both go through one rfft call
+        self._pair = np.zeros((2, self.N_FFT), dtype=np.float32)
+        self._pair_spec = np.zeros((2, self.BINS), dtype=np.complex64)
+        self._h_min = self._pair[1, : self.FIR_TAPS]  # the filter's taps, made in place
         self._h_spec_now = np.ones(self.BINS, dtype=np.complex64)  # the filter the last piece ended on (ones: none)
-        self._h_spec_new = np.zeros(self.BINS, dtype=np.complex64)
-        self._conv_prod = np.zeros(self.BINS, dtype=np.complex64)
-        self._conv_old = np.zeros(self.N_FFT, dtype=np.float32)
-        self._conv_diff = np.zeros(self.N_FFT, dtype=np.float32)
+        self._conv_prod = np.zeros((2, self.BINS), dtype=np.complex64)  # (old filter, new - old) x the frame
+        self._conv = np.zeros((2, self.N_FFT), dtype=np.float32)
         self._fir_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        self._fir_ramp_n = 0  # the piece length _fir_ramp was made for
 
         nyq = 0.5 * sample_rate
         low_c = min(0.45, max(0.002, 70.0 / nyq))
@@ -935,34 +972,34 @@ class PsychoacousticFormantAndGlottalEngine:
         self._chest_steps = np.arange(1, self.MAX_PIECE + 1, dtype=np.float32)
         self._chest_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
 
-        self._windowed = np.zeros(self.N_FFT, dtype=np.float32)
-        self._log_mag = np.zeros(self.BINS, dtype=np.float32)
-        self._peak_scratch = np.zeros(self.BINS, dtype=np.float32)
+        self._windowed = np.zeros(self.ANALYSIS_N, dtype=np.float32)
+        self._a_spec = np.zeros(self.ANALYSIS_BINS, dtype=np.complex64)
+        self._a_cep = np.zeros(self.LIFTER_CUT, dtype=np.float32)
+        self._log_mag = np.zeros(self.ANALYSIS_BINS, dtype=np.float32)
+        self._peak_scratch = np.zeros(self.ANALYSIS_BINS, dtype=np.float32)
         self._warp_grid = np.zeros(self.BINS, dtype=np.float32)
         self._delta_log = np.zeros(self.BINS, dtype=np.float32)
-        self._h_min = np.zeros(self.FIR_TAPS, dtype=np.float32)
         self._last_pitch: Optional[float] = None
         self._last_formant: Optional[float] = None
         self._cached_oq = np.zeros(self.BINS, dtype=np.float32)
         # FFT / interpolation scratch: the callback path writes into these instead of allocating ~28 KB per block
         self._spec = np.zeros(self.BINS, dtype=np.complex64)
-        self._cep = np.zeros(self.N_FFT, dtype=np.float32)
+        self._cep = np.zeros(self.LIFTER_CUT, dtype=np.float32)
+        self._spec_f = self._spec.view(np.float32)  # re, im, re, im ... for the cosine/sine matrix to write into
         self._env_sh = np.zeros(self.BINS, dtype=np.float32)
         self._env_target = np.zeros(self.BINS, dtype=np.float32)
         self._env_next = np.zeros(self.BINS, dtype=np.float32)
+        self._level_w = np.zeros(self.BINS, dtype=np.float32)  # the correction's loudness check (see _process_piece)
+        self._level_g = np.zeros(self.BINS, dtype=np.float32)
         self._h_full = np.zeros(self.N_FFT, dtype=np.float32)
         # the warp grid only changes with the sliders, so its interpolation indices and weights are made then
         self._warp_i0 = np.zeros(self.BINS, dtype=np.intp)
         self._warp_i1 = np.zeros(self.BINS, dtype=np.intp)
         self._warp_frac = np.zeros(self.BINS, dtype=np.float32)
 
-    def _peak_dilate_log_mag(self, log_mag: np.ndarray, radius: int = 2) -> np.ndarray:
-        out = self._peak_scratch
-        np.copyto(out, log_mag)
-        for r in range(1, radius + 1):
-            np.maximum(out[:-r], log_mag[r:], out=out[:-r])
-            np.maximum(out[r:], log_mag[:-r], out=out[r:])
-        return out
+    def _peak_dilate_log_mag(self, log_mag: np.ndarray, radius: int = DILATE) -> np.ndarray:
+        """Each bin <- the largest within ``radius`` bins (fewer at the edges): one C call instead of 2 x radius."""
+        return maximum_filter1d(log_mag, 2 * radius + 1, output=self._peak_scratch, mode="nearest")
 
     def process_into(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float) -> None:
         n = len(x)
@@ -976,38 +1013,56 @@ class PsychoacousticFormantAndGlottalEngine:
         """Keeps the analysis window current without touching ``x`` (while the AI voice uses the input). The preset
         path coming back fades the filter in from the plain voice, from a flat envelope."""
         self.mirror.push_and_get_view(x)
+        self.analysis.push_and_get_view(x)
         self._tract_on = False
+        self._held = False
         self._h_spec_now.fill(1.0)
         self.smooth_delta.fill(0.0)
+        self._smooth_stage1.fill(0.0)
         self._chest_gain_applied = 0.0
         self.chest_zi.fill(0.0)
 
     def _process_piece(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float) -> None:
         frame = self.mirror.push_and_get_view(x)
+        a_frame = self.analysis.push_and_get_view(x)
         if abs(pitch_semitones) < 0.05 and abs(formant_semitones) < 0.05:
             if self._tract_on:
                 # switched off (both sliders at 0): one more piece fades the filter and the chest resonance out,
                 # instead of cutting to the plain voice mid-waveform; the next setting grows from a flat envelope
-                self._filter_piece(x, frame, None)
+                self._filter_piece(x, frame, False)
                 self._apply_chest(x, 0.0)
                 self._tract_on = False
+                self._held = False
                 self.smooth_delta.fill(0.0)
+                self._smooth_stage1.fill(0.0)
             return
 
         n = len(x)
-        np.multiply(frame, self.win, out=self._windowed)
-        spec = _rfft_into(self._windowed, self._spec)
+        np.multiply(a_frame, self.win, out=self._windowed)
+        retarget = pitch_semitones != self._last_pitch or formant_semitones != self._last_formant
+        if self._tract_on and not retarget and float(np.dot(x, x)) < self.QUIET_MS * n:
+            # No voice in this piece (a pause, the gate closed): the envelope of the window's fading tail, then of
+            # silence or the room's hiss, is not the speaker's, and following it walked the correction back to flat
+            # within ~60 ms of every pause, so each word started uncorrected (5 dB off at its first piece) and took
+            # another ~60 ms to get its formants back. The last word's correction is held instead: the same speaker and
+            # preset, far closer than flat.
+            self._filter_piece(x, frame, True)
+            self._apply_chest(x, pitch_semitones)
+            self._held = True
+            return
+        resumed, self._held = self._held, False
+        spec = _rfft_into(self._windowed, self._a_spec)
         np.abs(spec, out=self._log_mag)
         np.add(self._log_mag, 1e-6, out=self._log_mag)
         np.log(self._log_mag, out=self._log_mag)
 
-        peak_log = self._peak_dilate_log_mag(self._log_mag, radius=2)
-        cep = _irfft_into(peak_log, self._cep)
-        cep[self.LIFTER_CUT : self.N_FFT - self.LIFTER_CUT + 1] = 0.0
+        peak_log = self._peak_dilate_log_mag(self._log_mag)
+        # liftered cepstrum, then the smooth envelope on the filter's 257-bin grid (every other bin of the 513)
+        np.dot(self._to_cep, peak_log, out=self._a_cep)
         env_sh = self._env_sh
-        np.copyto(env_sh, _rfft_into(cep, self._spec).real)
+        np.dot(self._to_env, self._a_cep, out=env_sh)
 
-        if pitch_semitones != self._last_pitch or formant_semitones != self._last_formant:
+        if retarget:
             self._last_pitch = pitch_semitones
             self._last_formant = formant_semitones
             alpha = float(2.0 ** (pitch_semitones / 12.0))
@@ -1034,52 +1089,83 @@ class PsychoacousticFormantAndGlottalEngine:
         np.subtract(env_target, env_sh, out=self._delta_log)
         np.add(self._delta_log, self._cached_oq, out=self._delta_log)
 
-        mean_pass = float(np.add.reduce(self._delta_log[2:45])) / 43.0
-        np.subtract(self._delta_log, mean_pass, out=self._delta_log)
         np.minimum(self._delta_log, 3.0, out=self._delta_log)
         np.maximum(self._delta_log, -3.0, out=self._delta_log)
+        # Level: the correction must not change the voice's loudness, so it is scaled to leave the voice's energy where
+        # it was (each bin weighted by the voice's own envelope). Holding its average in dB at 0 over 190-4200 Hz instead
+        # let a correction that lifts the strong formants and cuts the weak bins between them raise the level, by more
+        # the better it follows the formants: up to ~4 dB depending on the preset and the vowel.
+        w, g = self._level_w, self._level_g
+        np.subtract(env_sh, float(env_sh.max()), out=w)
+        np.multiply(w, 2.0, out=w)
+        np.exp(w, out=w)                                  # the voice's power per bin (relative)
+        np.multiply(self._delta_log, 2.0, out=g)
+        np.exp(g, out=g)                                  # the correction's power gain per bin
+        level = 0.5 * math.log(float(np.dot(g, w)) / (float(np.add.reduce(w)) + 1e-30) + 1e-30)
+        np.subtract(self._delta_log, level, out=self._delta_log)
 
-        # envelope smoothing tuned per 256-sample piece; scaled so a 128 buffer (one analysis per 128) smooths the same
-        keep = 0.62 ** (n * 187.5 / self.sr)
-        np.multiply(self.smooth_delta, keep, out=self.smooth_delta)
-        np.multiply(self._delta_log, 1.0 - keep, out=self._delta_log)
-        np.add(self.smooth_delta, self._delta_log, out=self.smooth_delta)
+        # two-stage envelope smoothing (see SMOOTH_KEEP), tuned per 256-sample piece; scaled so a 128 buffer (one
+        # analysis per 128) smooths the same: s1 += (1 - keep) * (delta - s1), then the same from s1 into smooth_delta
+        keep = self.SMOOTH_KEEP ** (n * 187.5 / self.sr)
+        s1, s2, d = self._smooth_stage1, self.smooth_delta, self._delta_log
+        if retarget:
+            # new sliders or preset: the correction is wanted for another warp from now on, not blended in over ~40 ms
+            # (the old one, made for the old shift, ran on the new voice meanwhile: a spectral tilt that raised the
+            # waveform's steepest moves by ~60% for a few periods after a switch from a deep preset to pitch 0). The
+            # filter still changes smoothly, crossfaded across this piece by _filter_piece.
+            np.copyto(s1, d)
+            np.copyto(s2, d)
+        elif resumed:
+            # the first piece of a word after a pause: the first smoother starts from this word's own estimate, the
+            # second from the correction held through the pause (each word's onset is then ~0.3 dB closer to its
+            # formants over its first 64 ms than either starting point alone gives, whether its vowel is the last word's
+            # or another)
+            np.copyto(s1, d)
+        np.subtract(d, s1, out=d)
+        np.multiply(d, 1.0 - keep, out=d)
+        np.add(s1, d, out=s1)
+        np.subtract(s1, s2, out=d)
+        np.multiply(d, 1.0 - keep, out=d)
+        np.add(s2, d, out=s2)
 
-        c_diff = _irfft_into(self.smooth_delta, self._cep)
-        c_diff[1 : self.LIFTER_CUT] *= 2.0
-        c_diff[self.LIFTER_CUT :] = 0.0
-
-        H_min = _rfft_into(c_diff, self._spec)
+        # minimum phase: the correction's cepstrum folded onto positive quefrencies, back to a complex spectrum, exp
+        np.dot(self._to_fold, self.smooth_delta, out=self._cep)
+        np.dot(self._to_spec, self._cep, out=self._spec_f)
+        H_min = self._spec
         np.exp(H_min, out=H_min)
         h_raw = _irfft_into(H_min, self._h_full)[: self.FIR_TAPS]
         np.multiply(h_raw, self.win_tap, out=self._h_min)
 
-        self._filter_piece(x, frame, self._h_min)
+        self._filter_piece(x, frame, True)
         self._tract_on = True
         self._apply_chest(x, pitch_semitones)
 
-    def _filter_piece(self, x: np.ndarray, frame: np.ndarray, taps: Optional[np.ndarray]) -> None:
-        """x <- this piece through the vocal-tract filter, crossfading from the filter the last piece ended on to
-        ``taps`` (None: no filter, the plain voice). The filter changes every piece as it follows the voice, and
-        running each new one on the state the previous one left was a transient at every piece edge (worst at a
-        preset switch). Four 512-point FFTs into preallocated buffers, no allocation."""
+    def _filter_piece(self, x: np.ndarray, frame: np.ndarray, filtered: bool) -> None:
+        """x <- this piece through the vocal-tract filter, crossfading from the filter the last piece ended on to the
+        taps in ``_h_min`` (``filtered`` False: to no filter, the plain voice). The filter changes every piece as it
+        follows the voice, and running each new one on the state the previous one left was a transient at every piece
+        edge (worst at a preset switch). Two batched 512-point FFT calls into preallocated buffers, no allocation."""
         n = len(x)
         tail = self.N_FFT - n  # the piece's outputs in the circular convolution (no wrap: tail >= FIR_TAPS - 1)
-        seg = _rfft_into(frame, self._seg_spec)
-        new = self._h_spec_new
-        if taps is None:
-            new.fill(1.0)
+        spec = self._pair_spec
+        seg, new = spec[0], spec[1]
+        if filtered:
+            np.copyto(self._pair[0], frame)
+            _rfft_into(self._pair, spec)
         else:
-            self._h_pad[: self.FIR_TAPS] = taps
-            _rfft_into(self._h_pad, new)
+            _rfft_into(frame, seg)
+            new.fill(1.0)
         old = self._h_spec_now
-        np.multiply(seg, old, out=self._conv_prod)
-        y_old = _irfft_into(self._conv_prod, self._conv_old)[tail:]
+        prod = self._conv_prod
+        np.multiply(seg, old, out=prod[0])
         np.subtract(new, old, out=old)  # (old now holds new - old)
-        np.multiply(seg, old, out=self._conv_prod)
-        y_diff = _irfft_into(self._conv_prod, self._conv_diff)[tail:]
+        np.multiply(seg, old, out=prod[1])
+        conv = _irfft_into(prod, self._conv)
+        y_old, y_diff = conv[0, tail:], conv[1, tail:]
         ramp = self._fir_ramp[:n]
-        np.multiply(self._chest_steps[:n], 1.0 / n, out=ramp)  # 1/n .. 1: ends exactly on the new filter
+        if n != self._fir_ramp_n:
+            np.multiply(self._chest_steps[:n], 1.0 / n, out=ramp)  # 1/n .. 1: ends exactly on the new filter
+            self._fir_ramp_n = n
         np.multiply(y_diff, ramp, out=y_diff)
         np.add(y_old, y_diff, out=x)
         np.copyto(old, new)
@@ -1106,6 +1192,13 @@ class PsychoacousticFormantAndGlottalEngine:
             self._chest_gain_applied = chest_gain
             if chest_gain == 0.0:
                 self.chest_zi.fill(0.0)
+
+
+PsychoacousticFormantAndGlottalEngine._BASES = PsychoacousticFormantAndGlottalEngine._cosine_bases(
+    PsychoacousticFormantAndGlottalEngine.ANALYSIS_N,
+    PsychoacousticFormantAndGlottalEngine.N_FFT,
+    PsychoacousticFormantAndGlottalEngine.LIFTER_CUT,
+)  # shared by every instance (~400 KB once)
 
 
 class VectorizedDarkReverb:
@@ -1331,10 +1424,10 @@ class ONNXVoiceStreamer:
     Includes a 6-stage Bio-Acoustic Conditioning & Phase-Locked WSOLA Streaming Engine:
       1. 80 ms Causal Historical Context Window (zero added latency, eliminates HuBERT/HiFi-GAN edge truncation)
       2. C1-Continuous Phase-Locked WSOLA Splice Alignment (eliminates 6.25 Hz SineGen phase-reset comb notches)
-      3. Schmitt-Trigger Coarse Pitch Hysteresis + Physiological Jitter & Prosodic Inflection
+      3. Schmitt-Trigger Coarse Pitch Hysteresis + irregular micro-jitter & pitch-range expansion (no fixed-rate LFOs)
       4. Linear 100 Hz HuBERT Interpolation + Pre-HuBERT Vocal-Tract Pre-Conditioning
       5. Delay-Aligned Unvoiced Sibilant & Plosive High-Band Transient Bypass (fixes 16 kHz Nyquist lisp)
-      6. Pitch-Synchronous Glottal Chink Aspiration Air + Shimmer + Lombard Dynamic Spectral Tilt
+      6. Pitch-Synchronous Glottal Chink Aspiration Air + Lombard Dynamic Spectral Tilt
     """
 
     HOP_SAMPLES = 7680       # 160 ms @ 48kHz (2560 @ 16kHz = 8 HuBERT frames)
@@ -1398,9 +1491,6 @@ class ONNXVoiceStreamer:
         self._rnd_cache: Optional[np.ndarray] = None
 
         # Bio-acoustic & prosody trackers
-        self._lfo_p1: float = 0.0
-        self._lfo_p2: float = 0.0
-        self._shimmer_phase: float = 0.0
         self._ou_jitter_state: float = 0.0
         self._last_coarse_bin: int = 1
         self._mean_log_f0: float = float(np.log2(160.0))
@@ -1500,11 +1590,9 @@ class ONNXVoiceStreamer:
         out *= (in_rms / out_rms)
         return out
 
-    def _humanize_f0_and_coarse(
-        self, nsff0: np.ndarray, pitch: np.ndarray, chunk_rms: float
-    ) -> Tuple[np.ndarray, np.ndarray]:
+    def _humanize_f0_and_coarse(self, nsff0: np.ndarray, chunk_rms: float) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Applies physiological laryngeal micro-jitter, prosodic pitch-range expansion,
+        Applies irregular micro-jitter, pitch-range expansion around the speaker's running mean,
         and Schmitt-trigger hysteresis on coarse mel pitch bins (1..255).
         """
         f0 = nsff0.ravel().copy()
@@ -1526,24 +1614,22 @@ class ONNXVoiceStreamer:
 
             # Subtle prosodic expressiveness when shifting up (e.g. male -> female RVC)
             range_scale = 1.08 if self.current_pitch_semitones > 1.5 else (0.95 if self.current_pitch_semitones < -1.5 else 1.0)
-            stress_ratio = float(np.clip((chunk_rms - self._slow_chunk_rms) / (self._slow_chunk_rms + 0.01), -0.6, 1.0))
-            stress_st = stress_ratio * (0.14 if self.current_pitch_semitones >= 0.0 else 0.07)
+            # (A "stress" bend used to raise each 180 ms chunk's whole pitch by up to 0.14 semitone when it was louder
+            # than the recent level: a pitch step at every chunk boundary, 6 times a second, on top of the speaker's own
+            # stress intonation, which the track already carries.)
 
-            for i in range(n_frames):
-                if not voiced_mask[i]:
-                    continue
-                # Advance dual incommensurate laryngeal tremor LFOs (10 ms frame step)
-                self._lfo_p1 = (self._lfo_p1 + 2.0 * np.pi * 4.8 * 0.010) % (2.0 * np.pi)
-                self._lfo_p2 = (self._lfo_p2 + 2.0 * np.pi * 1.9 * 0.010) % (2.0 * np.pi)
-                tremor_st = 0.042 * np.sin(self._lfo_p1) + 0.024 * np.cos(self._lfo_p2)
-
-                # Ornstein-Uhlenbeck (AR(1)) cycle-to-cycle physiological jitter (~0.42% relative)
-                self._ou_jitter_state = 0.62 * self._ou_jitter_state + float(self._rng.normal(0.0, 0.045))
-                jitter_st = float(np.clip(self._ou_jitter_state, -0.14, 0.14))
-
-                log_dev = np.log2(max(float(f0[i]), 50.0)) - self._mean_log_f0
-                mod_st = (range_scale - 1.0) * 12.0 * log_dev + stress_st + tremor_st + jitter_st
-                f0[i] = float(np.clip(f0[i] * (2.0 ** (mod_st / 12.0)), self.F0_MIN_HZ, self.F0_MAX_HZ))
+            # Ornstein-Uhlenbeck (AR(1)) micro-jitter (~0.42% relative), advanced on voiced frames only: the pitch
+            # track is measured over 40 ms windows and median-filtered, which irons out the voice's own fast jitter.
+            # (Two sine LFOs, 4.8 and 1.9 Hz, used to add a steady "laryngeal tremor" on top. The track already
+            # carries the speaker's own slow pitch movement, tremor included, and a fixed-rate vibrato is a periodic
+            # wobble no speaking voice has: the same reasoning that took it out of the preset path's shifter.)
+            noise = self._rng.normal(0.0, 0.045, int(np.count_nonzero(voiced_mask)))
+            ou, _ = signal.lfilter([1.0], [1.0, -0.62], noise, zi=[0.62 * self._ou_jitter_state])
+            self._ou_jitter_state = float(ou[-1])
+            jitter_st = np.clip(ou, -0.14, 0.14)
+            log_dev = np.log2(np.maximum(voiced_f0, 50.0)) - self._mean_log_f0
+            mod_st = (range_scale - 1.0) * 12.0 * log_dev + jitter_st
+            f0[voiced_mask] = np.clip(voiced_f0 * np.exp2(mod_st / 12.0), self.F0_MIN_HZ, self.F0_MAX_HZ)
 
         # 2. Schmitt-trigger hysteresis on coarse mel pitch bins (1..255) to prevent embedding chattering
         f0_mel = 1127.0 * np.log(1.0 + np.maximum(0.0, f0) / 700.0)
@@ -1665,8 +1751,7 @@ class ONNXVoiceStreamer:
         Post-vocoder acoustic conditioning on the 180 ms (8640-sample) chunk:
           1. Delay-aligned unvoiced sibilant (/s/, /sh/, /f/) & plosive (/p/, /t/, /k/) high-band bypass
           2. Pitch-synchronous glottal chink aspiration air (5.0 - 10.8 kHz modulated by glottal pulses)
-          3. Cycle-to-cycle physiological shimmer (~0.22 dB)
-          4. Lombard vocal-effort dynamic spectral tilt & smooth syllable envelope restoration
+          3. Lombard vocal-effort dynamic spectral tilt & smooth syllable envelope restoration
         """
         n = len(synth)
         pitch_flat = pitch_18.ravel()
@@ -1684,28 +1769,22 @@ class ONNXVoiceStreamer:
             emphasized[1:] = raw_hf[1:] - 0.35 * raw_hf[:-1]
             raw_hf = emphasized
 
-        # Compute per-frame (18 x 480 samples = 10 ms) unvoiced consonant blend mask
+        # Per-frame (18 x 480 samples = 10 ms) unvoiced consonant blend mask, all frames at once
         frame_len = 480
         n_frames = min(len(pitch_flat), n // frame_len)
-        unvoiced_blend = np.zeros(n_frames, dtype=np.float32)
-        for m in range(n_frames):
-            s = m * frame_len
-            e = s + frame_len
-            seg = raw_chunk[s:e]
-            seg_hf = raw_hf[s:e]
-            seg_rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
-            hf_rms = float(np.sqrt(np.mean(seg_hf * seg_hf) + 1e-12))
-            hf_ratio = hf_rms / (seg_rms + 1e-7)
-            crest = float(np.max(np.abs(seg))) / (seg_rms + 1e-7)
-
-            # Strictly gate bypass on unvoiced frames (pitch == 1) or ultra-high sibilant dominance
-            is_unvoiced = pitch_flat[m] <= 1
-            if is_unvoiced and (hf_ratio > 0.25 or crest > 4.2) and seg_rms > 0.004:
-                strength = max((hf_ratio - 0.22) * 1.6, (crest - 4.0) * 0.18)
-                unvoiced_blend[m] = float(np.clip(strength, 0.0, 0.72))
-            elif not is_unvoiced and hf_ratio > 0.52 and seg_rms > 0.008:
-                # Voiced fricative (/z/, /v/) high-band crispness assist
-                unvoiced_blend[m] = float(np.clip((hf_ratio - 0.50) * 0.9, 0.0, 0.35))
+        frames = raw_chunk[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frames_hf = raw_hf[: n_frames * frame_len].reshape(n_frames, frame_len)
+        seg_rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+        hf_ratio = np.sqrt(np.mean(frames_hf * frames_hf, axis=1) + 1e-12) / (seg_rms + 1e-7)
+        crest = np.max(np.abs(frames), axis=1) / (seg_rms + 1e-7)
+        unvoiced = pitch_flat[:n_frames] <= 1
+        # unvoiced frames (pitch == 1) with sibilant energy or a plosive's crest get the input's high band
+        sibilant = unvoiced & ((hf_ratio > 0.25) | (crest > 4.2)) & (seg_rms > 0.004)
+        strength = np.clip(np.maximum((hf_ratio - 0.22) * 1.6, (crest - 4.0) * 0.18), 0.0, 0.72)
+        # voiced fricatives (/z/, /v/) get a smaller high-band crispness assist
+        voiced_fric = ~unvoiced & (hf_ratio > 0.52) & (seg_rms > 0.008)
+        assist = np.clip((hf_ratio - 0.50) * 0.9, 0.0, 0.35)
+        unvoiced_blend = np.where(sibilant, strength, np.where(voiced_fric, assist, 0.0)).astype(np.float32)
 
         # Smooth frame mask to sample rate without step discontinuities
         frame_centers = np.arange(n_frames, dtype=np.float32) * frame_len + (frame_len * 0.5)
@@ -1724,14 +1803,11 @@ class ONNXVoiceStreamer:
         voiced_env = 1.0 - np.clip(blend_env * 1.4, 0.0, 1.0)
         synth = synth + (air_gain * glot_rect * air_noise * voiced_env)
 
-        # 3. Physiological Sub-Band Shimmer (~0.22 dB / 2.5% micro-modulation)
-        t_vec = np.arange(n, dtype=np.float32) / float(self.sr)
-        shimmer_freq = 11.3
-        shimmer_mod = 1.0 + 0.024 * np.sin(2.0 * np.pi * shimmer_freq * t_vec + self._shimmer_phase)
-        self._shimmer_phase = float((self._shimmer_phase + 2.0 * np.pi * shimmer_freq * (n / float(self.sr))) % (2.0 * np.pi))
-        synth *= shimmer_mod
+        # (A steady 11.3 Hz, +-2.4% amplitude modulation used to be applied here as "shimmer". Real shimmer is
+        # cycle-to-cycle and irregular, and the synthesised voice follows the speaker's own level already; a fixed-rate
+        # tremolo is one more periodic pattern that makes a voice sound machine-made.)
 
-        # 4. Lombard Effort-Coupled Spectral Tilt & Smooth Dynamic Envelope Following
+        # 3. Lombard Effort-Coupled Spectral Tilt & Smooth Dynamic Envelope Following
         self._slow_chunk_rms = 0.90 * self._slow_chunk_rms + 0.10 * max(chunk_rms, 0.008)
         effort = float(np.clip((chunk_rms - self._slow_chunk_rms) / (self._slow_chunk_rms + 0.012), -0.8, 1.0))
         tilt_coeff = float(np.clip(-0.14 * effort, -0.16, 0.16))
@@ -1836,9 +1912,9 @@ class ONNXVoiceStreamer:
                     stop.wait(0.005)
                     continue
 
-                # Humanize F0 (laryngeal jitter, tremor, prosodic inflection) & apply Schmitt-trigger coarse hysteresis
+                # Humanize F0 (micro-jitter, pitch-range expansion) & apply Schmitt-trigger coarse hysteresis
                 t_convert = time.perf_counter()
-                nsff0_h, pitch_h = self._humanize_f0_and_coarse(nsff0, pitch, chunk_rms)
+                nsff0_h, pitch_h = self._humanize_f0_and_coarse(nsff0, chunk_rms)
 
                 synth = self._convert(
                     chunk,
@@ -1850,7 +1926,7 @@ class ONNXVoiceStreamer:
                 if stop.is_set():
                     break
 
-                # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, shimmer, spectral tilt)
+                # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, spectral tilt)
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
                 self.convert_ms = (time.perf_counter() - t_convert) * 1000.0
                 if self._feed_generation != seen_generation:
@@ -2335,6 +2411,15 @@ class RealTimeDSPChain:
     # high-pass, decays by e^-7 over it), so it starts in the state it would have had if it had been running all along
     BAND_HISTORY = 4096
     HF_HISTORY = 8192  # > the pitch shifter's longest delay (~2000) + the largest block (2048)
+    LIMIT_CEILING = 0.891  # -1.0 dBFS: the output never goes past it
+    LIMIT_KNEE = 0.5       # -6 dBFS: below it the output stage is exactly linear
+    # The gate opens at the preset's threshold and only closes once the level has stayed GATE_HYSTERESIS below it for
+    # GATE_HOLD_S. With one threshold and no hold, a level hovering at it (a word's tail, a fan or a hum near the
+    # threshold) flipped the gate open and shut block by block: the fast attack pumped the gain up a little each time
+    # it opened, a 4% flutter at the block rate, and the short closures inside words (the silence before a "t" or a
+    # "k") started the release just before the burst.
+    GATE_HYSTERESIS = 0.708  # -3 dB
+    GATE_HOLD_S = 0.03
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -2346,6 +2431,9 @@ class RealTimeDSPChain:
         # Persistent filter states for compiled C _sosfilt (2 sections per filter)
         self.ring_phase: float = 0.0
         self.gate_env: float = 0.0
+        self._gate_open = False
+        self._gate_hold_s = 0.0  # time left before an open gate may close
+        self._gate_attack_len = max(1, int(0.001 * sample_rate))  # samples the gain takes to rise when it opens
         self.slow_rms: float = 0.01
         self._applied_out_gain: float = 1.0    # output gain the last block ended on
         self._drive_gain_applied: float = 0.0  # drive gain / norm the last block used (gain 0.0 = drive off)
@@ -2378,6 +2466,9 @@ class RealTimeDSPChain:
         sib_cut = min(0.90, max(0.05, 4200.0 / nyq))
         self.sib_sos = signal.butter(2, sib_cut, btype="highpass", output="sos").astype(np.float32)
         self.sib_zi = np.zeros((1, 1, 2), dtype=np.float32)
+        # the same band of the processed voice, the part of it the consonant restore crossfades away from
+        self.duck_zi = np.zeros((1, 1, 2), dtype=np.float32)
+        self._duck_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
 
         # Pre-allocated scratch buffers for audio callback
         self._work_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
@@ -2390,6 +2481,7 @@ class RealTimeDSPChain:
         self._scratch_b = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._time_steps = np.arange(MAX_BLOCK_SIZE, dtype=np.float32) / float(sample_rate)
         self._ramp_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)  # 1..n: per-sample gain ramps
+        self._limit_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
 
         # Atomic RCU snapshot pointer
         self._snapshot: DSPImmutableSnapshot = self._compile_snapshot(VoiceParameters())
@@ -2486,11 +2578,12 @@ class RealTimeDSPChain:
         self._compile_snapshot(params, pin=True)
 
     def _blend_ramped(
-        self, x: np.ndarray, src: np.ndarray, prev: float, new: float, duck: float,
+        self, x: np.ndarray, src: np.ndarray, prev: float, new: float, duck: float, x_band: np.ndarray,
         scratch_a: np.ndarray, scratch_b: np.ndarray,
     ) -> None:
-        """In place: x = x * (1 - duck * b) + src * b, with b ramping linearly from ``prev`` to ``new`` over the block
-        (ends exactly at ``new``). No allocation; skipped while both amounts are negligible."""
+        """In place: x = x - duck * b * x_band + src * b, with b ramping linearly from ``prev`` to ``new`` over the
+        block (ends exactly at ``new``): ``src`` crossfaded in over ``x_band``, the same band of x, and the rest of x
+        left alone. No allocation; skipped while both amounts are negligible."""
         if prev <= 0.01 and new <= 0.01:
             return
         n = len(x)
@@ -2498,10 +2591,10 @@ class RealTimeDSPChain:
         np.multiply(self._ramp_steps[:n], (new - prev) / n, out=b)
         np.add(b, prev, out=b)
         np.multiply(src, b, out=scratch_a)
-        np.multiply(b, -duck, out=b)
-        np.add(b, 1.0, out=b)
-        np.multiply(x, b, out=x)
         np.add(x, scratch_a, out=x)
+        np.multiply(b, -duck, out=b)
+        np.multiply(b, x_band, out=b)
+        np.add(x, b, out=x)
 
     @staticmethod
     def _history_append(hist: np.ndarray, pos: int, x: np.ndarray) -> int:
@@ -2599,9 +2692,19 @@ class RealTimeDSPChain:
         self._record_band_input(audio_in)
         x = x_2d[0]
 
-        # 2. Smooth Hysteresis Noise Gate (Exponential release avoids cutting off word tails & whispers)
+        # 2. Noise gate with hysteresis and a 30 ms hold (see GATE_HYSTERESIS); the exponential release keeps word tails
         block_rms = math.sqrt(float(np.dot(x, x)) / n + 1e-12)
-        target_gate = 1.0 if block_rms >= snap.thresh_lin else 0.0
+        if block_rms >= snap.thresh_lin:
+            self._gate_open = True
+            self._gate_hold_s = self.GATE_HOLD_S
+        elif self._gate_open:
+            if block_rms >= snap.thresh_lin * self.GATE_HYSTERESIS:
+                self._gate_hold_s = self.GATE_HOLD_S  # between the two thresholds: still speech, stays open
+            else:
+                self._gate_hold_s -= n / self.sr
+                if self._gate_hold_s <= 0.0:
+                    self._gate_open = False
+        target_gate = 1.0 if self._gate_open else 0.0
         # The coefficients were tuned per 256-sample block at 48 kHz. Scaled to this block's real duration, so the gate
         # opens and releases equally fast with the 128 or 512 buffer (it used to release 2x faster at 128, cutting
         # word tails, and 2x slower at 512, letting breaths through)
@@ -2615,10 +2718,16 @@ class RealTimeDSPChain:
         if abs(self.gate_env - prev_gate) < 1e-6:
             np.multiply(x, self.gate_env, out=x)
         else:
-            # ramp from the last block's gain to the new one across this block: a step (up to 0.65 when the gate
-            # opens) at the block edge is an audible click on every word onset and tail
-            np.multiply(self._ramp_steps[:n], (self.gate_env - prev_gate) / n, out=scratch_a)
-            np.add(scratch_a, prev_gate, out=scratch_a)
+            # Ramp from the last block's gain to the new one instead of stepping at the block edge (a step, up to 0.65
+            # when the gate opens, is an audible click on every word onset and tail). Opening, the ramp takes 1 ms and
+            # the block carries on at the new gain: ramped across the whole block, the first 5 ms of every word after
+            # a pause went out at a third of its level on average, and a word-initial "p", "t" or "k" burst lives there.
+            # Closing, it ramps across the block.
+            m = min(n, self._gate_attack_len) if self.gate_env > prev_gate else n
+            ramp = scratch_a[:m]
+            np.multiply(self._ramp_steps[:m], (self.gate_env - prev_gate) / m, out=ramp)
+            np.add(ramp, prev_gate, out=ramp)
+            scratch_a[m:].fill(self.gate_env)
             np.multiply(x, scratch_a, out=x)
 
         # Consonant guard analysis (its restore is applied in step 4): the sibilant band filter and the slow level run
@@ -2651,6 +2760,7 @@ class RealTimeDSPChain:
             self.formant_engine.record(x)
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
             self._prev_restore = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
+            self.duck_zi.fill(0.0)
             if self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
@@ -2674,11 +2784,17 @@ class RealTimeDSPChain:
         # 4. Preset Character Effects (Automatically bypassed when ONNX AI Model is active)
         if not use_onnx:
             # Dual-Detector Consonant & Plosive Transient Guard (sib_2d and slow_rms were updated above):
-            sib_rms = math.sqrt(float(np.dot(sib_2d[0], sib_2d[0])) / n + 1e-12)
+            # (no epsilon inside this root: with one, digital silence read as 91% high band, a full sibilant restore,
+            # which every word after a pause then started from)
+            sib_rms = math.sqrt(float(np.dot(sib_2d[0], sib_2d[0])) / n)
             sib_ratio = min(1.0, sib_rms / (block_rms + 1e-7))
             onset_crest = min(max(block_rms / (self.slow_rms + 1e-5) - 1.6, 0.0), 1.0)
             sibilant_blend = min(max((sib_ratio - 0.32) * 1.45, 0.0), 0.70)
-            plosive_blend = min(onset_crest * 0.45, 0.40)
+            # A level jump is a plosive's burst only if it brings high band with it: 14% of speech blocks jumped, and
+            # nearly all were vowel onsets with almost nothing above 4.2 kHz (median 3.5% of the level). Those had 40%
+            # of the input's band crossfaded in anyway, the real voice's own harmonics at its real pitch, a faint
+            # mistuned edge on every syllable. Full restore from 15% high band (a /p/, /k/ or /t/ burst), none below 5%.
+            plosive_blend = min(onset_crest * 0.45, 0.40) * min(max((sib_ratio - 0.05) * 10.0, 0.0), 1.0)
             restore = max(sibilant_blend, plosive_blend)
             # The restore is read from the consonant band's history as late as the shifter's voice (its head delay at
             # the block start, 10-38 ms), so the crisp edge lands on the consonant instead of before it: undelayed, every
@@ -2694,10 +2810,10 @@ class RealTimeDSPChain:
                 hf_src[:first] = self._hf_hist[start:]
                 hf_src[first:] = self._hf_hist[: stop - self.HF_HISTORY]
 
-            # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter with Laryngeal Micro-Drift
+            # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter
             # Called even at 0 semitones (it then only records the input): a delay line left unfed while a pitch-0
             # preset is on would replay ~170 ms of old speech when a pitched preset comes back
-            self.human_shifter.process_into(x, p.pitch_semitones, block_rms)
+            self.human_shifter.process_into(x, p.pitch_semitones)
 
             # 4b. Minimum-Phase Cepstral Formant, Piriform Anchor & Glottal OQ Engine
             self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)  # same: keeps its window current
@@ -2707,7 +2823,13 @@ class RealTimeDSPChain:
             # too: the onset guard used to crossfade up to 40% of the whole unshifted input in at every syllable start
             # (14% of speech blocks, measured), so the player's real voice, at its real pitch, was heard as a ghost
             # under each word's attack. Above 4.2 kHz there is the consonant's crispness but little of the voice.
-            self._blend_ramped(x, hf_src, self._prev_restore, restore, 0.55, scratch_a, scratch_b)
+            # Only the same band of the shifted voice makes way for it. The whole shifted voice used to be ducked by up
+            # to 38%: at every syllable onset (~10% of speech blocks) the vowel's body below 3.5 kHz dropped by up to
+            # 2-3 dB for a block or several while the slow level caught up, a dip on every attack.
+            x_band = self._duck_2d[:, :n]
+            np.copyto(x_band[0], x)
+            _sosfilt(self.sib_sos, x_band, self.duck_zi)  # (every block, so its state is current when a restore starts)
+            self._blend_ramped(x, hf_src, self._prev_restore, restore, 0.55, x_band[0], scratch_a, scratch_b)
             self._prev_restore = restore
 
             # 4c. Phase-Continuous Ring Modulator (In-place algebraic blend)
@@ -2779,22 +2901,46 @@ class RealTimeDSPChain:
             np.multiply(x, scratch_a, out=x)
 
         # 9. Output Gain & Soft-Knee Limiter (-1.0 dBFS Ceiling = 0.891)
-        ceiling = np.float32(0.891)
-        inv_ceiling = np.float32(1.0 / 0.891)
         prev_gain, gain = self._applied_out_gain, snap.out_gain
         if prev_gain == gain:
-            np.multiply(x, gain * inv_ceiling, out=x)
+            np.multiply(x, gain, out=x)
         else:
             # a preset hotkey or a gain slider changes the output level: ramp it over this block instead of stepping
             # (up to 24 dB between presets, a loud click in the middle of a word)
-            np.multiply(self._ramp_steps[:n], (gain - prev_gain) * inv_ceiling / n, out=scratch_a)
-            np.add(scratch_a, prev_gain * inv_ceiling, out=scratch_a)
+            np.multiply(self._ramp_steps[:n], (gain - prev_gain) / n, out=scratch_a)
+            np.add(scratch_a, prev_gain, out=scratch_a)
             np.multiply(x, scratch_a, out=x)
             self._applied_out_gain = gain
-        fast_pade_tanh_inplace(x, scratch_a, scratch_b)
-        np.multiply(x, ceiling, out=x)
-
+        self._soft_limit(x, scratch_a, scratch_b)
         return x
+
+    def _soft_limit(self, x: np.ndarray, s_a: np.ndarray, s_b: np.ndarray) -> None:
+        """In place: exactly linear up to LIMIT_KNEE, then the excess is bent smoothly (slope 1 at the knee, a Pade
+        tanh) into the headroom left below LIMIT_CEILING, which the output never passes. This used to be a tanh over
+        the whole range: every sample was distorted, even quiet speech (THD -42 dB at a 0.3 peak, -33 dB at 0.5, odd
+        harmonics: a constant edge on every voice) and peaks lost up to 2 dB. A block that stays under the knee (most
+        of them) now costs three array operations instead of ten. No allocation."""
+        knee, head = self.LIMIT_KNEE, self.LIMIT_CEILING - self.LIMIT_KNEE
+        np.abs(x, out=s_a)
+        if float(s_a.max()) <= knee:
+            return
+        # |y| = min(|x|, knee) + head * tanh(u), u = the excess over the knee in units of the headroom, held at 3 (where
+        # the Pade tanh below reaches exactly 1, flat: the ceiling) so that no sample, however large, can overflow
+        # tanh(u) ~ u (27 + u^2) / (27 + 9 u^2) = u * (1/9 + 24 / (27 + 9 u^2))
+        t = self._limit_scratch[: len(x)]
+        np.minimum(s_a, knee, out=s_b)                    # the linear part
+        np.minimum(s_a, knee + 3.0 * head, out=s_a)
+        np.subtract(s_a, s_b, out=s_a)
+        np.multiply(s_a, 1.0 / head, out=s_a)             # u, 0..3
+        np.multiply(s_a, s_a, out=t)
+        np.multiply(t, 9.0, out=t)
+        np.add(t, 27.0, out=t)
+        np.divide(24.0, t, out=t)
+        np.add(t, 1.0 / 9.0, out=t)
+        np.multiply(s_a, t, out=s_a)                      # tanh(u)
+        np.multiply(s_a, head, out=s_a)
+        np.add(s_a, s_b, out=s_a)                         # |y|
+        np.copysign(s_a, x, out=x)
 
 
 # ============================================================================
@@ -3811,12 +3957,15 @@ def pick_device_targets(
 ) -> Tuple[int, int, int]:
     """
     Which entries (positions in ``inputs`` / ``outputs``, not device ids) to preselect for mic, cable and monitor.
-    A saved device name wins; otherwise (nothing saved, or the saved device is unplugged) the mic is the first input,
-    the cable is the first "CABLE Input" (outputs are listed WASAPI-first, so that is the WASAPI endpoint) and the
-    monitor is the first output that is neither the cable output nor another virtual cable.
+    A saved device name wins; otherwise (nothing saved, or the saved device is unplugged) the mic is the first input
+    that is not a virtual cable, the cable is the first "CABLE Input" (outputs are listed WASAPI-first, so that is the
+    WASAPI endpoint) and the monitor is the first output that is neither the cable output nor another virtual cable.
+    Windows often lists "CABLE Output" as the very first recording device; taking it as the mic would feed the engine
+    its own output (a feedback loop straight into the game's voice chat).
     """
     in_target = _find_device(config.input_device_name, inputs)
-    in_target = 0 if in_target is None else in_target
+    if in_target is None:
+        in_target = next((i for i, (_, label) in enumerate(inputs) if "CABLE" not in label.upper()), 0)
 
     cable_idx = next((i for i, (_, label) in enumerate(outputs) if "CABLE INPUT" in label.upper()), None)
     out_target = _find_device(config.output_device_name, outputs)

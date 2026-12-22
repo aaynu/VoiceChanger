@@ -83,6 +83,22 @@ def test_pick_device_targets(seed):
     assert eng.pick_device_targets(eng.AppConfig(), ins[:1], outs[:1]) == (0, 0, 0)
 
 
+@pytest.mark.parametrize("seed", SEEDS)
+def test_default_mic_is_never_the_cable(seed):
+    # Windows lists VB-CABLE's "CABLE Output" first on many PCs (measured on a real one). With nothing saved, or the
+    # saved mic unplugged, it must not become the mic: the engine would read back what it writes to CABLE Input.
+    rng = np.random.default_rng(seed)
+    cable_out = (28, "CABLE Output (VB-Audio Virtual Cable) [Windows WASAPI]")
+    ins = [cable_out] + [LABELS_IN[i] for i in rng.permutation(len(LABELS_IN))]
+    for cfg in (eng.AppConfig(), eng.AppConfig(input_device_name="Unplugged Mic [Windows WASAPI]")):
+        i, _o, _m = eng.pick_device_targets(cfg, ins, LABELS_OUT)
+        assert "CABLE" not in ins[i][1]
+    # a player who really picked the cable as the input keeps that choice
+    assert eng.pick_device_targets(eng.AppConfig(input_device_name=cable_out[1]), ins, LABELS_OUT)[0] == 0
+    # only the cable present: still a valid position
+    assert eng.pick_device_targets(eng.AppConfig(), [cable_out], LABELS_OUT)[0] == 0
+
+
 # ------------------------------------------------------------------------------------------------ the engine
 def started_engine(fake_sd, **cfg):
     config = eng.AppConfig(**cfg)
