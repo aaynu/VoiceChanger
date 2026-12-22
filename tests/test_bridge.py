@@ -1526,9 +1526,12 @@ def test_a_model_still_loading_is_in_a_saved_profile_and_kept_at_quit(isolated_h
         saved = json.loads(path.read_text(encoding="utf-8"))
         assert saved["onnx_model_path"] == model and saved["enable_onnx"] is True
         assert not b.obj.config.enable_onnx  # (only in the file: here the preset voice goes on until it has loaded)
+        loader, streamer = b.obj._ai_load.thread, b.obj.engine.dsp.onnx_streamer
     finally:
         b.close()
         slow_models.go.set()
+    loader.join(20)  # (the app's process ends here, and the loading with it)
+    streamer.unload()
     b = Bridge()
     try:
         b.wait("onnx_changed", where=lambda v: v["enabled"] and v["path"] == model, timeout=20)

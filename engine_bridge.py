@@ -1211,7 +1211,10 @@ class EngineBridge(QObject):
                 job.result = engine.load_ai_model(path)
             except Exception as exc:  # the result must arrive whatever happens: the switch waits for it
                 job.result = (False, f"{type(exc).__name__}: {exc}")
-            self._ai_loaded.emit(job)
+            try:
+                self._ai_loaded.emit(job)
+            except RuntimeError:  # V-COMMS was closed meanwhile, and the bridge is gone
+                pass
 
         job.thread = threading.Thread(target=load, daemon=True, name="vcomms-ai-loader")
         job.thread.start()

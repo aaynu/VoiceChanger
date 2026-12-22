@@ -4681,14 +4681,15 @@ def run_production_self_test() -> int:
         for _ in range(20):
             _ = dsp.process_block(synth_voice, use_onnx=False)
 
-        for _ in range(250):
-            t0 = time.perf_counter()
-            out = dsp.process_block(synth_voice, use_onnx=False)
-            timings_ms.append((time.perf_counter() - t0) * 1000.0)
+        with audio_thread_priority():  # as in the callback: a game's work is not part of the time a block takes
+            for _ in range(250):
+                t0 = time.perf_counter()
+                out = dsp.process_block(synth_voice, use_onnx=False)
+                timings_ms.append((time.perf_counter() - t0) * 1000.0)
 
-            assert out.dtype == np.float32, f"{preset_name} output dtype is not float32!"
-            assert np.all(np.isfinite(out)), f"{preset_name} produced NaN/Inf!"
-            assert float(np.max(np.abs(out))) <= 0.90, f"{preset_name} exceeded -1.0 dBFS limiter ceiling!"
+                assert out.dtype == np.float32, f"{preset_name} output dtype is not float32!"
+                assert np.all(np.isfinite(out)), f"{preset_name} produced NaN/Inf!"
+                assert float(np.max(np.abs(out))) <= 0.90, f"{preset_name} exceeded -1.0 dBFS limiter ceiling!"
         print(f"[PASS] Preset '{preset_name}': 250 blocks clean | Max Peak: {np.max(np.abs(out)):.3f}")
 
     arr_ms = np.array(timings_ms)
