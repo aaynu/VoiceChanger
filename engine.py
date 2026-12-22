@@ -3717,6 +3717,24 @@ class AudioEngineManager:
         if self.callback_errors == 1:
             self.last_callback_error = reason
 
+    @staticmethod
+    def _mic_layout_for(e0: float, e1: float, frames: int, prev: int) -> int:
+        """Which of a two-channel mic's channels these energies speak for: 0 both, 1 the left only, 2 the right only, or
+        ``prev`` when they say nothing.
+
+        An audio interface with the mic in input 1 has the noise of an empty preamp on the other channel, not silence:
+        only a channel at digital zero counted as empty, so the voice was averaged with that noise and went out 6 dB
+        down, for good. A channel is empty now when the other one is 25 dB louder while someone speaks. Between words
+        only noise is left, or digital silence (headsets with built-in noise suppression), and neither says anything:
+        going back to the average then started every next word 6 dB down."""
+        loud, quiet = (e0, e1) if e0 >= e1 else (e1, e0)
+        spoken = loud > 1e-5 * frames  # above -50 dBFS
+        if (spoken and quiet < 0.003 * loud) or (loud > 1e-7 and quiet < 1e-8):
+            return 1 if e0 >= e1 else 2
+        if prev < 0 or (spoken and quiet > 0.06 * loud):  # both within 12 dB
+            return 0
+        return prev
+
     def _primary_callback(self, indata: np.ndarray, outdata: np.ndarray, frames: int, time_info, status) -> None:
         t0 = time.perf_counter()
         if status:
@@ -3731,20 +3749,9 @@ class AudioEngineManager:
             else:
                 ch0 = indata[:, 0]
                 ch1 = indata[:, 1]
-                e0 = float(np.dot(ch0, ch0))
-                e1 = float(np.dot(ch1, ch1))
+                e0, e1 = float(np.dot(ch0, ch0)), float(np.dot(ch1, ch1))
                 prev_layout = self._mic_layout
-                if e0 > 1e-7 and e1 < 1e-8:
-                    wanted = 1
-                elif e1 > 1e-7 and e0 < 1e-8:
-                    wanted = 2
-                elif e0 <= 1e-7 and e1 <= 1e-7 and prev_layout >= 0:
-                    # nothing on either channel (headsets with built-in noise suppression send digital silence
-                    # between words): no evidence, so keep the choice. Voting for the average here moved a one-sided
-                    # mic to half level during every pause, and the next word started 6 dB down for ~43 ms.
-                    wanted = prev_layout
-                else:
-                    wanted = 0
+                wanted = self._mic_layout_for(e0, e1, frames, prev_layout)
                 # Hysteresis: a dead channel whose noise floor sits near the threshold would otherwise flip the
                 # layout block by block, and every flip is a 6 dB step (one channel vs. the average with silence)
                 if wanted == prev_layout:
@@ -4263,12 +4270,8 @@ def run_audio_path_test(
     rec = np.asarray(rec, dtype=np.float32).reshape(len(rec), -1)
     if rec.shape[1] >= 2:
         e0, e1 = float(np.dot(rec[:, 0], rec[:, 0])), float(np.dot(rec[:, 1], rec[:, 1]))
-        if e0 > 1e-7 and e1 < 1e-8:      # the same choice the callback makes
-            mic = rec[:, 0]
-        elif e1 > 1e-7 and e0 < 1e-8:
-            mic = rec[:, 1]
-        else:
-            mic = 0.5 * (rec[:, 0] + rec[:, 1])
+        layout = AudioEngineManager._mic_layout_for(e0, e1, len(rec), -1)  # the same choice the callback makes
+        mic = 0.5 * (rec[:, 0] + rec[:, 1]) if layout == 0 else rec[:, layout - 1]
     else:
         mic = rec[:, 0]
     mic = np.ascontiguousarray(mic, dtype=np.float32)

@@ -1428,8 +1428,8 @@ def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
         peaks.append(float(np.abs(out[:, 0]).max()))
     assert max(peaks[1:]) - min(peaks[1:]) < 0.01, peaks
     # a real change (the mic moves to the right channel) is still followed, after a short hold, and crossfaded: the
-    # block that switches fades from the old choice (the average, so half the voice) into the right channel alone
-    assert manager._mic_layout == 0
+    # block that switches fades from the old choice (the left one, silent now) into the right channel alone
+    assert manager._mic_layout == 1
     blocks, layouts = [], []
     for _ in range(12):
         blocks.append(stream.run_block(np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1))[:, 0])
@@ -1437,7 +1437,36 @@ def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
     assert abs(float(np.abs(blocks[-1]).max()) - 0.3) < 0.01
     switch = layouts.index(2)
     ramp = np.arange(1, 257) / 256
-    assert np.allclose(blocks[switch], tone(256, 220.0, amp=0.3) * (0.5 + 0.5 * ramp), atol=1e-6)
+    assert np.allclose(blocks[switch], tone(256, 220.0, amp=0.3) * ramp, atol=1e-6)
+    manager.stop_engine()
+
+
+@pytest.mark.parametrize("mic", [0, 1])
+@pytest.mark.parametrize("floor_db", [-90, -75, -60])
+def test_a_mic_on_one_input_of_an_audio_interface_goes_out_at_its_full_level(fake_sd, mic, floor_db):
+    """The other input is an empty preamp: it has noise, not digital silence. Both were averaged, so the voice went out
+    6 dB down and the noise with it."""
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)  # bypass: the output is the chosen mono input
+    rng = np.random.default_rng(1)
+    layouts, levels = [], []
+    for k in range(400):  # words of 0.4 s with pauses of 0.3 s, 2 s in all, over the room's noise at -65 dBFS
+        t = (np.arange(256) + 256 * k) / 48000.0
+        speaking = k % 131 < 75
+        voice = (0.1 if speaking else 0.0) * np.sin(2 * np.pi * 220 * t) + 10 ** (-65 / 20) * rng.standard_normal(256)
+        block = 10 ** (floor_db / 20) * rng.standard_normal((256, 2))
+        block[:, mic] += voice
+        out = stream.run_block(block.astype(np.float32))[:, 0]
+        layouts.append(manager._mic_layout)
+        if speaking and k > 10:
+            levels.append(np.abs(out).max() / 0.1)
+    assert layouts[0] == 0 or layouts[0] == mic + 1
+    assert set(layouts[10:]) == {mic + 1}  # from the first word on, through every pause
+    assert 0.95 < min(levels) and max(levels) < 1.1
+    # someone speaks into the other input too: both are heard, as before
+    for k in range(20):
+        block = np.stack([tone(256, 220.0, amp=0.2), tone(256, 330.0, amp=0.15)], axis=1)
+        stream.run_block(block)
+    assert manager._mic_layout == 0
     manager.stop_engine()
 
 
