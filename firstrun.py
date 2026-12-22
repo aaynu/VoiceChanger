@@ -16,7 +16,6 @@ from PyQt6.QtWidgets import QGridLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    ComboBox,
     FluentIcon,
     IconWidget,
     InfoBarIcon,
@@ -27,7 +26,7 @@ from qfluentwidgets import (
 
 import winintegration as wi
 from views.dialogs import FastMessageBox
-from views.widgets import muted
+from views.widgets import ElidedComboBox, muted
 
 PRIVACY_TEXT = {
     "ok": "Windows lets desktop apps use your microphone.",
@@ -79,9 +78,7 @@ class FirstRunDialog(FastMessageBox):
         self._row = 0
 
         # 1. microphone
-        self.micCombo = ComboBox()
-        self.micCombo.setMinimumWidth(240)
-        self.micCombo.setMaximumWidth(300)
+        self.micCombo = ElidedComboBox(300)
         self.micCombo.currentIndexChanged.connect(self._mic_chosen)
         self.micIcon, self.micText = self._add_step("1. Your microphone", self.micCombo)
 
@@ -206,6 +203,12 @@ class FirstRunDialog(FastMessageBox):
             label = source.itemText(i)
             if not _is_cable(label):  # CABLE Output is what VALORANT listens to, never the player's mic
                 self.micCombo.addItem(label, userData=i)
+        if source.count() and source.currentIndex() < 0:  # the engine waits for the player's own one: no other in its place
+            self.micCombo.show_unlisted(source.full_text())
+            self.micCombo.blockSignals(False)
+            self.micText.setText("Connect this microphone, or pick another one you talk into.")
+            self._set_icon(self.micIcon, "warn")
+            return
         current = source.currentText()
         pick = self.micCombo.findText(current) if current and not _is_cable(current) else -1
         if pick < 0:
@@ -215,8 +218,6 @@ class FirstRunDialog(FastMessageBox):
         self.micCombo.blockSignals(False)
         if self.micCombo.count():
             self._mic_chosen(self.micCombo.currentIndex())
-            self.micText.setText("Pick the microphone you talk into. A [Windows WASAPI] entry gives the lowest delay.")
-            self._set_icon(self.micIcon, "ok")
         else:
             self.micText.setText("No microphone found. Plug one in, then click this window.")
             self._set_icon(self.micIcon, "error")
@@ -227,6 +228,8 @@ class FirstRunDialog(FastMessageBox):
         source_index = self.micCombo.itemData(index)
         if source_index is not None and self._devices.inputCombo.currentIndex() != source_index:
             self._devices.inputCombo.setCurrentIndex(source_index)  # the Devices page tells the engine
+        self.micText.setText("Pick the microphone you talk into. A [Windows WASAPI] entry gives the lowest delay.")
+        self._set_icon(self.micIcon, "ok")
 
     # ------------------------------------------------------------------ test
     def _engine_state(self, data: dict) -> None:

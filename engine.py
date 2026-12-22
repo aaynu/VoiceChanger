@@ -4643,14 +4643,18 @@ class Win32HotkeyListener(threading.Thread):
         if self._suspended:
             return
         taken = {combo for combo in self._wanted.values() if combo is not None}
-        for hk_id, combo in list(self._active.items()):
-            for k, variant in enumerate(hk.held_variants(combo), start=1):
-                if variant in taken:
-                    continue
-                held_id = hk_id + k * self.HELD_ID
-                if self._user32.RegisterHotKey(None, held_id, variant[0] | self.MOD_NOREPEAT, variant[1]):
-                    self._held.append(held_id)
-                    taken.add(variant)
+        variants = [(variant, combo[0], hk_id + k * self.HELD_ID) for hk_id, combo in self._active.items()
+                    for k, variant in enumerate(hk.held_variants(combo), start=1)]
+        # Of two actions that could have a combination, the one with the fewest keys added to it, then with Shift added:
+        # with preset 1 on F1 and mute on Ctrl+F1, Ctrl+F1 while walking is still the mute
+        added = lambda v: v[0][0] ^ v[1]  # noqa: E731
+        variants.sort(key=lambda v: (bin(added(v)).count("1"), added(v) != self.MOD_SHIFT))
+        for variant, _mods, held_id in variants:
+            if variant in taken:
+                continue
+            if self._user32.RegisterHotKey(None, held_id, variant[0] | self.MOD_NOREPEAT, variant[1]):
+                self._held.append(held_id)
+                taken.add(variant)
 
     def _apply(self, table, resume: bool) -> Tuple[Dict[int, int], List[int]]:
         previous = dict(self._wanted)

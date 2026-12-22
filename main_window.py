@@ -398,9 +398,9 @@ class MainWindow(FluentWindow):
         if important and not looked_at:
             self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Warning, 4000)
         if on_screen:
-            self.toasts.show(level, title, text, UNSEEN_TOAST_MS if important and not looked_at else
+            self.toasts.show(level, title, text, UNSEEN_TOAST_MS if (important or data.get("keep")) and not looked_at else
                              WARNING_TOAST_MS if important else 4000)
-        elif important or self._unseen:  # (what follows a warning, "Your voice is back", belongs to it)
+        elif important or data.get("keep") or self._unseen:  # (what follows a warning, "Your voice is back", belongs to it)
             self._unseen.append((level, title, f"{text} ({time.strftime('%H:%M')})".strip()))
 
     def _show_unseen(self) -> None:

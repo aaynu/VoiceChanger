@@ -419,6 +419,10 @@ def test_held_variants_never_take_a_combination_in_daily_use():
                 assert hk.rule_error(hk.Combo(*held)) is None and hk.rule_warning(hk.Combo(*held)) is None
             if vk not in hk.STANDALONE_OK and mods != hk.MOD_CONTROL | hk.MOD_ALT:
                 assert variants == ()
+    for name in ("F4", "F5", "Num0", "NumAdd", "NumSubtract"):  # a browser's close, reload and zoom
+        combo = hk.parse(name)
+        assert (hk.MOD_CONTROL, combo.vk) not in hk.held_variants(combo.pair)
+    assert (hk.MOD_SHIFT, 0x74) in hk.held_variants((0, 0x74))  # walking still works
     for action in hk.ACTIONS:  # the defaults, walking
         if action.default:
             mods, vk = hk.parse(action.default).pair

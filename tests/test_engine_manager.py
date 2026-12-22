@@ -1053,7 +1053,7 @@ def test_hotkeys_also_work_walking_and_crouched(listener):
     pressed = []
     lst.callback_fn = pressed.append
     CTRL, ALT, SHIFT = lst.MOD_CONTROL, lst.MOD_ALT, lst.MOD_SHIFT
-    f5, f10, m, num0 = 0x74, 0x79, ord("M"), 0x60
+    f5, f10, m, num0 = 0x75, 0x79, ord("M"), 0x61  # (F6 and numpad 1: Ctrl+F5 and Ctrl+0 are for browsers)
     user32 = lst._user32
     press = lambda combo: [lst._pressed(i) for i, c in user32.mine.items() if c == combo]  # noqa: E731
     lst.apply({101: (0, f5), 102: (SHIFT, f5), 103: (CTRL, m), 104: (0, num0), 105: None, 106: (CTRL | ALT, f10),
@@ -1079,6 +1079,28 @@ def test_hotkeys_also_work_walking_and_crouched(listener):
     press((CTRL | ALT | SHIFT, f10))
     press((SHIFT, f5))
     assert pressed == [102]
+
+
+def test_the_nearest_action_gets_a_combination_while_walking(listener):
+    """With preset 1 on F1 and mute on Ctrl+F1, Ctrl+F1 pressed while walking (Shift) switched the preset."""
+    lst, _results = listener
+    pressed = []
+    lst.callback_fn = pressed.append
+    CTRL, ALT, SHIFT = lst.MOD_CONTROL, lst.MOD_ALT, lst.MOD_SHIFT
+    f1, f10 = 0x70, 0x79
+    for first in (True, False):  # in whatever order they were set
+        table = [(101, (0, f1)), (106, (CTRL, f1)), (102, (ALT, f10)), (105, (CTRL | ALT, f10)), (103, (SHIFT, 0x72)),
+                 (104, (CTRL, 0x72))]
+        lst.apply({i: None for i, _c in table})
+        lst.apply(dict(table if first else reversed(table)))
+        lst._run_commands()
+        for combo, action in (((CTRL | SHIFT, f1), 106), ((SHIFT, f1), 101), ((CTRL | ALT | SHIFT, f10), 105),
+                              ((ALT | SHIFT, f10), 102), ((CTRL | SHIFT, 0x72), 104)):
+            pressed.clear()
+            for i, c in lst._user32.mine.items():
+                if c == combo:
+                    lst._pressed(i)
+            assert pressed == [action], combo
 
 
 def test_hotkey_commands_run_on_the_listener_thread(listener):

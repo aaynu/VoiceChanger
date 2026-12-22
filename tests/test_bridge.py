@@ -369,7 +369,8 @@ def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home
             b.call("_check_audio_alive")
             pump(timeout=0.05)
         assert not b.obj.engine.is_running and len(fake_sd.streams) == streams
-        assert b.last("devices_changed")["selected"]["input"] == 0  # what is there now, for a Start by hand
+        assert b.last("devices_changed")["selected"]["input"] is None  # the page: "... (not connected)"
+        assert b.obj._selected["input"] == 0  # what is there now, for a Start by hand
         assert b.last("engine_state_changed")["state"] == "waiting"
         fake_sd.devices[5]["max_input_channels"] = 1  # plugged back in
         b.call("_check_audio_alive")
@@ -619,6 +620,153 @@ def test_a_default_headset_that_connects_after_launch_is_waited_for_too(isolated
     finally:
         b.close()
     assert not appdata.qsettings().contains("engine/last_input")
+
+
+def _add_device(fake_sd, like, name):
+    """Another device in the fake's list, plugged in just now. Returns its id."""
+    fake_sd.devices.append({**fake_sd.devices[like], "name": name})
+    return len(fake_sd.devices) - 1
+
+
+def _mic_in_use(fake_sd):
+    return [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"][0]
+
+
+@pytest.mark.parametrize("when", ["before", "while waiting"])
+def test_a_new_headset_is_not_kept_waiting_for_the_old_one(isolated_home, fake_sd, qapp, watched_by_hand, when, tmp_path):
+    """The player never picked a microphone and has another headset now: V-COMMS waited for the old one as long as it ran,
+    and the game heard nothing. The webcam, which was there all along, is still no reason to start."""
+    fake_sd.hostapis[0]["default_input_device"] = 5
+    b = Bridge()
+    try:
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+    finally:
+        b.close()
+    fake_sd.devices[5]["max_input_channels"] = 0  # sold
+    fake_sd.hostapis[0]["default_input_device"] = 0
+    new = None
+    if when == "before":
+        new = _add_device(fake_sd, 0, "Microphone (New Headset)")
+        fake_sd.hostapis[0]["default_input_device"] = new
+    b = Bridge()
+    try:
+        if new is None:
+            b.wait("notify", where=lambda n: n["title"] == "Waiting for your audio device")
+            payload = b.last("devices_changed")
+            assert payload["selected"]["input"] is None  # (it showed the webcam as selected: clicking it did nothing)
+            assert payload["missing"] == {"input": HEADSET_MIC_LABEL} and not b.obj.config.input_device_name
+            new = _add_device(fake_sd, 0, "Microphone (New Headset)")
+            fake_sd.hostapis[0]["default_input_device"] = new
+            b.call("_check_audio_alive")
+        assert pump(lambda: b.obj.engine.is_running) and _mic_in_use(fake_sd) == new
+        assert pump(lambda: b.last("devices_changed")["selected"]["input"] == new)
+        assert b.last("devices_changed")["missing"] == {}
+        b.call("save_profile", str(tmp_path / "p.json"))
+        b.wait("notify", where=lambda n: n["title"] == "Profile saved")
+        assert "New Headset" in json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))["input_device_name"]
+    finally:
+        b.close()
+
+
+def test_an_output_used_for_want_of_the_cable_is_not_waited_for(isolated_home, fake_sd, qapp, watched_by_hand):
+    """Started once before VB-CABLE was installed, V-COMMS ran on the headphones. With the cable there and the headphones
+    not yet, the next launch waited for the headphones and then played into them, and the game heard nothing."""
+    cables = [i for i, d in enumerate(fake_sd.devices) if "CABLE" in d["name"].upper()]
+    before = {i: dict(fake_sd.devices[i]) for i in cables}
+    for i in cables:
+        fake_sd.devices[i].update(max_input_channels=0, max_output_channels=0)
+    b = Bridge()
+    try:
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        used = [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"][1]
+    finally:
+        b.close()
+    for i in cables:
+        fake_sd.devices[i].update(before[i])
+    fake_sd.devices[used]["max_output_channels"] = 0
+    b = Bridge()
+    try:
+        assert pump(lambda: b.obj.engine.is_running)
+        assert "CABLE Input" in b.obj._label_for("output") and b.notes("warning") == []
+    finally:
+        b.close()
+
+
+def test_a_stand_in_is_forgotten_once_another_microphone_is_picked(isolated_home, fake_sd, qapp, watched_by_hand):
+    """The headset was away and a start by hand used the built-in mic. The player then picked a desk mic: when that one
+    dropped out for a moment, V-COMMS started on the built-in mic by itself, for good."""
+    desk = _add_device(fake_sd, 5, "Desk Mic (Blue Yeti)")
+    b = Bridge()
+    try:
+        b.call("select_device", "input", 5)
+        assert pump(lambda: b.obj.config.input_device_name == HEADSET_MIC_LABEL)
+        fake_sd.devices[5]["max_input_channels"] = 0
+        b.call("rescan_devices")
+        b.call("toggle_engine")
+        b.wait("notify", where=lambda n: n["title"] == "Your microphone isn't connected")
+        assert _mic_in_use(fake_sd) == 0
+        b.call("select_device", "input", desk)
+        assert pump(lambda: _mic_in_use(fake_sd) == desk)
+        fake_sd.devices[desk]["max_input_channels"] = 0
+        _lose_the_device(b, fake_sd)
+        b.call("_check_audio_alive")
+        pump(timeout=0.1)
+        assert not b.obj.engine.is_running and b.last("engine_state_changed")["state"] == "waiting"
+        fake_sd.devices[desk]["max_input_channels"] = 1
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert _mic_in_use(fake_sd) == desk
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("new_ones", [True, False])
+def test_hear_myself_follows_new_default_headphones(isolated_home, fake_sd, qapp, new_ones):
+    """Headphones the player never picked, replaced by others: Hear Myself stayed silent and asked for the old ones. When
+    Windows went back to the speakers instead, it stays silent: the voice would come back into the microphone."""
+    fake_sd.hostapis[0]["default_output_device"] = 4  # the headphones, never picked in V-COMMS
+    b = Bridge()
+    try:
+        b.call("set_flag", "hear_myself", True)
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running and b.obj.engine.monitor_stream is not None)
+        b.call("toggle_engine")
+        assert pump(lambda: not b.obj.engine.is_running)
+        default = _add_device(fake_sd, 4, "Headphones (New Headset)") if new_ones else 1
+        fake_sd.devices[4]["max_output_channels"] = 0
+        fake_sd.hostapis[0]["default_output_device"] = default
+        b.call("rescan_devices")
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        pump(timeout=0.1)
+        assert (b.obj.engine.monitor_stream is not None) == new_ones
+        assert b.obj._selected["monitor"] == (default if new_ones else None)
+        assert len([n for n in b.notes("warning") if n["title"] == "Your headphones aren't connected"]) == (not new_ones)
+    finally:
+        b.close()
+
+
+def test_a_reset_of_a_saved_preset_leaves_the_noise_gate_of_the_others(isolated_home, fake_sd, qapp):
+    omen = "Deep Shadow (Omen)"
+    b = Bridge()
+    try:
+        b.call("save_preset", "Mine")
+        b.wait("preset_changed", where=lambda v: v == "Mine")
+        b.call("apply_preset", omen)
+        b.call("set_param", "gate_threshold_db", -38.0)
+        assert pump(lambda: b.obj.config.current_params.gate_threshold_db == -38.0)
+        b.call("apply_preset", "Mine")
+        assert pump(lambda: b.obj.config.active_preset == "Mine")
+        b.call("reset_to_preset")
+        b.call("apply_preset", omen)
+        assert pump(lambda: b.obj.config.active_preset == omen)
+        assert b.obj.config.current_params.gate_threshold_db == -38.0
+        b.call("reset_to_preset")
+        assert pump(lambda: b.obj.config.current_params.gate_threshold_db != -38.0)
+    finally:
+        b.close()
 
 
 def test_a_start_without_the_chosen_headset_says_what_is_used_instead(isolated_home, fake_sd, qapp, watched_by_hand):
@@ -1220,7 +1368,12 @@ def test_a_saved_preset_is_the_voice_at_the_next_launch_until_it_is_deleted(isol
         b.wait("notify", where=lambda n: n["title"] == "Preset saved")
         b.call("set_param", "output_gain_db", -2.5)
         ini = appdata.settings_path()
-        assert pump(lambda: ini.is_file() and 'output_gain_db\\": -2.5' in ini.read_text(encoding="utf-8"), timeout=3)
+        for _ in range(10):  # (not looked at all the time: Windows cannot replace a file while it is open here)
+            pump(timeout=0.3)
+            if ini.is_file() and 'output_gain_db\\": -2.5' in ini.read_text(encoding="utf-8"):
+                break
+        else:
+            pytest.fail("the slider's value was not saved")
     finally:
         b.close()
     b = Bridge()

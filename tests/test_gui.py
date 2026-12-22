@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import time
+import types
 
 import numpy as np
 import pytest
@@ -731,6 +732,16 @@ def test_a_warning_nobody_could_see_is_there_when_the_player_is_back(window, mon
         assert titles() == ["Your audio device stopped", "Your voice is back"]
         window._sync_telemetry()
         assert len(titles()) == 2  # once
+    for bar in list(window.toasts._bars):
+        bar.close()
+    window.hide()
+    window.bridge._quick_said = False
+    slow = types.SimpleNamespace(too_slow=lambda: "", quick=True, is_rvc=True, quick_fits=False, loaded_path="x")
+    window.bridge._check_ai_speed(slow)  # not worth a balloon in a match, and said only once: it was lost
+    pump(timeout=0.05)
+    window.showNormal()
+    window._sync_telemetry()
+    assert titles() == ["The AI voice keeps its usual delay"] and balloons == ["Your audio device stopped"]
 
 
 def test_a_warning_behind_the_game_waits_for_the_player(window, monkeypatch):
@@ -863,6 +874,30 @@ def test_headphones_that_are_missing_are_shown_as_such_and_any_other_can_be_pick
     combo._onItemClicked(0)
     assert picked == [("monitor", combo.itemData(0))] and combo._full == combo.itemText(0)
     assert pump(lambda: window.bridge._selected["monitor"] == combo.itemData(0))
+
+
+def test_the_setup_leaves_a_microphone_that_is_waited_for_alone(window):
+    """Opened while V-COMMS waits for the headset, the setup picked the webcam by itself, and the engine started on it."""
+    import firstrun
+
+    dv = window.devicesView
+    data = dict(window.bridge._devices_payload())
+    gone, before = "Headset Microphone (USB Headset) [Windows WASAPI]", window.bridge.config.input_device_name
+    data["selected"], data["missing"] = {**data["selected"], "input": None}, {"input": gone}
+    dv.apply_devices(data)
+    picked = []
+    dv.deviceSelected.connect(lambda role, i: picked.append((role, i)))
+    dialog = firstrun.FirstRunDialog(window)
+    try:
+        pump(timeout=0.1)
+        assert picked == [] and window.bridge.config.input_device_name == before
+        assert dialog.micCombo.full_text() == f"{gone} (not connected)" and "Connect this microphone" in dialog.micText.text()
+        dialog.micCombo._onItemClicked(0)
+        assert [role for role, _i in picked] == ["input"] and dialog.micText.text().startswith("Pick the microphone")
+        assert dialog.micCombo.currentText() == dv.inputCombo.currentText()
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
 
 
 def test_a_path_test_without_the_cable_never_says_valorant_hears_you(window, fake_sd, monkeypatch):
