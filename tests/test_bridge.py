@@ -91,6 +91,11 @@ class Bridge:
         QCoreApplication.processEvents()
         for name in SIGNALS:
             getattr(self.obj, name).disconnect()
+        if self.obj._ai_load is not None:
+            # Closed while a model was loading, which ends with the app's process. This process goes on: the model's
+            # worker thread, started once it had loaded, failed every later test that counts them
+            self.obj._ai_load.thread.join(20)
+            self.obj.engine.dsp.onnx_streamer.unload()
 
 
 @pytest.fixture
@@ -2061,7 +2066,7 @@ def test_path_test(bridge, fake_sd, seed):
     fake_sd.playrec_fn = (lambda sent: sent * 0.9) if seed % 2 else (lambda sent: np.zeros_like(sent))
     bridge.call("run_path_test")
     result = bridge.wait("path_test_finished", timeout=20)
-    assert result["passed"] is bool(seed % 2) is result["cable_checked"]
+    assert result["passed"] is bool(seed % 2) is result["cable_checked"], result["steps"]
     assert [s["stage"] for s in result["steps"]] == ["Mic", "DSP", "Cable"]
     assert bridge.last("path_test_state") == {"running": False}
 
@@ -2167,7 +2172,7 @@ def test_the_quicker_ai_voice_is_a_switch_that_is_kept(isolated_home, fake_sd, q
         profile.parent.mkdir(parents=True, exist_ok=True)
         profile.write_text(json.dumps({"quick_ai": False}), encoding="utf-8")
         b.call("load_profile", str(profile))
-        assert pump(lambda: not b.obj.engine.dsp.onnx_streamer.quick) and b.last("flags_changed")["quick_ai"] is False
+        assert pump(lambda: not b.obj.engine.dsp.onnx_streamer.quick and b.last("flags_changed")["quick_ai"] is False)
         b.call("set_flag", "quick_ai", True)
         assert pump(lambda: b.obj.engine.dsp.onnx_streamer.quick)
         b.call("reset_all", False)
