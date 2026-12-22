@@ -1478,14 +1478,16 @@ def test_an_ai_voice_too_slow_for_the_pc_is_explained(bridge, onnx_models):
     bridge.call("load_onnx_model", str(onnx_models["rvc_okada"]))
     bridge.wait("onnx_changed", where=lambda v: v["enabled"])
     streamer = bridge.obj.engine.dsp.onnx_streamer
-    streamer.fell_behind, streamer.convert_ms = 5, 40.0  # it fell behind now and then (a game loading), but is quick
+    now = time.monotonic()
+    streamer._skipped_at, streamer.convert_ms = (now, now, now), 40.0  # it fell behind (a game loading), but is quick
     bridge.call("_check_audio_alive")
-    streamer.fell_behind, streamer.convert_ms = 1, 310.0  # one slow moment
+    pump(timeout=0.05)
+    streamer._skipped_at, streamer.convert_ms = (now,), 310.0  # one slow moment
     bridge.call("_check_audio_alive")
     pump(timeout=0.05)
     assert bridge.notes("warning") == []
     for _ in range(3):
-        streamer.fell_behind, streamer.convert_ms = 3, 310.0
+        streamer._skipped_at, streamer.convert_ms = (now, now, now), 310.0
         bridge.call("_check_audio_alive")
     note = bridge.wait("notify", where=lambda n: n["title"] == "The AI voice has gaps")
     pump(timeout=0.05)

@@ -1586,6 +1586,7 @@ class ONNXVoiceStreamer:
     # the whole sentence at hand, and 0.70 with 640 ms; the converted voice came out 0.8 to 1.1 dB closer (log-mel) to
     # the one made from the whole recording. 3.9 ms per chunk against 2.9 on an RTX 5060. On the CPU it would triple.
     HUBERT_PAST_16K = 10240  # 640 ms @ 16kHz
+    GAPS_WITHIN_S = 60.0     # speech skipped three times in this long: the PC is too slow for the model
     SLOW_CONVERT_MS = 80.0   # a GPU that needs half a hop per chunk with it gets the short past
     HUBERT_LENGTH_NAME = "sample_length"  # its input's free dimension, in the vec-768-layer-12.onnx everyone uses
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
@@ -1650,6 +1651,7 @@ class ONNXVoiceStreamer:
         self._feed_generation: int = 0
         self.convert_ms: float = 0.0  # how long the worker took for its last chunk (model + post-processing)
         self.fell_behind = 0  # times speech was skipped because the conversions could not keep up with it
+        self._skipped_at: Tuple[float, ...] = ()  # time.monotonic() of the last three of them
         self._convert_peak_ms: float = 0.0  # the slowest recent conversion (decays; see _update_preroll)
         self._update_preroll(0.0)
 
@@ -2033,6 +2035,7 @@ class ONNXVoiceStreamer:
             if avail > hop * 4:
                 self._in_ring.skip_to_latest(total_chunk + hop)
                 self.fell_behind += 1
+                self._skipped_at = (*self._skipped_at[-2:], time.monotonic())
                 prev_tail = None
                 self._reset_stream_state()
 
@@ -2130,10 +2133,11 @@ class ONNXVoiceStreamer:
                 self.last_error = f"{type(exc).__name__}: {exc}"
 
     def too_slow(self) -> str:
-        """Why the AI voice has gaps, or "" while it keeps up (or only fell behind once or twice: the PC woke from sleep,
+        """Why the AI voice has gaps, or "" while it keeps up (or only falls behind now and then: the PC woke from sleep,
         a game loaded a map)."""
         slow, hop_ms = self.convert_ms, self.HOP_SAMPLES * 1000.0 / self.sr
-        if not self.active or self.fell_behind < 3 or slow <= hop_ms:
+        skipped = self._skipped_at
+        if not self.active or slow <= hop_ms or len(skipped) < 3 or time.monotonic() - skipped[0] > self.GAPS_WITHIN_S:
             return ""
         on = "processor" if self.session.get_providers()[0] == "CPUExecutionProvider" else "graphics card"
         return f"Every {hop_ms:.0f} ms of speech takes this PC's {on} {slow:.0f} ms to convert"
@@ -2509,6 +2513,7 @@ class ONNXVoiceStreamer:
         """Forgets the model (and frees its memory). Stops the background worker thread."""
         self.active = False
         self.fell_behind = 0
+        self._skipped_at = ()
         self.convert_ms = 0.0
         self._convert_peak_ms = 0.0
         self._stop_worker()

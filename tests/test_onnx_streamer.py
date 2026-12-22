@@ -321,6 +321,11 @@ def test_speech_skipped_because_the_pc_is_too_slow_is_counted(onnx_models):
         while not s.too_slow() and time.monotonic() < deadline:
             time.sleep(0.005)
         assert "160 ms of speech" in s.too_slow() and s.convert_ms > 200
+        recent = s._skipped_at
+        s._skipped_at = (recent[0] - 600, *recent[1:])  # three map loads in an evening are not a PC that is too slow
+        assert s.too_slow() == ""
+        s._skipped_at = recent
+        assert s.too_slow()
         slow[0] = 0.0
         deadline = time.monotonic() + 10
         while s.too_slow() and time.monotonic() < deadline:  # the moment it keeps up again, it is not too slow
