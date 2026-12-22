@@ -1394,16 +1394,22 @@ def test_hotkey_change_flow(bridge, isolated_home, seed):
     """The listener thread does not run off Windows, so its answers are played back by hand."""
     rnd = random.Random(seed)
     action = rnd.choice(hk.ACTIONS).id
+    pending = bridge.obj._hk_pending  # what each queued command is waiting for (on Windows the thread exists, mute)
+
+    def queued(key):
+        found = []
+        assert pump(lambda: found.extend(t for t, c in dict(pending).items() if key in c) or found)
+        return max(found)
+
     bridge.call("begin_hotkey_capture", action)
-    pump(lambda: bridge.obj._hk_suspended)
-    token = max(bridge.obj._hk_pending)
+    token = queued("capture")
     bridge.obj._hotkey_result.emit({"token": token, "kind": "suspend", "suspended": True, "table": {}, "registered": {},
                                     "errors": {}, "reverted": [], "error": ""})
     assert bridge.wait("hotkey_capture_ready") == action
     combo = hk.Combo(hk.MOD_CONTROL | hk.MOD_SHIFT, 0x70 + rnd.randint(0, 10))
     bridge.call("change_hotkey", action, combo.mods, combo.vk)
-    assert pump(lambda: bridge.obj.config.hotkeys[action] == combo.serial())
-    token = max(bridge.obj._hk_pending)
+    token = queued("requested")
+    assert bridge.obj.config.hotkeys[action] == combo.serial()
     table = hk.to_table(bridge.obj.config.hotkeys)
     bridge.obj._hotkey_result.emit({"token": token, "kind": "apply", "suspended": False, "table": table,
                                     "registered": {i: True for i, c in table.items() if c}, "errors": {}, "reverted": [],

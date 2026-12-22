@@ -769,6 +769,41 @@ def test_audio_path_test(fake_sd, seed):
     assert abs(ms - delay / 48) < 2
 
 
+def test_the_path_test_times_the_dsp_as_the_engine_runs_it(fake_sd, monkeypatch):
+    """Before the first Start other threads could keep the GIL for 5 ms at a time, and an ordinary thread also waits for
+    a game on its CPU: the path test measured those, not the DSP, and announced crackling on a PC with none."""
+    import contextlib
+    import sys
+
+    intervals, boosted = [], []
+    process, priority = eng.RealTimeDSPChain.process_block, eng.audio_thread_priority
+
+    @contextlib.contextmanager
+    def watched_priority():
+        with priority() as ok:
+            assert ok is (sys.platform == "win32")
+            boosted.append(True)
+            yield ok
+            boosted.pop()
+
+    def watched(dsp, block):
+        intervals.append(sys.getswitchinterval())
+        assert boosted, "timed on an ordinary thread, which a game on the same CPU holds up"
+        return process(dsp, block)
+
+    monkeypatch.setattr(eng, "audio_thread_priority", watched_priority)
+
+    monkeypatch.setattr(eng.RealTimeDSPChain, "process_block", watched)
+    fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+    before = sys.getswitchinterval()
+    try:
+        sys.setswitchinterval(0.005)  # CPython's default
+        eng.run_audio_path_test(MIC, SPEAKERS, eng.VoiceParameters())
+    finally:
+        sys.setswitchinterval(before)
+    assert len(intervals) == 375 and not boosted and max(intervals) <= eng.AUDIO_SWITCH_INTERVAL_S + 1e-9
+
+
 def test_audio_path_test_failures(fake_sd):
     fake_sd.rec_result = np.zeros(96000, np.float32)  # dead mic
     fake_sd.playrec_fn = lambda sent: np.zeros_like(sent)  # cable delivers nothing

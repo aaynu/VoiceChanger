@@ -16,6 +16,7 @@ Architecture:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import gc
 from ctypes import wintypes
@@ -98,6 +99,27 @@ def hand_over_gil_quickly() -> None:
     """Shortens the interpreter's thread switch interval to AUDIO_SWITCH_INTERVAL_S (never lengthens it)."""
     if sys.getswitchinterval() > AUDIO_SWITCH_INTERVAL_S:
         sys.setswitchinterval(AUDIO_SWITCH_INTERVAL_S)
+
+
+@contextlib.contextmanager
+def audio_thread_priority():
+    """Inside it this thread has the priority Windows gives audio threads ("Pro Audio" of the multimedia class
+    scheduler, no administrator rights needed); an ordinary one waits whenever a game has work for its CPU."""
+    task = None
+    if sys.platform == "win32":
+        try:
+            avrt = ctypes.WinDLL("avrt", use_last_error=True)
+            avrt.AvSetMmThreadCharacteristicsW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+            avrt.AvSetMmThreadCharacteristicsW.restype = wintypes.HANDLE
+            avrt.AvRevertMmThreadCharacteristics.argtypes = [wintypes.HANDLE]
+            task = avrt.AvSetMmThreadCharacteristicsW("Pro Audio", ctypes.byref(wintypes.DWORD(0)))
+        except (OSError, AttributeError):  # a Windows N edition without the media features
+            pass
+    try:
+        yield bool(task)
+    finally:
+        if task:
+            avrt.AvRevertMmThreadCharacteristics(task)
 
 
 def settle_garbage_collector() -> None:
@@ -3852,19 +3874,24 @@ def run_audio_path_test(
     else:
         lines.append(f"[PASS] Mic: peak {mic_peak_db:.1f} dBFS, average {mic_rms_db:.1f} dBFS.")
 
-    # 2. DSP chain on the recorded voice
+    # 2. DSP chain on the recorded voice, under the conditions the audio callback has. Timed on an ordinary thread, a
+    # block also waited for the window (which could keep the GIL for 5 ms at a time before the first Start) and for a
+    # game on the same CPU: the slowest measured 5.4 to 6.3 ms on a PC where they take 1 ms in the callback, and the
+    # test announced crackling
+    hand_over_gil_quickly()
     dsp = RealTimeDSPChain(sample_rate)
     dsp.update_parameters(params)
     n_blocks = len(mic) // block_size
     processed = np.zeros(n_blocks * block_size, dtype=np.float32)
     timings_ms: List[float] = []
     gate_open = np.zeros(n_blocks, dtype=bool)  # whether the noise gate let each block through
-    for i in range(n_blocks):
-        block = mic[i * block_size : (i + 1) * block_size]
-        t0 = time.perf_counter()
-        processed[i * block_size : (i + 1) * block_size] = dsp.process_block(block)
-        timings_ms.append((time.perf_counter() - t0) * 1000.0)
-        gate_open[i] = dsp._gate_open
+    with audio_thread_priority():
+        for i in range(n_blocks):
+            block = mic[i * block_size : (i + 1) * block_size]
+            t0 = time.perf_counter()
+            processed[i * block_size : (i + 1) * block_size] = dsp.process_block(block)
+            timings_ms.append((time.perf_counter() - t0) * 1000.0)
+            gate_open[i] = dsp._gate_open
 
     # How much of the voice gets past the noise gate. The mic check passes from a -50 dBFS peak, but the gate judges a
     # block by its level, which for speech sits 12-20 dB under its peaks: a quiet microphone (a voice peaking at -44
