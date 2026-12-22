@@ -162,7 +162,7 @@ def test_unvoiced_sibilant_preserved_and_callback_realtime(onnx_models):
     snap_before = tracemalloc.take_snapshot()
     timings = []
     with eng.audio_thread_priority():  # as in the callback: not the time spent waiting for a game
-        for _ in range(50):
+        for _ in range(500):  # (the 99th percentile of 50 was the slowest one: a single hiccup of the PC)
             t0 = time.perf_counter()
             dsp.process_block(block, use_onnx=True)
             timings.append((time.perf_counter() - t0) * 1000.0)

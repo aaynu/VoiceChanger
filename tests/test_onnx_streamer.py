@@ -556,6 +556,7 @@ def test_a_chunk_is_picked_up_as_soon_as_it_is_complete(onnx_models):
 
 def test_slow_conversions_widen_the_pre_roll():
     streamer = eng.ONNXVoiceStreamer(48000)
+    streamer.is_rvc = True  # (another kind of model has a smaller margin)
     lo, hi = eng.ONNXVoiceStreamer.PREROLL_MIN_MS, eng.ONNXVoiceStreamer.PREROLL_MAX_MS
     streamer._update_preroll(5.0)
     assert streamer._out_ring.preroll == int(lo * 48)
