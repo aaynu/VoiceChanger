@@ -1529,6 +1529,12 @@ class ONNXVoiceStreamer:
     CTX_FRAMES_100HZ = 8
     CHUNK_FRAMES_100HZ = 18
     TOTAL_FRAMES_100HZ = CTX_FRAMES_100HZ + CHUNK_FRAMES_100HZ  # 26 frames (fixed shape for DirectML/ORT)
+    # HuBERT on a GPU hears 640 ms of the past instead of 80 (also audio already received). It names sounds by what
+    # surrounds them: measured on real speech, its features for a chunk were only 0.52 like (cosine) the ones it gives with
+    # the whole sentence at hand, and 0.70 with 640 ms; the converted voice came out 0.8 to 1.1 dB closer (log-mel) to
+    # the one made from the whole recording. 3.9 ms per chunk against 2.9 on an RTX 5060. On the CPU it would triple.
+    HUBERT_PAST_16K = 10240  # 640 ms @ 16kHz
+    SLOW_CONVERT_MS = 80.0   # a GPU that needs half a hop per chunk with it gets the short past
     HUBERT_LENGTH_NAME = "sample_length"  # its input's free dimension, in the vec-768-layer-12.onnx everyone uses
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
@@ -1549,6 +1555,8 @@ class ONNXVoiceStreamer:
     YIN_THRESHOLD = 0.15        # a dip of the normalised difference below this is a period
     BROKEN_AFTER = 5            # conversions failed in a row (0.8 s of speech): the model will not recover by itself
     YIN_LOOSE_THRESHOLD = 0.35  # no dip that deep: the deepest one still counts if it is below this (breathy voice)
+
+    _slow_gpu = False  # found by the first model loaded (see SLOW_CONVERT_MS), and true for the next ones too
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -1594,8 +1602,7 @@ class ONNXVoiceStreamer:
         self._rng = np.random.default_rng()
 
         # Streaming context state (worker-thread owned)
-        self._ctx_16k = np.zeros(self.CTX_SAMPLES_16K, dtype=np.float32)
-        self._has_ctx = False
+        self._ctx_16k = np.zeros(self.CTX_SAMPLES_16K, dtype=np.float32)  # the past HuBERT hears (sized by load_model)
         self._rnd_cache: Optional[np.ndarray] = None
 
         # Bio-acoustic & prosody trackers
@@ -1638,7 +1645,6 @@ class ONNXVoiceStreamer:
 
     def _reset_stream_state(self) -> None:
         self._ctx_16k.fill(0.0)
-        self._has_ctx = False
         self._rnd_cache = None
         self._speech_hangover = 0
         self._ou_jitter_state = 0.0
@@ -1669,6 +1675,15 @@ class ONNXVoiceStreamer:
             target=self._rvc_worker_loop, args=(stop,), daemon=True, name="vcomms-rvc-worker"
         )
         self._worker_thread.start()
+
+    def _remember_past(self, audio_16k: np.ndarray) -> None:
+        """Keeps the sound right before the NEXT chunk (which starts one hop later) as its context."""
+        past, hop = self._ctx_16k, self.HOP_SAMPLES_16K
+        if len(past) <= hop:
+            past[:] = audio_16k[hop - len(past) : hop]
+        else:
+            past[:-hop] = past[hop:].copy()
+            past[-hop:] = audio_16k[:hop]
 
     def _precondition_16k_for_hubert(self, x_16k: np.ndarray) -> np.ndarray:
         """
@@ -1996,8 +2011,7 @@ class ONNXVoiceStreamer:
 
                 if is_silence:
                     # Keep 16 kHz context updated even during silence transitions
-                    self._ctx_16k[:] = audio_16k[self.HOP_SAMPLES_16K - self.CTX_SAMPLES_16K : self.HOP_SAMPLES_16K]
-                    self._has_ctx = True
+                    self._remember_past(audio_16k)
                     self._prev_env_gain = 0.0
                     if prev_tail is not None and len(prev_tail) == overlap:
                         blended = np.concatenate([prev_tail * self._fade_out, np.zeros(hop - overlap, dtype=np.float32)])
@@ -2113,29 +2127,28 @@ class ONNXVoiceStreamer:
     ) -> np.ndarray:
         """
         Converts one 180 ms chunk at 48 kHz through HuBERT and the RVC generator, returning CHUNK_SAMPLES (8640).
-        Uses an 80 ms causal historical context window (zero added latency) and phase-locked WSOLA splicing.
+        Both hear some of the past before it (no added latency): the generator 80 ms, HuBERT 640 ms on a GPU. The
+        result is joined to the previous chunk by phase-locked WSOLA splicing.
         """
         total_chunk = self.CHUNK_SAMPLES
         if audio_16k is None:
             audio_16k = signal.resample_poly(chunk, 1, 3, padtype="line").astype(np.float32)
 
         use_ctx = len(audio_16k) == self.CHUNK_SAMPLES_16K
+        heard_16k = np.concatenate([self._ctx_16k, audio_16k]) if use_ctx else audio_16k
+        full_16k = heard_16k[-(self.CTX_SAMPLES_16K + self.CHUNK_SAMPLES_16K) :]  # what the generator gets
         if use_ctx:
-            ctx_part = self._ctx_16k if self._has_ctx else np.zeros(self.CTX_SAMPLES_16K, dtype=np.float32)
-            full_16k = np.concatenate([ctx_part, audio_16k])
-            # Save the exact 80 ms immediately preceding the NEXT hop [1280:2560] for seamless phase continuity
-            self._ctx_16k[:] = audio_16k[self.HOP_SAMPLES_16K - self.CTX_SAMPLES_16K : self.HOP_SAMPLES_16K]
-            self._has_ctx = True
-        else:
-            full_16k = audio_16k
+            self._remember_past(audio_16k)
 
-        hubert_16k = self._precondition_16k_for_hubert(full_16k)
+        hubert_16k = self._precondition_16k_for_hubert(heard_16k)
         padded_16k = np.pad(hubert_16k, (160, 160), mode="reflect")
         h_inp = padded_16k.reshape(1, 1, -1).astype(self._hubert_dtype, copy=False)
 
         feats_50hz = self.hubert_session.run(None, {self.hubert_input_name: h_inp})[0]
         if feats_50hz.ndim == 2:
             feats_50hz = feats_50hz[np.newaxis, ...]
+        if use_ctx:  # the generator gets the last 80 ms of the past, as many frames as ever: its cost stays the same
+            feats_50hz = feats_50hz[:, -(self.TOTAL_FRAMES_100HZ // 2) :]
 
         # Smooth 100 Hz feature interpolation (replaces staircase np.repeat)
         feats_100hz = self._interpolate_feats_100hz(feats_50hz)
@@ -2330,8 +2343,11 @@ class ONNXVoiceStreamer:
                     self.unload()  # do not keep the generator (hundreds of MB) resident while the download is offered
                     return False, "NEED_HUBERT:RVC model detected! HuBERT base model (vec-768-layer-12.onnx) is required."
 
+                on_gpu = self.session.get_providers()[0] != "CPUExecutionProvider"
+                past = self.HUBERT_PAST_16K if on_gpu and not ONNXVoiceStreamer._slow_gpu else self.CTX_SAMPLES_16K
+                self._ctx_16k = np.zeros(past, dtype=np.float32)
                 self.hubert_session = self._open_session(
-                    hubert_path, {self.HUBERT_LENGTH_NAME: self.CTX_SAMPLES_16K + self.CHUNK_SAMPLES_16K + 320}
+                    hubert_path, {self.HUBERT_LENGTH_NAME: past + self.CHUNK_SAMPLES_16K + 320}
                 )
                 h_inps = self.hubert_session.get_inputs()
                 self.hubert_input_name = h_inps[0].name if h_inps else "source"
@@ -2342,10 +2358,19 @@ class ONNXVoiceStreamer:
                 try:
                     self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
                     # and once more, timed (the first run includes compiling the kernels): it sizes the output margin
-                    t_test = time.perf_counter()
-                    self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
+                    test_ms = float("inf")
+                    for _ in range(3):  # (the best of a few when it looks slow: a game may be loading a map right now)
+                        t_test = time.perf_counter()
+                        self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
+                        test_ms = min(test_ms, (time.perf_counter() - t_test) * 1000.0)
+                        if test_ms <= self.SLOW_CONVERT_MS:
+                            break
+                    if test_ms > self.SLOW_CONVERT_MS and past > self.CTX_SAMPLES_16K:
+                        # (loaded again from scratch: DirectML crashes when the newer of two sessions is let go)
+                        ONNXVoiceStreamer._slow_gpu = True
+                        return self.load_model(model_path)
                     self._convert_peak_ms = 0.0
-                    self._update_preroll((time.perf_counter() - t_test) * 1000.0)
+                    self._update_preroll(test_ms)
                 except Exception as exc:
                     self.unload()
                     return False, f"The voice model could not run a test chunk ({type(exc).__name__}: {exc})."
