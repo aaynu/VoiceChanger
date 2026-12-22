@@ -111,6 +111,8 @@ VOICE_GATE_KEY = "voice/noise_gate"
 # Whether the player left the audio engine running: the next launch starts it again (see _resume_engine). Only Start
 # and Stop change it; quitting, signing out and a device that stops responding leave it as it was.
 ENGINE_RUNNING_KEY = "engine/running"
+# The microphone and the output it ran on: the next launch waits for them, also when the player never picked any
+LAST_DEVICE_KEYS = (("engine/last_input", "input"), ("engine/last_output", "output"))
 
 # Whether the player left the AI voice on: the next launch switches it on again once its model has loaded (see
 # _resume_ai_voice). Not restored into the config directly: the AI voice without its model is silence.
@@ -370,6 +372,7 @@ class EngineBridge(QObject):
         The engine waits for the player's devices then, as after a device that dropped out (_recover_audio)."""
         if self.engine is None or self.engine.is_running or self._path_test_running:
             return
+        self._want_last_devices()
         missing = self._missing_devices()
         if missing:
             applog.get_logger().info("Waiting for %s to start the audio engine", " and ".join(missing))
@@ -399,6 +402,16 @@ class EngineBridge(QObject):
         applog.get_logger().info("Switching the AI voice on: it was on when V-COMMS last closed")
         self.set_flag("enable_onnx", True)  # kept as on again once the model has loaded
 
+    def _want_last_devices(self) -> None:
+        """A device never picked by hand is "the default one", and that is never missing: with the headset still
+        connecting, Windows' default was the webcam, and the whole match heard the player through it. The device the
+        engine ran on last is waited for too, if it is not there; while it is, the default is followed as before."""
+        for key, role in LAST_DEVICE_KEYS:
+            last = _remembered_value(self._settings.value(key), str)
+            entries = self._inputs if role == "input" else self._outputs
+            if last and not getattr(self.config, f"{role}_device_name") and eng._find_device(last, entries, self._twins) is None:
+                setattr(self.config, f"{role}_device_name", last)
+
     def _missing_devices(self) -> list:
         """The microphone and cable the player chose that are not in the device lists (a name left empty means the
         default one, which is never missing)."""
@@ -416,6 +429,9 @@ class EngineBridge(QObject):
     def _remember_engine(self, running: bool) -> None:
         if self._settings is not None:
             self._settings.setValue(ENGINE_RUNNING_KEY, bool(running))
+            for key, role in LAST_DEVICE_KEYS:
+                if running and self._label_for(role):
+                    self._settings.setValue(key, self._label_for(role))
 
     def _restore_remembered(self) -> None:
         """The settings kept from the last run (see REMEMBERED), each checked like a profile's value: a damaged or
@@ -1476,6 +1492,8 @@ class EngineBridge(QObject):
                 problems.append(f"{pr.LIBRARY_FILENAME} could not be updated ({exc.strerror or exc})")
         self._scan_devices(refresh=not running)
         self._remember_all()                            # the next run starts from the defaults too
+        for key, _role in LAST_DEVICE_KEYS:
+            self._settings.remove(key)
         self._apply_lite()
         self._hk_conflicts.clear()                      # the defaults came back with the loop above
         self._hotkey_commit(persist=True, restored=True)

@@ -579,6 +579,47 @@ def test_a_headset_that_connects_after_launch_is_waited_for(isolated_home, fake_
         b.close()
 
 
+def test_a_default_headset_that_connects_after_launch_is_waited_for_too(isolated_home, fake_sd, qapp, watched_by_hand):
+    """The player never picked a microphone: Windows' default was right. At the next sign-in the headset was still
+    connecting, Windows' default was the webcam for those seconds, and V-COMMS started on it for good."""
+    fake_sd.hostapis[0]["default_input_device"] = 5  # the headset's mic
+    b = Bridge()
+    try:
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (5, 2)
+    finally:
+        b.close()  # signed out with the engine running
+    fake_sd.devices[5]["max_input_channels"] = 0  # not connected yet at the next sign-in
+    fake_sd.hostapis[0]["default_input_device"] = 0
+    streams = len(fake_sd.streams)
+    for launch in range(2):
+        b = Bridge()
+        try:
+            note = b.wait("notify", where=lambda n: n["title"] == "Waiting for your audio device")
+            assert note["text"].startswith("Headset Microphone (USB Headset) isn't connected yet")
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+            assert not b.obj.engine.is_running and len(fake_sd.streams) == streams
+            if launch:
+                fake_sd.devices[5]["max_input_channels"] = 1  # connected
+                b.call("_check_audio_alive")
+                b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+                assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (5, 2)
+        finally:
+            b.close()
+    # both are there and the player made the other one Windows' default: that one, as before
+    b = Bridge()
+    try:
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (0, 2)
+        b.call("reset_all", False)
+        b.wait("notify", where=lambda n: n["title"] == "Settings reset")
+    finally:
+        b.close()
+    assert not appdata.qsettings().contains("engine/last_input")
+
+
 def test_a_device_picked_while_waiting_is_tried_at_once_and_a_reset_ends_the_wait(isolated_home, fake_sd, qapp,
                                                                                  watched_by_hand, monkeypatch):
     """While the engine waits for an unplugged headset, the player picking another mic is tried at the next check,
@@ -1050,6 +1091,7 @@ def test_the_players_noise_gate_stays_with_every_built_in_preset(isolated_home, 
     try:
         b.call("apply_preset", radio)
         b.call("save_preset", "Quiet room")  # saved with Radio's own gate
+        b.wait("preset_changed", where=lambda v: v == "Quiet room")
         b.call("set_param", "gate_threshold_db", -38.0)
         b.obj._hotkey_pressed.emit(eng.Win32HotkeyListener.HK_PRESET_1)  # before the slider's move is even applied
         assert pump(lambda: b.obj.config.active_preset == omen and b.last("preset_changed") == omen)
