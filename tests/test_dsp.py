@@ -166,6 +166,84 @@ def test_spsc_underrun_fades_and_reprimes(seed):
     assert np.all(out == 1.0)
 
 
+@pytest.mark.parametrize("seed", SEEDS)
+def test_spsc_read_cursor_ahead_of_the_writer_heals_at_once(seed):
+    """A reset from another thread that races a read in progress leaves the read cursor where the old stream was,
+    far ahead of the writer's fresh one. The reader used to wait for the writer to catch up: silence for as long as
+    the stream had run before (an hour of play, an hour of silence). It must start again from the writer."""
+    rng = np.random.default_rng(seed)
+    ring = eng.WaitFreeSpscRingBuffer(max_lag_samples=1536, target_cushion=512)
+    block = int(rng.choice([128, 256, 512]))
+    ring._read_pos = int(rng.integers(block, 10_000_000))  # what the race leaves behind (writer at 0)
+    out = np.zeros(block, np.float32)
+    played = False
+    for _ in range(8):
+        ring.write(np.ones(block, np.float32))
+        ring.read_into(out)
+        assert 0 <= ring.available_read() <= 1536
+        played = played or bool(out.any())
+    assert played, "still waiting for the writer to catch up"
+    with traced_peak() as m:
+        ring._read_pos = ring._write_pos + 5000
+        ring.read_into(out)
+    assert m["peak"] < 512
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_spsc_preroll_waits_after_the_cushion_then_plays_from_the_start(seed):
+    rng = np.random.default_rng(seed)
+    block = int(rng.choice([128, 256, 512]))
+    preroll = int(rng.integers(0, 6000))
+    ring = eng.WaitFreeSpscRingBuffer(capacity=131072, max_lag_samples=48000, target_cushion=7680)
+    ring.preroll = preroll
+    out = np.zeros(block, np.float32)
+    ring.write(np.arange(1, 7680, dtype=np.float32))  # one short of the cushion
+    ring.read_into(out)
+    assert not out.any()
+    ring.write(np.full(1, 7680.0, np.float32))
+    silent = 0
+    with traced_peak() as m:
+        ring.read_into(out)
+    assert m["peak"] < 512
+    while not out.any():
+        silent += 1
+        ring.read_into(out)
+    assert silent == -(-preroll // block)  # the pre-roll, in whole reads
+    assert np.array_equal(out, np.arange(1, block + 1, dtype=np.float32))  # nothing was skipped meanwhile
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_spsc_bursty_writer_with_preroll_gaps_once_then_holds(seed):
+    """A writer that delivers 7680-sample bursts (the AI voice's hops) whose conversion suddenly takes longer than the
+    pre-roll covers, with some jitter: one gap, then the reader waits a fresh pre-roll (sized by the writer from the
+    slow conversions it has seen) and every later burst is on time. Resuming the moment the late burst landed (after up
+    to 10 dry reads, as for the headphones) left no margin, and the next bit of jitter was another gap."""
+    rng = np.random.default_rng(seed)
+    hop, chunk, block = 7680, 8640, 256
+    ring = eng.WaitFreeSpscRingBuffer(capacity=131072, max_lag_samples=48000, target_cushion=hop, unprime_after_blocks=0)
+    ring.preroll = 2880  # 60 ms, sized from a fast conversion at load time
+    jitter = rng.integers(0, 800, size=80)
+    convert = lambda k: 0 if k == 0 else int((1200 if k < 6 else 3000) + jitter[k])  # 25 ms, then 63-79 ms
+    writes = [(chunk + k * hop + convert(k), k) for k in range(80)]
+    out = np.zeros(block, np.float32)
+    starved, started, w, peak = [], False, 0, 0
+    for j in range(1, (chunk + 80 * hop) // block):
+        t = j * block
+        while w < len(writes) and writes[w][0] <= t:
+            ring.write(np.ones(hop, np.float32))
+            peak = max(peak, convert(writes[w][1]))  # what the worker's _update_preroll does with its timings
+            ring.preroll = min(max(int(1.3 * peak + 720), 2880), 7680)
+            w += 1
+        ring.read_into(out)
+        started = started or bool(out.any())
+        if started and t < writes[-1][0] - hop:
+            starved.append(not np.all(out == 1.0))
+    starved = np.array(starved)
+    episodes = int(np.count_nonzero(np.diff(starved.astype(int)) == 1)) + int(starved[0])
+    assert episodes == 1, episodes
+    assert not starved[len(starved) // 4 :].any()
+
+
 def test_spsc_rejects_non_power_of_two():
     with pytest.raises(ValueError):
         eng.WaitFreeSpscRingBuffer(capacity=1000)

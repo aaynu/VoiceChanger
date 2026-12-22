@@ -183,6 +183,29 @@ def test_engine_start_stop_and_device_switch(bridge, fake_sd, seed):
         assert any(s.kind == "output" for s in fake_sd.streams)  # Hear Myself opened the headphone stream
 
 
+def test_a_profiles_own_buffer_size_is_offered_on_the_devices_page(bridge, isolated_home):
+    """A profile may set any buffer size from 32 to 2048, but the Devices page only listed 128, 256 and 512: for a
+    profile's 1024 it showed 256, and the engine then started at 1024. The profile's size is listed too, and picking it
+    again after another one works; a size that was never offered is still ignored."""
+    path = isolated_home / "cwd" / "big.json"
+    eng.save_profile(eng.AppConfig(block_size=1024), path)
+    bridge.call("load_profile", str(path))
+    bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    devices = bridge.last("devices_changed")
+    assert devices["block_size"] == 1024 and devices["block_sizes"] == [128, 256, 512, 1024]
+    bridge.call("set_block_size", 256)
+    assert pump(lambda: bridge.obj.config.block_size == 256)
+    bridge.call("set_block_size", 1024)  # still in the box: back to the profile's size
+    assert pump(lambda: bridge.obj.config.block_size == 1024)
+    bridge.call("set_block_size", 333)  # never offered: ignored
+    pump(timeout=0.05)
+    assert bridge.obj.config.block_size == 1024
+    eng.save_profile(eng.AppConfig(block_size=512), path)  # a profile with a standard size lists the standard ones
+    bridge.call("load_profile", str(path))
+    assert pump(lambda: bridge.last("devices_changed")["block_size"] == 512)
+    assert bridge.last("devices_changed")["block_sizes"] == [128, 256, 512]
+
+
 def test_a_device_switch_shows_the_buffer_size_it_restarted_with(bridge, fake_sd):
     """Switching the mic restarts the streams with the buffer size picked meanwhile; the Live page kept the old one."""
     bridge.call("toggle_engine")
@@ -304,6 +327,53 @@ def test_a_device_that_stops_calling_back_stops_the_engine_with_a_message(isolat
         b.close()
 
 
+def test_headphones_that_stop_calling_back_switch_hear_myself_off_with_a_message(isolated_home, fake_sd, qapp, monkeypatch):
+    """Unplugging the Hear Myself headphones stops only their stream's callback: the voice still reached the game, but
+    the switch said on and the player heard nothing, with no reason. Two silent checks close that stream, switch Hear
+    Myself off and say why; the main stream keeps running."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_WATCHDOG_INTERVAL_MS", 10_000_000)  # checks by hand below
+    monkeypatch.setattr(engine_bridge, "AUDIO_LOST_AFTER_S", 0.3)
+    b = Bridge()
+    try:
+        b.call("select_device", "monitor", 4)  # the USB headset (fakes.HEADPHONES)
+        b.call("set_flag", "hear_myself", True)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert pump(lambda: b.obj.engine.monitor_stream is not None)
+        duplex = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        monitor = b.obj.engine.monitor_stream
+        block = np.stack([np.full(256, 0.1, np.float32)] * 2, axis=1)
+
+        def check():
+            duplex.run_block(block)  # the main stream keeps going all along
+            b.call("_check_audio_alive")
+            pump(timeout=0.05)
+
+        check()
+        assert b.obj.engine.monitor_stream is monitor  # no headphone callback yet: not judged
+        monitor.run_block()
+        time.sleep(0.35)
+        check()
+        assert b.obj.engine.monitor_stream is monitor and b.obj.config.hear_myself  # one silent check
+        monitor.run_block()  # they came back
+        check()
+        time.sleep(0.35)
+        check()
+        assert b.obj.engine.monitor_stream is monitor  # the count started again
+        check()
+        note = b.wait("notify", where=lambda n: n["title"] == "Your headphones stopped")
+        assert note["level"] == "warning" and "unplugged" in note["text"]
+        assert b.obj.engine.monitor_stream is None and monitor.closed and not b.obj.config.hear_myself
+        assert b.last("flags_changed")["hear_myself"] is False
+        assert b.obj.engine.is_running and not duplex.closed  # the voice still reaches the game
+        b.call("set_flag", "hear_myself", True)  # back on: the headphones open again
+        assert pump(lambda: b.obj.engine.monitor_stream is not None and b.obj.engine.monitor_stream is not monitor)
+    finally:
+        b.close()
+
+
 def test_the_audio_watchdog_runs_by_itself(isolated_home, fake_sd, qapp, monkeypatch):
     import engine_bridge
 
@@ -389,6 +459,30 @@ def test_a_profile_that_turns_hear_myself_on_opens_the_headphones(bridge, isolat
     bridge.call("toggle_engine")
 
 
+def test_a_profile_loaded_while_running_does_not_change_the_rate_on_screen(bridge, isolated_home):
+    """A profile's sample rate and buffer size apply at the next start. The Live page (and a problem report) showed
+    the profile's rate at once, and timed each block by it: the block length, the load and the round trip were all off
+    while the streams kept running at the old rate."""
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    path = isolated_home / "cwd" / "rate.json"
+    eng.save_profile(eng.AppConfig(sample_rate=44100, block_size=1024), path)
+    bridge.call("load_profile", str(path))
+    bridge.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+    assert bridge.obj.config.sample_rate == 44100 and bridge.obj.config.block_size == 1024
+    state = bridge.last("engine_state_changed")
+    assert state["sample_rate"] == 48000 and state["block_size"] == 256
+    assert state["block_ms"] == pytest.approx(256 / 48.0)
+    bridge.got["status_updated"].clear()  # a meter update from after the load
+    status = bridge.wait("status_updated", where=lambda s: s["running"])
+    assert status["block_ms"] == pytest.approx(256 / 48.0) and status["block_size"] == 256
+    assert bridge.obj._diagnostics_snapshot("")["sample_rate"] == 48000
+    bridge.got["engine_state_changed"].clear()
+    bridge.call("toggle_engine")
+    state = bridge.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+    assert state["sample_rate"] == 44100 and state["block_size"] == 1024  # what the next start will use
+
+
 def test_reset_closes_the_hear_myself_headphones(bridge):
     bridge.call("set_flag", "hear_myself", True)
     bridge.call("toggle_engine")
@@ -414,6 +508,41 @@ def test_startup_profile_is_autoloaded(isolated_home, fake_sd, qapp):
         assert b.obj.engine.dsp._snapshot.params == eng.TACTICAL_PRESETS["Female Husky (Low)"]
     finally:
         b.close()
+
+
+def test_a_model_that_fails_while_the_ai_voice_plays_keeps_the_current_one(bridge, onnx_models):
+    """Picking a model that cannot load while the AI voice played left the player with no AI voice (switched off and
+    the old model gone). The current model now keeps playing and the message says so; with nothing playing, the
+    AI voice is switched off as before."""
+    okada = str(onnx_models["rvc_okada"])
+    bridge.call("load_onnx_model", okada)
+    bridge.wait("onnx_changed", where=lambda v: v["message"].startswith("RVC Loaded"))
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    playing = bridge.obj.engine.dsp.onnx_streamer
+    assert playing.active and bridge.obj.config.enable_onnx
+
+    broken = str(onnx_models["rvc_unknown_input"])
+    bridge.call("load_onnx_model", broken)
+    note = bridge.wait("notify", where=lambda n: n["title"] == "ONNX Voice Model" and n["level"] == "error")
+    assert "keeps playing" in note["text"]
+    cfg = bridge.obj.config
+    assert cfg.enable_onnx and cfg.onnx_model_path == okada
+    assert bridge.obj.engine.dsp.onnx_streamer is playing and playing.active
+    assert bridge.last("onnx_changed")["path"] == okada and bridge.last("flags_changed")["enable_onnx"] is True
+
+    webui = str(onnx_models["rvc_webui"])  # a good one takes over
+    bridge.call("load_onnx_model", webui)
+    bridge.wait("onnx_changed", where=lambda v: v["path"] == webui and v["message"].startswith("RVC Loaded"))
+    assert bridge.obj.engine.dsp.onnx_streamer is not playing and not playing.active
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "stopped")
+
+    bridge.got["notify"].clear()
+    bridge.call("load_onnx_model", broken)  # stopped: nothing plays, so the AI voice goes off as before
+    note = bridge.wait("notify", where=lambda n: n["title"] == "ONNX Voice Model" and n["level"] == "error")
+    assert "keeps playing" not in note["text"]
+    assert not cfg.enable_onnx and cfg.onnx_model_path == broken
 
 
 def test_ai_model_paths(bridge, onnx_models):
@@ -558,8 +687,10 @@ def test_flags_and_telemetry(bridge):
     assert bridge.obj.config.monitor_volume == 1.0
     assert bridge.obj._telemetry_timer.interval() == 100  # Lite mode: 10 Hz meters
     status = bridge.wait("status_updated", where=lambda s: s["tag"] == "MUTED")
-    assert set(status) >= {"running", "in_db", "out_db", "dsp_ms", "load", "roundtrip_ms", "xruns", "ai_delay_ms"}
+    assert set(status) >= {"running", "in_db", "out_db", "dsp_ms", "load", "roundtrip_ms", "xruns", "ai_delay_ms",
+                           "fx_delay_ms"}
     assert status["ai_delay_ms"] == 0.0  # no AI voice: the estimate is buffers, DSP and driver only
+    assert status["fx_delay_ms"] == 0.0  # and the engine is stopped: no pitch shift goes out either
     # blocks the callback muted because the DSP raised are dropouts too, and are logged once per burst
     engine = bridge.obj.engine
     engine.last_callback_error, engine.callback_errors = "ValueError: boom", 3

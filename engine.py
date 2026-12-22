@@ -17,6 +17,7 @@ Architecture:
 from __future__ import annotations
 
 import ctypes
+import gc
 from ctypes import wintypes
 import importlib.util
 import json
@@ -96,6 +97,21 @@ def hand_over_gil_quickly() -> None:
     """Shortens the interpreter's thread switch interval to AUDIO_SWITCH_INTERVAL_S (never lengthens it)."""
     if sys.getswitchinterval() > AUDIO_SWITCH_INTERVAL_S:
         sys.setswitchinterval(AUDIO_SWITCH_INTERVAL_S)
+
+
+def settle_garbage_collector() -> None:
+    """Collects now and freezes what survives, for just before the audio streams open.
+
+    A full garbage collection walks every object the interpreter tracks while holding the GIL. With the window, Qt's
+    wrappers, NumPy and the DSP loaded that is about 105,000 objects and took 35 ms (measured on a fast desktop CPU,
+    more on a laptop): the audio callback, which needs the GIL for every block, then waited a whole WASAPI buffer or
+    more, and the voice dropped out. CPython 3.13 starts such a collection by itself every so often, from whichever
+    thread happens to allocate. Frozen objects (gc.freeze) are left out of every later collection, so one then walks
+    only what was made since (measured: under 0.1 ms). Unfrozen first, so whatever became garbage since the last start
+    is freed instead of being kept for good."""
+    gc.unfreeze()
+    gc.collect()
+    gc.freeze()
 
 # onnxruntime is only needed once an AI model is loaded, and importing it costs tens of megabytes, so it is looked for
 # here but imported on first use (see _load_onnxruntime).
@@ -332,8 +348,12 @@ class WaitFreeSpscRingBuffer:
     _FADE_RAMPS = tuple(np.linspace(1.0, 0.0, k, dtype=np.float32) for k in range(UNDERRUN_FADE + 1))
     # and the fade-ins for the audio that follows the gap
     _FADE_IN_RAMPS = tuple(np.ascontiguousarray(r[::-1]) for r in _FADE_RAMPS)
+    # A drift-guard jump: how much of what would have come next is kept for the consumer's crossfade (3 ms at 48 kHz)
+    SKIP_FADE = 128
 
-    def __init__(self, capacity: int = 16384, max_lag_samples: int = 1536, target_cushion: int = 512):
+    def __init__(
+        self, capacity: int = 16384, max_lag_samples: int = 1536, target_cushion: int = 512, unprime_after_blocks: int = 10
+    ):
         if capacity <= 0 or capacity & (capacity - 1):
             raise ValueError("capacity must be a power of two (the cursors wrap with '& mask')")
         self.capacity = capacity
@@ -343,9 +363,21 @@ class WaitFreeSpscRingBuffer:
         self._read_pos: int = 0
         self._max_lag = max_lag_samples
         self._target_cushion = target_cushion
+        # consecutive dry reads after which the reader waits for a fresh cushion (and pre-roll) before playing again
+        self._unprime_after = unprime_after_blocks
         self._primed = False
         self._underrun_blocks: int = 0
         self._after_gap = False  # the last read ran dry: the next audio read starts mid-waveform and is faded in
+        # Samples of silence the reader waits out after the cushion is there, before it starts (0: none). For a writer
+        # that delivers in bursts (the AI voice: one 160 ms hop per chunk) a time margin after the first burst is what
+        # absorbs a late one; a cushion of two bursts was a whole burst of margin whether it was needed or not.
+        # Set by the writer's side (a plain int: read once per priming); _preroll_left counts it down (-1: not started)
+        self.preroll: int = 0
+        self._preroll_left: int = -1
+        # The last read jumped forward (the drift guard): its first ``skipped`` samples follow on from _skip_tail[:skipped]
+        # only after a jump of up to a few thousand samples. Consumer-owned: the consumer clears it once it has used it.
+        self.skipped: int = 0
+        self._skip_tail = np.zeros(self.SKIP_FADE, dtype=np.float32)
 
     def reset(self) -> None:
         """Clears cursors and unprimes so next stream begins with fresh cushion."""
@@ -354,6 +386,8 @@ class WaitFreeSpscRingBuffer:
         self._primed = False
         self._underrun_blocks = 0
         self._after_gap = False
+        self._preroll_left = -1
+        self.skipped = 0
         self._buf.fill(0.0)
 
     def available_read(self) -> int:
@@ -381,16 +415,31 @@ class WaitFreeSpscRingBuffer:
         w_pos = self._write_pos
         r_pos = self._read_pos
         avail = w_pos - r_pos
+        if avail < 0:
+            # The read cursor is ahead of the writer, which an SPSC ring never does on its own: a reset from a third
+            # thread raced a read in progress. Waiting for the writer to catch up meant silence for as long as the
+            # stream had run; start again from the writer instead (a consumer-only move)
+            r_pos = w_pos
+            self._read_pos = r_pos
+            avail = 0
 
         cushion = min(self._target_cushion, max(n, self._max_lag // 2))
 
-        # Initial priming / underrun recovery: wait until we have a healthy cushion
+        # Initial priming / underrun recovery: wait until we have a healthy cushion (and then the pre-roll, if any)
         if not self._primed:
-            if avail >= cushion:
-                self._primed = True
-            else:
+            if avail < cushion:
                 out.fill(0.0)
                 return
+            if self.preroll > 0:
+                if self._preroll_left < 0:
+                    self._preroll_left = self.preroll
+                if self._preroll_left > 0:
+                    left = self._preroll_left - n
+                    self._preroll_left = left if left > 0 else 0  # 0: waited out (-1 would start it again)
+                    out.fill(0.0)
+                    return
+            self._primed = True
+            self._preroll_left = -1
 
         if avail < n:
             # Handle micro-underrun smoothly without violent unpriming:
@@ -418,7 +467,7 @@ class WaitFreeSpscRingBuffer:
             self._underrun_blocks += 1
             # Unprime after brief starvation (~10 blocks = ~53ms) so subsequent speech
             # starts with a healthy 2-chunk cushion without underrunning on GPU latency
-            if self._underrun_blocks > 10:
+            if self._underrun_blocks > self._unprime_after:
                 self._primed = False
             return
 
@@ -427,6 +476,17 @@ class WaitFreeSpscRingBuffer:
         # Clock-drift guard: prevent buildup of side-tone latency, but retain cushion so
         # the very next callback does not immediately underflow
         if avail > self._max_lag:
+            # Keep what would have come next, so the consumer can crossfade across the jump (see skipped): this read
+            # itself stays exact stream samples
+            k = n if n < self.SKIP_FADE else self.SKIP_FADE
+            old_idx = r_pos & self.mask
+            if old_idx + k <= self.capacity:
+                self._skip_tail[:k] = self._buf[old_idx : old_idx + k]
+            else:
+                first = self.capacity - old_idx
+                self._skip_tail[:first] = self._buf[old_idx:]
+                self._skip_tail[first:k] = self._buf[: k - first]
+            self.skipped = k
             # never closer to the writer than this read: a block larger than the cushion would otherwise run past the
             # write cursor into audio from a lap ago (avail >= n here, so the cursor still only moves forward)
             r_pos = w_pos - max(cushion, n)
@@ -480,6 +540,7 @@ class WaitFreeSpscRingBuffer:
         self._primed = False
         self._underrun_blocks = 0
         self._after_gap = False
+        self._preroll_left = -1
 
     def skip_to_latest(self, keep_samples: int) -> None:
         """Discards older unread samples so only the most recent keep_samples remain unread."""
@@ -1423,7 +1484,7 @@ class ONNXVoiceStreamer:
     supporting both Direct Waveform models and full RVC v2 Generative neural pipelines.
     Includes a 6-stage Bio-Acoustic Conditioning & Phase-Locked WSOLA Streaming Engine:
       1. 80 ms Causal Historical Context Window (zero added latency, eliminates HuBERT/HiFi-GAN edge truncation)
-      2. C1-Continuous Phase-Locked WSOLA Splice Alignment (eliminates 6.25 Hz SineGen phase-reset comb notches)
+      2. Phase-Locked WSOLA Splice Alignment, constant offset (eliminates 6.25 Hz SineGen phase-reset comb notches)
       3. Schmitt-Trigger Coarse Pitch Hysteresis + irregular micro-jitter & pitch-range expansion (no fixed-rate LFOs)
       4. Linear 100 Hz HuBERT Interpolation + Pre-HuBERT Vocal-Tract Pre-Conditioning
       5. Delay-Aligned Unvoiced Sibilant & Plosive High-Band Transient Bypass (fixes 16 kHz Nyquist lisp)
@@ -1442,8 +1503,17 @@ class ONNXVoiceStreamer:
     CHUNK_FRAMES_100HZ = 18
     TOTAL_FRAMES_100HZ = CTX_FRAMES_100HZ + CHUNK_FRAMES_100HZ  # 26 frames (fixed shape for DirectML/ORT)
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
-    MAX_WSOLA_LAG = 200      # +/- 4.17 ms search range @ 48kHz (covers half-period down to 120 Hz)
+    MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
     STALE_OUTPUT_S = 0.25    # a gap this long between callback feeds means queued output is from before a pause
+    RVC_SAMPLE_RATE = 48000  # the only engine rate the RVC pipeline's sizes (and its 3:1 decimation) are made for
+    # The output starts PREROLL_FACTOR x the slowest recent conversion + PREROLL_EXTRA_MS after the first hop is queued,
+    # within [PREROLL_MIN_MS, PREROLL_MAX_MS] (see _update_preroll). PREROLL_MAX_MS is the margin the old two-hop cushion
+    # always gave.
+    PREROLL_MIN_MS = 60.0
+    PREROLL_MAX_MS = 160.0
+    PREROLL_FACTOR = 1.3
+    PREROLL_EXTRA_MS = 15.0
+    PEAK_DECAY = 0.98        # per converted chunk: the slowest recent conversion forgets a spike over ~5 s of speech
 
     # f0 search range and YIN thresholds (see _extract_f0)
     F0_MIN_HZ = 50.0
@@ -1463,7 +1533,12 @@ class ONNXVoiceStreamer:
         self._hubert_dtype = np.float32
         self._rvc_inputs: List[Tuple[str, str, type, int]] = []  # (name, kind, dtype, noise channels)
         self._in_ring = WaitFreeSpscRingBuffer(capacity=131072, max_lag_samples=48000, target_cushion=self.CHUNK_SAMPLES)
-        self._out_ring = WaitFreeSpscRingBuffer(capacity=131072, max_lag_samples=48000, target_cushion=self.HOP_SAMPLES * 2)
+        # One hop of cushion, then the pre-roll (see _update_preroll). A hop that arrives late anyway sends the reader
+        # back to waiting for a fresh hop and pre-roll at once (unprime_after_blocks=0): resuming the moment the late hop
+        # landed left no margin at all, and the next slow conversion was another gap.
+        self._out_ring = WaitFreeSpscRingBuffer(
+            capacity=131072, max_lag_samples=48000, target_cushion=self.HOP_SAMPLES, unprime_after_blocks=0
+        )
         self._worker_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self.current_pitch_semitones: float = 0.0
@@ -1473,11 +1548,14 @@ class ONNXVoiceStreamer:
         self.error_count = 0
         self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
         self.loaded_path = ""  # the model file currently loaded ("" when none)
+        self.load_message = ""  # what the load of that model said ("RVC Loaded on ...")
         # After a pause the callback publishes where the new audio starts (then bumps the generation); the worker skips
         # the input written before it and drops any chunk it was converting from it
         self._resume_write_pos: int = 0
         self._feed_generation: int = 0
         self.convert_ms: float = 0.0  # how long the worker took for its last chunk (model + post-processing)
+        self._convert_peak_ms: float = 0.0  # the slowest recent conversion (decays; see _update_preroll)
+        self._update_preroll(0.0)
 
         # Precompute raised-cosine overlap-add crossfade envelopes
         self._fade_out = (np.cos(np.linspace(0.0, np.pi / 2.0, self.OVERLAP_SAMPLES, dtype=np.float32)) ** 2)
@@ -1487,7 +1565,6 @@ class ONNXVoiceStreamer:
         # Streaming context state (worker-thread owned)
         self._ctx_16k = np.zeros(self.CTX_SAMPLES_16K, dtype=np.float32)
         self._has_ctx = False
-        self._last_feat_frame: Optional[np.ndarray] = None
         self._rnd_cache: Optional[np.ndarray] = None
 
         # Bio-acoustic & prosody trackers
@@ -1520,15 +1597,9 @@ class ONNXVoiceStreamer:
         self._air_bp_sos = signal.butter(2, [air_low, air_high], btype="bandpass", output="sos").astype(np.float32)
         self._air_bp_zi = np.zeros((2, 2), dtype=np.float32)
 
-        # WSOLA lag-regularization curve and C1 cosine warp curve
-        lags = np.arange(-self.MAX_WSOLA_LAG, self.MAX_WSOLA_LAG + 1, dtype=np.float32)
+        # WSOLA lag regularisation (lags -MAX_WSOLA_LAG .. 0): of two equally good matches, the nearer one wins
+        lags = np.arange(-self.MAX_WSOLA_LAG, 1, dtype=np.float32)
         self._lag_penalty = (1.0 - 0.12 * ((lags / float(self.MAX_WSOLA_LAG)) ** 2)).astype(np.float32)
-        self._warp_base = np.arange(self.CHUNK_SAMPLES, dtype=np.float32)
-        interior_len = self.CHUNK_SAMPLES - self.OVERLAP_SAMPLES
-        self._warp_relax = np.ones(self.CHUNK_SAMPLES, dtype=np.float32)
-        self._warp_relax[self.OVERLAP_SAMPLES:] = 0.5 * (
-            1.0 + np.cos(np.linspace(0.0, np.pi, interior_len, dtype=np.float32))
-        )
 
     def set_pitch(self, semitones: float, formant_semitones: float = 0.0) -> None:
         self.current_pitch_semitones = float(semitones)
@@ -1537,7 +1608,6 @@ class ONNXVoiceStreamer:
     def _reset_stream_state(self) -> None:
         self._ctx_16k.fill(0.0)
         self._has_ctx = False
-        self._last_feat_frame = None
         self._rnd_cache = None
         self._speech_hangover = 0
         self._ou_jitter_state = 0.0
@@ -1654,8 +1724,12 @@ class ONNXVoiceStreamer:
 
     def _interpolate_feats_100hz(self, feats_50hz: np.ndarray) -> np.ndarray:
         """
-        Replaces staircase np.repeat(feats_50hz, 2, axis=1) with smooth linear 100 Hz upsampling
-        and cross-chunk latent trajectory continuity (compensating for missing FAISS .index).
+        Replaces staircase np.repeat(feats_50hz, 2, axis=1) with smooth linear 100 Hz upsampling.
+        Each chunk's features start 80 ms before it (the causal context), so consecutive chunks' features overlap and
+        need no stitching. (The first frame used to be blended 25% with the previous chunk's last frame for
+        "continuity", but that frame lies 80 ms after this one: 1280 samples at 16 kHz, (chunk end - 280) versus
+        (hop - context + 40). Every chunk's first frame carried a quarter of the sound from 80 ms later, which the
+        generator's attention spreads over the whole chunk.)
         """
         b, t50, c = feats_50hz.shape
         out = np.empty((b, t50 * 2, c), dtype=feats_50hz.dtype)
@@ -1665,18 +1739,13 @@ class ONNXVoiceStreamer:
         if t50 > 1:
             out[:, 1:-1:2, :] = 0.5 * (feats_50hz[:, :-1, :] + feats_50hz[:, 1:, :])
         out[:, -1, :] = feats_50hz[:, -1, :]
-
-        # Smooth first boundary frame with previous chunk's feature state if available
-        if self._last_feat_frame is not None and self._last_feat_frame.shape == (b, c):
-            out[:, 0, :] = 0.75 * out[:, 0, :] + 0.25 * self._last_feat_frame
-        self._last_feat_frame = feats_50hz[:, -1, :].copy()
         return out
 
     def _phase_locked_splice(self, synth_full: np.ndarray, prev_tail: Optional[np.ndarray]) -> np.ndarray:
         """
-        Extracts CHUNK_SAMPLES (8640) from context-padded synth_full (12480) using sub-period
-        cross-correlation WSOLA phase locking at index CTX_SAMPLES_48K (3840) and C1-continuous
-        raised-cosine lag relaxation so sample timing never drifts.
+        Extracts CHUNK_SAMPLES (8640) from context-padded synth_full (12480), starting at index CTX_SAMPLES_48K
+        (3840) or up to MAX_WSOLA_LAG samples before it, wherever its head best matches ``prev_tail`` (WSOLA phase
+        locking by cross-correlation). Read at one constant offset, so the pitch is exactly the model's.
         """
         total_chunk = self.CHUNK_SAMPLES
         idx0 = self.CTX_SAMPLES_48K
@@ -1696,53 +1765,42 @@ class ONNXVoiceStreamer:
         if tail_energy < 1e-6:
             return synth_full[idx0 : idx0 + total_chunk].copy()
 
-        max_lag = min(self.MAX_WSOLA_LAG, idx0, len(synth_full) - (idx0 + self.OVERLAP_SAMPLES))
+        max_lag = min(self.MAX_WSOLA_LAG, idx0)
         if max_lag < 16:
             return synth_full[idx0 : idx0 + total_chunk].copy()
 
-        # Search [-max_lag, +max_lag] around idx0 for peak glottal pulse phase alignment
+        # Search the starts idx0 - max_lag .. idx0 for the one whose first 20 ms best matches the previous chunk's
+        # tail (the crossfade then sums two copies of the voice in phase). The chunk is then read from there as it is,
+        # one constant offset: no resampling. Only starts at or before idx0 exist all the way to the chunk's end.
+        # (It used to search both ways and then relax the offset back to 0 across the chunk, a time warp: a 100-sample
+        # offset relaxed over 160 ms plays the middle of the chunk 2% fast or slow. Measured on a steady tone, the
+        # pitch bent by 35 cents on average and up to 85 within every chunk, a 6.25 Hz warble on every vowel.)
         ov = self.OVERLAP_SAMPLES
         search_start = idx0 - max_lag
-        search_len = ov + 2 * max_lag
+        search_len = ov + max_lag
         search_seg = synth_full[search_start : search_start + search_len]
 
-        nfft = 2048
+        nfft = 2048  # >= ov + max_lag: the circular correlation never wraps into the lags used
         spec_ref = np.fft.rfft(prev_tail, nfft)
         spec_cand = np.fft.rfft(search_seg, nfft)
-        corr = np.fft.irfft(np.conj(spec_ref) * spec_cand, nfft)[: 2 * max_lag + 1]
+        corr = np.fft.irfft(np.conj(spec_ref) * spec_cand, nfft)[: max_lag + 1]
 
         cand_sq = np.empty(search_len + 1, dtype=np.float64)
         cand_sq[0] = 0.0
         np.cumsum(search_seg.astype(np.float64) ** 2, out=cand_sq[1:])
-        seg_energies = cand_sq[ov : ov + 2 * max_lag + 1] - cand_sq[: 2 * max_lag + 1]
-        denom = np.sqrt( np.maximum(tail_energy * seg_energies, 1e-12) )
+        seg_energies = cand_sq[ov : ov + max_lag + 1] - cand_sq[: max_lag + 1]
+        denom = np.sqrt(np.maximum(tail_energy * seg_energies, 1e-12))
         norm_corr = (corr / denom).astype(np.float32)
 
-        center_slice = slice(self.MAX_WSOLA_LAG - max_lag, self.MAX_WSOLA_LAG + max_lag + 1)
-        penalized = norm_corr * self._lag_penalty[center_slice]
+        penalized = norm_corr * self._lag_penalty[self.MAX_WSOLA_LAG - max_lag :]
         best_k = int(np.argmax(penalized))
-        best_r = float(norm_corr[best_k])
-        tau = float(best_k - max_lag)
+        tau = best_k - max_lag  # <= 0: the chunk is read up to max_lag samples early
 
-        # Parabolic sub-sample peak refinement
-        if 0 < best_k < len(penalized) - 1:
-            l_v, m_v, r_v = float(penalized[best_k - 1]), float(penalized[best_k]), float(penalized[best_k + 1])
-            d_v = l_v - 2.0 * m_v + r_v
-            if abs(d_v) > 1e-9:
-                tau += float(np.clip(0.5 * (l_v - r_v) / d_v, -0.5, 0.5))
-
-        # Only warp when periodic glottal correlation is strong (voiced speech)
-        if best_r < 0.30 or abs(tau) < 0.5:
+        # Only shift when periodic glottal correlation is strong (voiced speech)
+        if float(norm_corr[best_k]) < 0.30 or tau == 0:
             return synth_full[idx0 : idx0 + total_chunk].copy()
-
-        # Construct C1-continuous sampling positions: locked at +tau across overlap, relaxing to 0 at end
-        read_pos = idx0 + self._warp_base + tau * self._warp_relax
-        np.clip(read_pos, 0.0, float(len(synth_full) - 2), out=read_pos)
-        idx_floor = read_pos.astype(np.intp)
-        frac = (read_pos - idx_floor).astype(np.float32)
-        y0 = synth_full[idx_floor]
-        y1 = synth_full[idx_floor + 1]
-        return (y0 + frac * (y1 - y0)).astype(np.float32)
+        start = idx0 + tau
+        return synth_full[start : start + total_chunk].copy()
 
     def _apply_bio_acoustics(
         self, synth: np.ndarray, raw_chunk: np.ndarray, pitch_18: np.ndarray, chunk_rms: float
@@ -1826,7 +1884,11 @@ class ONNXVoiceStreamer:
             target_gain = float(min(1.0, max(0.0, chunk_rms / ref_rms) ** 1.35))
         else:
             target_gain = float(min(1.22, 1.0 + 0.18 * np.tanh((chunk_rms - ref_rms) / 0.08)))
-        gain_ramp = np.linspace(self._prev_env_gain, target_gain, n, dtype=np.float32)
+        # After a silent chunk (gain 0) the speech starts at its own gain: the chunk's head already fades in over the
+        # 20 ms overlap. Ramping up from 0 across the whole 180 ms chunk as well put the first syllable after every
+        # pause at a fraction of its level (a word starting with the chunk: under a quarter for its first 40 ms).
+        start_gain = self._prev_env_gain if self._prev_env_gain > 0.0 else target_gain
+        gain_ramp = np.linspace(start_gain, target_gain, n, dtype=np.float32)
         self._prev_env_gain = target_gain
         synth *= gain_ramp
 
@@ -1857,6 +1919,9 @@ class ONNXVoiceStreamer:
                 self._reset_stream_state()
 
             avail = self._in_ring.available_read()
+            if avail < 0:
+                self._in_ring.discard_unread()  # cursors raced a reset (see read_into): start from the newest input
+                continue
             if avail < total_chunk:
                 stop.wait(0.005)
                 continue
@@ -1929,6 +1994,7 @@ class ONNXVoiceStreamer:
                 # Apply post-vocoder bio-acoustics (sibilant/plosive bypass, glottal chink air, spectral tilt)
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
                 self.convert_ms = (time.perf_counter() - t_convert) * 1000.0
+                self._update_preroll(self.convert_ms)
                 if self._feed_generation != seen_generation:
                     continue  # this chunk is from before a pause that ended while it was converted: drop it
                 if stop.is_set():
@@ -1948,13 +2014,7 @@ class ONNXVoiceStreamer:
                     continue
 
                 if len(synth) == total_chunk:
-                    if prev_tail is not None and len(prev_tail) == overlap:
-                        blended_head = prev_tail * self._fade_out + synth[:overlap] * self._fade_in
-                        ready = np.concatenate([blended_head, synth[overlap:hop]])
-                    else:
-                        head = synth[:overlap] * self._fade_in
-                        ready = np.concatenate([head, synth[overlap:hop]])
-
+                    ready = np.concatenate([self._join_head(prev_tail, synth[:overlap]), synth[overlap:hop]])
                     prev_tail = synth[hop:total_chunk].copy()
                     self._out_ring.write(ready)
             except Exception as exc:
@@ -1963,6 +2023,40 @@ class ONNXVoiceStreamer:
                 prev_tail = None
                 self.error_count += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
+
+    def _update_preroll(self, convert_ms: float) -> None:
+        """Sizes the output's start margin from how long conversions take. The worker writes one hop each time a chunk
+        is converted, and the callback reads steadily from the moment it starts: every later hop must be converted by
+        the time the reader reaches it, so the margin after the first hop must cover the slowest conversion (the first
+        hop is usually a pause, written at once without the model). The output used to wait for two hops instead, a
+        fixed 160 ms margin: 340 ms of delay plus the conversion even when the model takes 20 ms on a GPU. A margin
+        that turns out short costs one gap, after which the reader runs that much later and the margin holds."""
+        self._convert_peak_ms = max(float(convert_ms), self._convert_peak_ms * self.PEAK_DECAY)
+        margin = self.PREROLL_FACTOR * self._convert_peak_ms + self.PREROLL_EXTRA_MS
+        margin = min(max(margin, self.PREROLL_MIN_MS), self.PREROLL_MAX_MS)
+        self._out_ring.preroll = int(margin * self.sr / 1000.0)
+
+    def _join_head(self, prev_tail: Optional[np.ndarray], head: np.ndarray) -> np.ndarray:
+        """The chunk's first 20 ms crossfaded with the previous chunk's last 20 ms (or faded in when there is none).
+        The raised-cosine gains sum to 1, which keeps the level when the two are in phase (voiced speech after the
+        splice). Two unrelated signals (breath, an "s", the generator's noise) summed that way dip by 3 dB mid-fade, a
+        flutter 6 times a second on every fricative; the gains are scaled for the two pieces' correlation instead
+        (as in the pitch shifter's splices), so the expected level stays constant."""
+        if prev_tail is None or len(prev_tail) != len(head):
+            return head * self._fade_in
+        e_tail = float(np.dot(prev_tail, prev_tail))
+        e_head = float(np.dot(head, head))
+        if min(e_tail, e_head) < 1e-6:  # one side (nearly) silent: no level to keep, a plain fade
+            r = 1.0
+        else:
+            r = float(np.dot(prev_tail, head)) / math.sqrt(e_tail * e_head)
+        g_out, g_in = self._fade_out, self._fade_in
+        if r >= 0.9:
+            return prev_tail * g_out + head * g_in
+        # (r is measured on exactly the two pieces summed here; floored at 0, so opposite-phase pieces are not boosted
+        # beyond what unrelated ones get, 3 dB mid-fade at most)
+        norm = np.sqrt(g_out * g_out + g_in * g_in + (2.0 * max(r, 0.0)) * g_out * g_in)
+        return (prev_tail * g_out + head * g_in) / norm
 
     def _convert(
         self,
@@ -2161,6 +2255,16 @@ class ONNXVoiceStreamer:
                 if problem:
                     self.unload()
                     return False, problem
+                if self.sr != self.RVC_SAMPLE_RATE:
+                    # Every size in the RVC pipeline is a count of 48 kHz samples and its input is decimated 3:1 to
+                    # HuBERT's 16 kHz. At another rate (only a hand-edited profile sets one) HuBERT and the pitch tracker
+                    # heard the voice time-stretched (8% at 44.1 kHz) and the AI voice came out at the wrong pitch and
+                    # speed, with nothing saying why. Refused with the reason instead.
+                    self.unload()
+                    return False, (
+                        f"The AI voice needs the audio engine at 48 kHz, and it is set to {self.sr} Hz. "
+                        "Set \"sample_rate\" back to 48000 in the profile."
+                    )
                 # Look for HuBERT ContentVec feature extractor in models/ or model directory
                 model_dir = os.path.dirname(os.path.abspath(model_path))
                 appdata_models = os.path.join(os.environ.get("APPDATA", ""), "V-COMMS", "models")
@@ -2196,44 +2300,94 @@ class ONNXVoiceStreamer:
                 # shape before the first word, and a model that cannot run is reported now instead of going quiet.
                 try:
                     self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
+                    # and once more, timed (the first run includes compiling the kernels): it sizes the output margin
+                    t_test = time.perf_counter()
+                    self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
+                    self._convert_peak_ms = 0.0
+                    self._update_preroll((time.perf_counter() - t_test) * 1000.0)
                 except Exception as exc:
                     self.unload()
                     return False, f"The voice model could not run a test chunk ({type(exc).__name__}: {exc})."
 
                 self._reset_stream_state()
-                self.active = True
+                # The rings are reset (by _start_worker) before the callback is let in. Reset while it ran, a read in
+                # progress stored its old cursor back over the reset one: the output ring then looked emptier than
+                # empty, and the AI voice stayed silent for as long as the stream had run before the switch.
                 self._start_worker()
+                self.active = True
                 self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
-                return True, f"RVC Loaded on {prov_str}"
+                self.load_message = f"RVC Loaded on {prov_str}"
+                return True, self.load_message
             else:
                 self.is_rvc = False
                 self.input_name = inputs[0].name
+                problem = self._check_direct_model()
+                if problem:
+                    self.unload()
+                    return False, problem
                 self.active = True
                 self.loaded_path = model_path
                 prov_str = self._format_provider(self.session.get_providers()[0])
-                return True, f"Direct Model Loaded on {prov_str}"
+                self.load_message = f"Direct Model Loaded on {prov_str}"
+                return True, self.load_message
         except Exception as exc:
             # e.g. HuBERT fails to open after the generator did: leave nothing half loaded (is_rvc set, a session
             # held, the old worker's rings) that a status read or the next load would trip over
             self.unload()
             return False, str(exc)
 
+    def _check_direct_model(self) -> Optional[str]:
+        """A model that is not RVC runs in the callback, on the newest 4096 samples. One silent window goes through it
+        the same way before it is accepted: any ONNX file with one or two inputs (HuBERT itself, picked by mistake as
+        the voice) loaded as "Direct Model Loaded", then failed on every block, and the AI voice stayed silent with
+        the success message on screen; a model that returns something other than one waveform (features) would
+        have played numbers as sound. Returns why it cannot be used, or None."""
+        window = np.zeros((1, self.mirror_buf.W), dtype=np.float32)
+        try:
+            out = np.asarray(self.session.run(None, {self.input_name: window})[0])
+        except Exception as exc:
+            return (
+                "This is not a voice model V-COMMS can run: a test block through it failed "
+                f"({type(exc).__name__}: {exc}). Pick an RVC voice model (.onnx)."
+            )
+        if (
+            not np.issubdtype(out.dtype, np.floating)
+            or out.size < MAX_BLOCK_SIZE
+            or out.size != out.shape[-1]
+            or not np.isfinite(out).all()
+        ):
+            return (
+                f"This is not a voice model V-COMMS can run: it returns {out.dtype} {tuple(out.shape)}, not one "
+                "waveform. Pick an RVC voice model (.onnx)."
+            )
+        return None
+
     def delay_ms(self) -> float:
-        """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms) and the
-        output starts once two hops (320 ms) are queued, so the first sample of each hop comes out (HOP + CHUNK) /
-        rate later (340 ms at 48 kHz, measured 341 ms with an instant model), plus the conversion itself. 0 when no
-        RVC model runs (a direct model converts inside the callback)."""
+        """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms), and the
+        output starts the pre-roll after the first hop is queued, so the first sample of each hop comes out
+        (CHUNK + pre-roll) / rate later (240 ms at 48 kHz with a fast model: 60 ms of pre-roll), plus the conversion
+        itself. 0 when no RVC model runs (a direct model converts inside the callback)."""
         if not (self.active and self.is_rvc):
             return 0.0
-        return (self.HOP_SAMPLES + self.CHUNK_SAMPLES) * 1000.0 / self.sr + self.convert_ms
+        return (self.CHUNK_SAMPLES + self._out_ring.preroll) * 1000.0 / self.sr + self.convert_ms
+
+    def restart_stream(self) -> str:
+        """The loaded model goes on in a new audio stream (the engine restarted): the rings and the stream state start
+        fresh and the worker is restarted, as after a load, without loading anything. Only while no callback feeds
+        this streamer. Returns what the load of the model said."""
+        if self.active and self.is_rvc:
+            self._start_worker()
+        return self.load_message
 
     def unload(self) -> None:
         """Forgets the model (and frees its memory). Stops the background worker thread."""
         self.active = False
         self.convert_ms = 0.0
+        self._convert_peak_ms = 0.0
         self._stop_worker()
         self.loaded_path = ""
+        self.load_message = ""
         self.session = None
         self.hubert_session = None
         self.is_rvc = False
@@ -2461,6 +2615,9 @@ class RealTimeDSPChain:
         self._ai_eq_old_2d = np.zeros((1, MAX_BLOCK_SIZE), dtype=np.float32)
         self._ai_eq_applied: Optional[np.ndarray] = None  # the EQ design formant_zi belongs to (None: EQ off)
         self._ai_eq_live = False  # the AI voice (and so its EQ history) ran since it was last left
+        # Another AI model loaded while the AI voice plays: set by the thread that loaded it, taken by the callback at
+        # the end of a block of the current model, which fades out over that block (see switch_ai_streamer)
+        self._next_streamer: Optional["ONNXVoiceStreamer"] = None
 
         nyq = 0.5 * sample_rate
         sib_cut = min(0.90, max(0.05, 4200.0 / nyq))
@@ -2660,6 +2817,12 @@ class RealTimeDSPChain:
         np.multiply(x, ramp, out=x)
         np.add(x, old, out=x)
 
+    def switch_ai_streamer(self, streamer: "ONNXVoiceStreamer") -> None:
+        """Hands the callback a loaded AI model to switch to. Its next AI block is the current model's last, faded out
+        to silence, and the new model (which starts from silence, fading its first chunk in) takes over from the block
+        after: swapped from another thread, the voice was cut off mid-waveform, a click. Any thread."""
+        self._next_streamer = streamer
+
     def _leave_ai_eq(self) -> None:
         """The AI voice stopped (preset path, or its model went away): it comes back from silence (the path fades in),
         so its EQ starts again from rest, not from the state and history of minutes ago. Once per exit."""
@@ -2761,9 +2924,26 @@ class RealTimeDSPChain:
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
             self._prev_restore = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
             self.duck_zi.fill(0.0)
-            if self.onnx_streamer.active:
+            nxt = self._next_streamer
+            if nxt is not None:
+                # another model is ready: this block is the current one's last, faded out to silence ((n-1)/n .. 0,
+                # before the EQ, so the EQ's own tail carries on smoothly), and the new one takes over from the next
+                if self.onnx_streamer.active:
+                    self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
+                    self.onnx_streamer.process_into(x)
+                    np.multiply(self._ramp_steps[:n], -1.0 / n, out=scratch_a)
+                    np.add(scratch_a, 1.0, out=scratch_a)
+                    np.multiply(x, scratch_a, out=x)
+                else:
+                    x.fill(0.0)
+                self.onnx_streamer = nxt
+                self._next_streamer = None
+            elif self.onnx_streamer.active:
                 self.onnx_streamer.set_pitch(p.pitch_semitones, p.formant_semitones)
                 self.onnx_streamer.process_into(x)
+            else:
+                x.fill(0.0)  # no model running: silence, never the raw voice
+            if self.onnx_streamer.active:
                 self._ai_eq_hist_pos = self._history_append(self._ai_eq_hist, self._ai_eq_hist_pos, x)
                 self._ai_eq_live = True
                 eq = snap.formant_sos if snap.has_formant else None
@@ -2957,6 +3137,15 @@ class AudioEngineManager:
     """
 
     MIC_LAYOUT_SWITCH_BLOCKS = 8  # ~43 ms at 256 samples: a stereo mic's channel choice changes only when it holds
+    # Hear Myself's ring jumps to the newest audio once more than this is queued (clock drift between the two devices);
+    # never less than three blocks, or two unsynced streams one block apart (normal jitter) would trip it
+    MONITOR_MAX_LAG = 1536
+    # equal-power fades for the drift guard's jump, one pair per length (made once: nothing is allocated in the callback)
+    _SKIP_FADE_IN = tuple(
+        np.sin(0.5 * np.pi * np.arange(1, k + 1, dtype=np.float64) / (k + 1)).astype(np.float32)
+        for k in range(WaitFreeSpscRingBuffer.SKIP_FADE + 1)
+    )
+    _SKIP_FADE_OUT = tuple(np.ascontiguousarray(r[::-1]) for r in _SKIP_FADE_IN)
 
     def __init__(self, config: AppConfig, on_status: Optional[Callable[[str], None]] = None):
         self.config = config
@@ -2964,7 +3153,9 @@ class AudioEngineManager:
         self.status_text = "STOPPED"
         self.last_error = ""
         self.dsp = RealTimeDSPChain(config.sample_rate)
-        self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=1536)
+        self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=self.MONITOR_MAX_LAG)
+        self._stream_block_size: int = int(config.block_size)  # the block size the running streams were opened with
+        self._stream_rate: int = int(config.sample_rate)  # and their sample rate
 
         self.primary_stream = None
         self.monitor_stream = None
@@ -2982,6 +3173,7 @@ class AudioEngineManager:
         self.callback_errors: int = 0         # blocks the DSP chain raised on (sent as silence instead of ending the stream)
         self.last_callback_error: str = ""    # the first of them since the engine started
         self._last_cb_t0: float = 0.0
+        self._last_mon_t0: float = 0.0  # when the Hear Myself callback last ran (0: not since the stream opened)
         self.stall_threshold_s: float = 0.040   # re-derived from the stream's own output buffer when it starts
         # totals since the engine was last started (for problem reports); three plain numbers, written by the callback
         self._dsp_blocks: int = 0
@@ -2999,23 +3191,41 @@ class AudioEngineManager:
         self._monitor_ramp = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # the monitor callback's own (another thread)
         self._monitor_volume_applied: float = float(config.monitor_volume)  # the Hear Myself volume the last block had
         self._scratch_monitor = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # a block written at a ramped volume
+        self._skip_mix = np.zeros(WaitFreeSpscRingBuffer.SKIP_FADE, dtype=np.float32)  # the monitor callback's own
         self._scratch_out = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._silence = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # what the effects hear while muted (never written)
         self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
         self._mic_layout_votes: int = 0  # consecutive blocks that asked for another layout
+        self._fx_delay_avg: float = 0.0  # the pitch shifter's delay as the telemetry reports it (see read_telemetry)
 
     def _set_status(self, text: str) -> None:
         self.status_text = text
         if self.on_status is not None:
             self.on_status(text)
 
+    def _pitch_shift_delay_ms(self) -> float:
+        """How far behind the mic the pitch shifter's voice runs, averaged (0 when no shift goes out). Its read head
+        sweeps between the splice bounds (5-30 ms), so each read is smoothed into the last: the Live page refreshes
+        only a few times a second. Only the thread that reads the telemetry calls this."""
+        cfg = self.config
+        shifter = self.dsp.human_shifter if self.dsp else None
+        now = 0.0
+        if self.is_running and shifter is not None and shifter._engaged and not (cfg.enable_onnx or cfg.bypass_effects):
+            now = shifter.delay_a * 1000.0 / shifter.sr
+        avg = self._fx_delay_avg
+        avg = now if (now == 0.0 or avg == 0.0) else avg + 0.1 * (now - avg)
+        self._fx_delay_avg = avg
+        return avg
+
     def read_telemetry(self) -> Dict[str, float]:
         """Plain-value snapshot of what the audio callback last published. Safe to call from any thread."""
         peak, self.peak_dsp_ms = self.peak_dsp_ms, 0.0
         streamer = self.dsp.onnx_streamer if self.dsp else None
         return {
-            # the AI voice's own buffering, when it is the voice going out (it adds ~0.35 s or more to the round trip)
+            # the AI voice's own buffering, when it is the voice going out (it adds ~0.25 s or more to the round trip)
             "ai_delay_ms": streamer.delay_ms() if streamer is not None and self.config.enable_onnx else 0.0,
+            # a pitched preset's own delay (15-20 ms on average: as much again as the buffers, which the readout left out)
+            "fx_delay_ms": self._pitch_shift_delay_ms(),
             "in_db": self.latest_in_db,
             "out_db": self.latest_out_db,
             "dsp_ms": self.latest_dsp_ms,
@@ -3025,10 +3235,23 @@ class AudioEngineManager:
             "callback_errors": self.callback_errors,
         }
 
+    @property
+    def stream_rate(self) -> int:
+        """The sample rate the running streams were opened with (a profile's new rate only applies at the next start)."""
+        return self._stream_rate
+
     def callback_silence_s(self) -> float:
         """Seconds since the main stream's callback last ran (0 while stopped, and before its first call)."""
         last = self._last_cb_t0
         if not self.is_running or not last:
+            return 0.0
+        return time.perf_counter() - last
+
+    def monitor_silence_s(self) -> float:
+        """Seconds since the Hear Myself stream's callback last ran (0 without a monitor stream, and before its first
+        call)."""
+        last = self._last_mon_t0
+        if self.monitor_stream is None or not last:
             return 0.0
         return time.perf_counter() - last
 
@@ -3280,9 +3503,22 @@ class AudioEngineManager:
             self._dsp_worst_ms = dsp_ms
 
     def _monitor_callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
+        self._last_mon_t0 = time.perf_counter()
         ring = self.monitor_ring
         heard = outdata[:, 0] if outdata.ndim > 1 else outdata
         ring.read_into(heard)
+        k = ring.skipped
+        if k:
+            # The headphones' clock ran slower than the mic's and the ring jumped ~20 ms ahead to keep the delay down:
+            # mid-waveform, a click in the player's ears every few minutes of drift. Crossfade (equal power: the two
+            # sides are unrelated points of the voice) from what would have come next into where the read landed.
+            ring.skipped = 0
+            head = heard[:k]
+            fade_in, fade_out = self._SKIP_FADE_IN[k], self._SKIP_FADE_OUT[k]
+            np.multiply(head, fade_in, out=head)
+            tail = self._skip_mix[:k]
+            np.multiply(ring._skip_tail[:k], fade_out, out=tail)
+            np.add(head, tail, out=head)
         # Hear Myself fades in and out over one block instead of cutting in or out mid-word: switched on or off, the
         # first block after the monitor opens, and the voice coming back after the ring ran dry (a block the ring could
         # not fill counts as silence, so the voice is faded out under it and faded in again when it returns)
@@ -3307,15 +3543,24 @@ class AudioEngineManager:
             self._set_status("ERROR: sounddevice library not installed.")
             return False
 
-        self.stop_engine()
+        # The AI voice's model, when the one loaded is the one the AI voice uses, is kept for the new streams: loading it
+        # again held every device switch with the AI voice on (and the first start after switching it on while
+        # stopped, which had just loaded it) for seconds of silence: HuBERT alone is ~360 MB, plus two test chunks.
+        kept_ai = self._loaded_ai_to_keep()
+        self.stop_engine(keep_ai_model=kept_ai is not None)
         self._current_out_idx = out_idx
+        self._stream_block_size = int(self.config.block_size)
+        self._stream_rate = int(self.config.sample_rate)
         try:
             self.dsp = RealTimeDSPChain(self.config.sample_rate)
             self.dsp.update_parameters(self.config.current_params)
             # The AI model (and HuBERT, ~360 MB) is only loaded when the AI voice is on; switching it on later loads it
             # then (EngineBridge.set_flag). Loading it on every start costs seconds and memory for a voice not in use.
             self.onnx_message = ""
-            if self.config.enable_onnx and self.config.onnx_model_path:
+            if kept_ai is not None:
+                self.dsp.onnx_streamer = kept_ai
+                self.onnx_message = kept_ai.restart_stream()
+            elif self.config.enable_onnx and self.config.onnx_model_path:
                 _ok, self.onnx_message = self.dsp.onnx_streamer.load_model(self.config.onnx_model_path)
 
             in_info = sd.query_devices(in_idx)
@@ -3332,6 +3577,7 @@ class AudioEngineManager:
             # same buffer as "low"): more headroom against a busy PC for a few tens of ms more delay.
             latency = STABILITY_LATENCY_S if self.config.stability_buffer else "low"
             hand_over_gil_quickly()  # before the first callback: it must never wait out another thread's 5 ms slice
+            settle_garbage_collector()  # while no stream runs: a collection later can no longer stall a block
             self.xruns = 0
             self.stalls = 0
             self.callback_errors = 0
@@ -3390,11 +3636,21 @@ class AudioEngineManager:
             latency = STABILITY_LATENCY_S if self.config.stability_buffer else "low"
             mon_info = sd.query_devices(mon_idx)
             mon_ch = min(2, max(1, mon_info["max_output_channels"]))
+            # With the 1024 or 2048 buffer a profile may set, 1536 samples is less than two blocks: every time the
+            # headphone stream fell one block behind the main one, a whole block of the voice was thrown away (a
+            # 21-43 ms hole, and a click, several times a second)
+            self.monitor_ring._max_lag = max(self.MONITOR_MAX_LAG, 3 * self._stream_block_size)
             self.monitor_ring.reset()
             self._monitor_gain = 0.0  # the new stream fades in (no monitor callback runs here: the old stream is closed)
+            self._last_mon_t0 = 0.0
+            # The main stream's own block size and rate, not the settings': a buffer size picked on the Devices page (or
+            # a profile loaded) while the engine runs applies at the next start, and Hear Myself switched on meanwhile
+            # opened the headphones with it. Fed 256 samples at a time while reading 2048, the headphone ring (which
+            # keeps at most 1536 queued) ran dry on every read: Hear Myself came out chopped to pieces. Another rate
+            # played the voice at the wrong pitch and speed, and drifted.
             self.monitor_stream = sd.OutputStream(
-                samplerate=self.config.sample_rate,
-                blocksize=self.config.block_size,
+                samplerate=self._stream_rate,
+                blocksize=self._stream_block_size,
                 device=mon_idx,
                 channels=mon_ch,
                 dtype="float32",
@@ -3419,7 +3675,48 @@ class AudioEngineManager:
         self.monitor_ring.reset()
         self._monitor_gain = 0.0
 
-    def stop_engine(self) -> None:
+    AI_SWITCH_WAIT_S = 0.25  # how long a model switch waits for the callback to take the new model over
+
+    def load_ai_model(self, model_path: str) -> Tuple[bool, str]:
+        """Loads ``model_path`` as the AI voice's model. While the AI voice is playing, the new model loads beside the
+        current one, which keeps playing, and takes over once it is ready; if it fails to load the current one simply
+        goes on. Loading in place cut the voice to silence for the whole load (seconds: HuBERT alone is ~360 MB), and a
+        model that then failed left the player with no AI voice at all. Otherwise (stopped, or the AI voice off)
+        nothing is playing it, and the model loads in place."""
+        old = self.dsp.onnx_streamer
+        if not (self.is_running and self.config.enable_onnx and old.active):
+            return old.load_model(model_path)
+        new = ONNXVoiceStreamer(old.sr)
+        ok, message = new.load_model(model_path)
+        if not ok:
+            return False, message
+        new.set_pitch(old.current_pitch_semitones, old.current_formant_semitones)
+        dsp = self.dsp
+        dsp.switch_ai_streamer(new)  # the callback fades the current voice out over its next block, then switches
+        deadline = time.perf_counter() + self.AI_SWITCH_WAIT_S
+        while dsp._next_streamer is not None and time.perf_counter() < deadline:
+            time.sleep(0.002)
+        if dsp._next_streamer is not None:  # no AI block ran meanwhile (the device stalled, the AI voice went off)
+            dsp.onnx_streamer = new
+            dsp._next_streamer = None
+        old.unload()
+        return True, message
+
+    def _loaded_ai_to_keep(self) -> Optional["ONNXVoiceStreamer"]:
+        """The loaded AI model, when a restart would load that same one again (AI voice on, same file, same rate)."""
+        cfg = self.config
+        streamer = self.dsp.onnx_streamer if self.dsp else None
+        if (
+            streamer is not None
+            and streamer.active
+            and cfg.enable_onnx
+            and streamer.loaded_path == cfg.onnx_model_path
+            and streamer.sr == cfg.sample_rate
+        ):
+            return streamer
+        return None
+
+    def stop_engine(self, keep_ai_model: bool = False) -> None:
         self.is_running = False
         self.stop_monitor()
         if self.primary_stream is not None:
@@ -3429,7 +3726,7 @@ class AudioEngineManager:
             except Exception:
                 pass
             self.primary_stream = None
-        if self.dsp and self.dsp.onnx_streamer:
+        if self.dsp and self.dsp.onnx_streamer and not keep_ai_model:
             self.dsp.onnx_streamer.unload()
         self.latest_in_db = -80.0
         self.latest_out_db = -80.0
@@ -3864,7 +4161,15 @@ PROFILE_LIMITS: Dict[str, Tuple[float, float]] = {
 
 
 def _is_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value and abs(value) != float("inf")
+    """A finite int or float that a float can hold. JSON integers have no size limit: a hand-edited profile with a
+    400-digit number used to raise OverflowError at the first float() of it, out of load_profile_into, and the app
+    never finished starting (the profile is loaded at every start) until the file was deleted."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an int too large for a float
+        return False
 
 
 def _profile_value(name: str, current, value):

@@ -354,8 +354,11 @@ class LiveView(PageBase):
             self._stats_at = now
             self.dspStat.set(f"{data['dsp_ms']:.2f} ms", f"slowest {data['peak_dsp_ms']:.2f} ms")
             detail = f"two buffers + DSP + {data['driver_ms']:.0f} ms driver"
+            fx_ms = data.get("fx_delay_ms", 0.0)
+            if fx_ms >= 0.5:  # a pitched preset's shifter runs 15-20 ms behind: as much again as the buffers
+                detail += f" + {fx_ms:.0f} ms pitch shift"
             ai_ms = data.get("ai_delay_ms", 0.0)
-            if ai_ms > 0.0:  # the AI voice buffers ~0.35 s on top: say so instead of showing a preset's ~17 ms
+            if ai_ms > 0.0:  # the AI voice buffers ~0.25 s on top: say so instead of showing a preset's ~17 ms
                 detail += f" + {ai_ms:.0f} ms AI voice"
             self.roundtripStat.set(f"~{data['roundtrip_ms']:.0f} ms" if ai_ms > 0.0 else f"~{data['roundtrip_ms']:.1f} ms", detail)
             load = data["load"]
