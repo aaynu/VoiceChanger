@@ -383,6 +383,34 @@ def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home
         b.close()
 
 
+@pytest.mark.parametrize("role, picked, start", [("input", 5, 0), ("output", 4, 2)])
+def test_a_device_that_does_not_open_leaves_the_old_one_running(bridge, fake_sd, role, picked, start):
+    """Picking a device another program holds while the engine runs: the engine stayed stopped, and the game heard
+    nothing until the player had picked the old one again and pressed Start."""
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    fake_sd.busy = {picked}
+    bridge.call("select_device", role, picked)
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Couldn't switch audio device")
+    now, tried = bridge.obj._label_for(role), fake_sd.devices[picked]["name"]
+    assert note["text"].startswith(f"{tried}: ") and "-9985" in note["text"]
+    assert note["text"].endswith(f"V-COMMS goes on with {fake_sd.devices[start]['name']}.")
+    engine = bridge.obj.engine
+    assert engine.is_running and engine.primary_stream.started
+    assert engine.primary_stream.kwargs["device"][0 if role == "input" else 1] == start
+    assert bridge.wait("devices_changed", count=2)["selected"][role] == start  # the box goes back too
+    assert getattr(bridge.obj.config, f"{role}_device_name") == now  # and the next launch
+    assert bridge.obj._settings.value(f"devices/{role}") == now
+    assert bridge.last("engine_state_changed")["state"] == "running"
+
+    fake_sd.busy = {picked, start}  # not even the old one opens any more
+    bridge.call("select_device", role, picked)
+    note = bridge.wait("notify", count=2, where=lambda n: n["title"] == "Couldn't switch audio device")
+    assert "goes on" not in note["text"]
+    pump(timeout=0.05)
+    assert not engine.is_running and bridge.last("engine_state_changed")["state"] == "error"
+
+
 def test_streams_that_open_and_never_deliver_sound_are_opened_again(isolated_home, fake_sd, qapp, watched_by_hand,
                                                                     monkeypatch):
     """A Bluetooth headset between two devices, a driver that was just updated: the streams open without an error and

@@ -37,6 +37,9 @@ class FakeStream:
     def __init__(self, sd: "FakeSoundDevice", kind: str, **kwargs):
         if sd.fail_open:
             raise RuntimeError(sd.fail_open)
+        device = kwargs["device"]
+        if sd.busy & set(device if isinstance(device, tuple) else (device,)):
+            raise RuntimeError("Error opening Stream: Device unavailable [PaErrorCode -9985]")
         self.sd, self.kind, self.kwargs = sd, kind, kwargs
         self.callback: Callable = kwargs["callback"]
         self.started = self.closed = False
@@ -75,6 +78,7 @@ class FakeSoundDevice:
         self.hostapis = [dict(h) for h in HOSTAPIS]
         self.streams: List[FakeStream] = []
         self.fail_open = ""
+        self.busy = set()  # ids of the devices another program holds: opening one of them fails
         self.rec_result: Optional[np.ndarray] = None
         self.playrec_fn: Optional[Callable[[np.ndarray], np.ndarray]] = None
         self.initialized = True

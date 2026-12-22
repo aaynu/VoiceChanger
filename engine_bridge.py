@@ -136,6 +136,11 @@ def _split_preset_name(name: str):
     return (m.group(1), m.group(2)) if m else (name, "")
 
 
+def _short_device_name(label: str) -> str:
+    """'Microphone (USB) [Windows WASAPI]' -> 'Microphone (USB)'."""
+    return re.sub(r"\s*\[[^\]]*\]$", "", label)
+
+
 def _summary(p: eng.VoiceParameters) -> str:
     """The few settings that make a custom preset sound the way it does, for its tile."""
     bits = []
@@ -358,7 +363,7 @@ class EngineBridge(QObject):
         if missing:
             applog.get_logger().info("Waiting for %s to start the audio engine", " and ".join(missing))
             self._wait_for_devices()
-            name = re.sub(r"\s*\[[^\]]*\]$", "", missing[0])
+            name = _short_device_name(missing[0])
             self._notify("warning", "Waiting for your audio device",
                          f"{name} isn't connected yet. V-COMMS starts the audio engine as soon as it is.")
             return
@@ -702,6 +707,7 @@ class EngineBridge(QObject):
         devices = self._inputs if role == "input" else self._outputs
         if role not in DEVICE_ROLES or all(i != device_index for i, _ in devices):
             return
+        before = self._selected[role]
         self._selected[role] = device_index
         setattr(self.config, f"{role}_device_name", self._label_for(role))
         self._remember(f"{role}_device_name")
@@ -724,12 +730,30 @@ class EngineBridge(QObject):
                     # (the Live page kept the old size and delay), and check Hear Myself like Start does (moving the
                     # cable onto the headphones closes the headphone stream)
                     self._running_block_size = self.config.block_size
-                    self.engine_state_changed.emit(self._engine_payload())
                     if not ok:
-                        self._notify("error", "Couldn't switch audio device", self.engine.last_error or self.engine.status_text)
-                    else:
+                        ok = self._back_to_working_device(role, before)
+                    self.engine_state_changed.emit(self._engine_payload())
+                    if ok:
                         self._check_monitor()
                         self._check_ai_model()
+
+    def _back_to_working_device(self, role: str, before: Optional[int]) -> bool:
+        """The device just picked does not open (another app holds it on its own, a dock without a screen's speakers): the
+        engine goes on with the one that worked a moment ago. It stayed stopped, mid-match perhaps, until the player had
+        picked the old device again and pressed Start."""
+        error = self.engine.last_error or self.engine.status_text
+        tried = _short_device_name(self._label_for(role))
+        applog.get_logger().warning("Switching the %s to %s failed: %s", role, tried, error)
+        ok = False
+        if before is not None and before != self._selected[role]:
+            self._selected[role] = before
+            self._sync_device_names()
+            self._remember(f"{role}_device_name")
+            ok = self.engine.start_engine(self._selected["input"], self._selected["output"], self._selected["monitor"])
+            self.devices_changed.emit(self._devices_payload())
+        kept = f" V-COMMS goes on with {_short_device_name(self._label_for(role))}." if ok else ""
+        self._notify("error", "Couldn't switch audio device", f"{tried}: {error}{kept}")
+        return ok
 
     @pyqtSlot(int)
     def set_block_size(self, samples: int) -> None:
@@ -890,7 +914,7 @@ class EngineBridge(QObject):
         self._check_ai_model()
 
     def _voice_is_back(self) -> None:
-        mic = re.sub(r"\s*\[[^\]]*\]$", "", self._label_for("input")) or "your microphone"  # no " [Windows WASAPI]"
+        mic = _short_device_name(self._label_for("input")) or "your microphone"
         self._notify("success", "Your voice is back", f"The audio engine started on {mic}.")
 
     def _check_monitor_alive(self) -> None:

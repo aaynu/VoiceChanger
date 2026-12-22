@@ -1197,6 +1197,17 @@ def test_a_dsp_exception_mutes_the_block_instead_of_ending_the_stream(fake_sd, m
     manager.stop_engine()
 
 
+def test_headphones_that_do_not_start_are_closed_again(fake_sd, monkeypatch):
+    """Opened but not started, the stream stayed open for good: the headphones were held until V-COMMS was closed."""
+    from fakes import FakeStream
+
+    manager, _stream, _ = started_engine(fake_sd)
+    monkeypatch.setattr(FakeStream, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no")))
+    assert not manager.start_monitor(HEADPHONES)
+    assert manager.monitor_stream is None and fake_sd.streams[-1].closed and manager.is_running
+    manager.stop_engine()
+
+
 def test_callback_silence_is_measured_from_the_last_callback(fake_sd):
     manager, stream, _ = started_engine(fake_sd)
     assert manager.callback_silence_s() == 0.0 and not manager.has_called_back  # a device may take a moment to start

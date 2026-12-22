@@ -3739,8 +3739,8 @@ class AudioEngineManager:
             )
             self.monitor_stream.start()
             return True
-        except Exception as exc:
-            self.monitor_stream = None
+        except Exception:
+            self.stop_monitor()  # (opened but not started: closed again, it would hold the headphones)
             return False
 
     def stop_monitor(self) -> None:
