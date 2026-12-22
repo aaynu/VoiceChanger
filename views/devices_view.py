@@ -22,6 +22,7 @@ from qfluentwidgets import (
 from styles import GAP, GAP_SM
 from .widgets import Card, ElidedComboBox, GroupCard, PageBase, PageSlider, PlainInfoBar, muted, set_switch
 
+CABLE_NOT_CHECKED = "Audio path test: the cable was not checked"
 STAGE_TITLES = {"Mic": "Microphone", "DSP": "Voice effects", "Cable": "Virtual cable"}
 STEP_ICONS = {
     "pass": InfoBarIcon.SUCCESS,
@@ -253,14 +254,15 @@ class DevicesView(PageBase):
 
     def show_path_test_result(self, data: dict) -> None:
         self._clear_results()
-        passed = data["passed"]
-        self._add_result(
-            InfoBarIcon.SUCCESS if passed else InfoBarIcon.ERROR,
-            "Audio path test passed" if passed else "Audio path test failed",
-            "Your voice reaches the virtual cable that VALORANT listens to."
-            if passed
-            else "Fix the highlighted step, then run the test again.",
-        )
+        if not data["passed"]:
+            verdict = (InfoBarIcon.ERROR, "Audio path test failed", "Fix the highlighted step, then run the test again.")
+        elif not data["cable_checked"]:
+            verdict = (InfoBarIcon.WARNING, CABLE_NOT_CHECKED,
+                       "Your microphone and the effects work. VALORANT only hears you through a virtual cable.")
+        else:
+            verdict = (InfoBarIcon.SUCCESS, "Audio path test passed",
+                       "Your voice reaches the virtual cable that VALORANT listens to.")
+        self._add_result(*verdict)
         for step in data["steps"]:
             self._add_result(
                 STEP_ICONS.get(step["status"], InfoBarIcon.INFORMATION),

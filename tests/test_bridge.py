@@ -1907,9 +1907,19 @@ def test_path_test(bridge, fake_sd, seed):
     fake_sd.playrec_fn = (lambda sent: sent * 0.9) if seed % 2 else (lambda sent: np.zeros_like(sent))
     bridge.call("run_path_test")
     result = bridge.wait("path_test_finished", timeout=20)
-    assert result["passed"] is bool(seed % 2)
+    assert result["passed"] is bool(seed % 2) is result["cable_checked"]
     assert [s["stage"] for s in result["steps"]] == ["Mic", "DSP", "Cable"]
     assert bridge.last("path_test_state") == {"running": False}
+
+
+def test_the_path_test_says_when_the_cable_was_not_checked(bridge, fake_sd):
+    """With the speakers as the output, everything that was tested passed, and nothing on the game's side was tested."""
+    fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+    bridge.call("select_device", "output", 1)
+    bridge.call("run_path_test")
+    result = bridge.wait("path_test_finished", timeout=20)
+    assert result["passed"] is True and result["cable_checked"] is False
+    assert [s["status"] for s in result["steps"]] == ["pass", "pass", "skip"]
 
 
 def test_flags_and_telemetry(bridge):

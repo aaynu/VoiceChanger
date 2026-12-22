@@ -855,3 +855,38 @@ def test_headphones_that_are_missing_are_shown_as_such_and_any_other_can_be_pick
     combo._onItemClicked(0)
     assert picked == [("monitor", combo.itemData(0))] and combo._full == combo.itemText(0)
     assert pump(lambda: window.bridge._selected["monitor"] == combo.itemData(0))
+
+
+def test_a_path_test_without_the_cable_never_says_valorant_hears_you(window, fake_sd, monkeypatch):
+    """The output was the speakers: the setup said "Passed: your voice reaches CABLE Output, which is what VALORANT
+    listens to", the Devices page and a green toast agreed, and in the match nobody heard a word."""
+    import firstrun
+    import winintegration as wi
+
+    monkeypatch.setattr(wi, "mic_privacy", lambda: "ok")
+    monkeypatch.setattr(wi, "cable_status", lambda: {"input": "ok", "output": "ok"})
+    toasts = []
+    monkeypatch.setattr(window.toasts, "show", lambda level, title, text, ms: toasts.append((level, title, text)))
+    dialog, dv = firstrun.FirstRunDialog(window), window.devicesView
+    try:
+        fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+        fake_sd.playrec_fn = lambda sent: sent * 0.9
+        texts = []
+        for output in ("Speakers", "CABLE Input"):
+            combo = dv.outputCombo
+            combo.setCurrentIndex(next(i for i in range(combo.count()) if output in combo.itemText(i)))
+            assert pump(lambda: window.bridge._selected["output"] == combo.currentData())
+            texts.append(dialog.testText.text())
+            dialog.testButton.click()
+            assert pump(lambda: dialog.testText.text() not in texts + ["Testing: say something into your microphone..."], timeout=20)
+            shown = [dv.resultsLayout.itemAt(0).widget().title, dv.resultsLayout.itemAt(0).widget().content]
+            if output == "Speakers":
+                assert "is not VB-CABLE, so VALORANT would not hear you" in dialog.testText.text()
+                assert shown[0] == "Audio path test: the cable was not checked" and "reaches" not in shown[1]
+                assert [t[:2] for t in toasts] == [("warning", shown[0])] and "not VB-CABLE" in toasts[0][2]
+            else:
+                assert dialog.testText.text().startswith("Passed") and shown[0] == "Audio path test passed"
+                assert toasts[-1][:2] == ("success", "Audio path test passed")
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()

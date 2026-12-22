@@ -237,6 +237,11 @@ class FirstRunDialog(FastMessageBox):
         self._update_test_enabled()
 
     def _test_finished(self, data: dict) -> None:
+        if data.get("passed") and not data.get("cable_checked"):
+            self.testText.setText("Your microphone and the effects work, but the output device is not VB-CABLE, so VALORANT "
+                                  "would not hear you. Pick CABLE Input as the output on the Devices page, then test again.")
+            self._set_icon(self.testIcon, "warn")
+            return
         if data.get("passed"):
             self.testText.setText("Passed: your voice reaches CABLE Output, which is what VALORANT listens to.")
             self._set_icon(self.testIcon, "ok")

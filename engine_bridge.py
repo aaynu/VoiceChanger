@@ -1793,7 +1793,9 @@ class EngineBridge(QObject):
             else:
                 steps.append({"status": "fail" if "FAIL" in line else "info", "stage": "", "text": line})
         self.path_test_state.emit({"running": False})
-        self.path_test_finished.emit({"passed": result["passed"], "steps": steps})
+        # With another output than VB-CABLE nothing is checked on the game's side, and all the rest can pass
+        cable = any(step["stage"] == "Cable" and step["status"] == "pass" for step in steps)
+        self.path_test_finished.emit({"passed": result["passed"], "cable_checked": cable, "steps": steps})
 
     # ======================================================================================================
     # profiles & ONNX

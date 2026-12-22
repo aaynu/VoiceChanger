@@ -37,6 +37,7 @@ from engine_bridge import EngineBridge
 from views import DevicesView, LiveView, SettingsView, VoiceView
 from views.dialogs import HuBERTDownloadDialog, ReportDialog
 from hubert_downloader import HuBERTDownloadWorker
+from views.devices_view import CABLE_NOT_CHECKED
 from views.widgets import Toasts
 
 THEME_KEYS = {"auto": Theme.AUTO, "light": Theme.LIGHT, "dark": Theme.DARK}
@@ -376,7 +377,10 @@ class MainWindow(FluentWindow):
         self.trayEngineAction.setEnabled(not data["running"])
 
     def on_path_test_finished(self, data: dict) -> None:
-        if data["passed"]:
+        if data["passed"] and not data["cable_checked"]:
+            self.show_notification({"level": "warning", "title": CABLE_NOT_CHECKED,
+                                    "text": "The output device is not VB-CABLE. VALORANT only hears you through a virtual cable."})
+        elif data["passed"]:
             self.show_notification({"level": "success", "title": "Audio path test passed", "text": ""})
         else:
             self.show_notification(
