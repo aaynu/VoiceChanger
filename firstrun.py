@@ -10,12 +10,12 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QGuiApplication
 from PyQt6.QtWidgets import QGridLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    ComboBox,
     FluentIcon,
     IconWidget,
     InfoBarIcon,
@@ -26,7 +26,7 @@ from qfluentwidgets import (
 
 import winintegration as wi
 from views.dialogs import FastMessageBox
-from views.widgets import muted
+from views.widgets import ElidedComboBox, muted
 
 PRIVACY_TEXT = {
     "ok": "Windows lets desktop apps use your microphone.",
@@ -55,6 +55,8 @@ def _windows_default_mic() -> str:
 
 
 class FirstRunDialog(FastMessageBox):
+    rescanRequested = pyqtSignal()  # look for devices plugged in or switched on since, without a word about it
+
     def __init__(self, window, parent: Optional[QWidget] = None):
         super().__init__(parent or window)
         self._window = window
@@ -76,9 +78,7 @@ class FirstRunDialog(FastMessageBox):
         self._row = 0
 
         # 1. microphone
-        self.micCombo = ComboBox()
-        self.micCombo.setMinimumWidth(240)
-        self.micCombo.setMaximumWidth(300)
+        self.micCombo = ElidedComboBox(300)
         self.micCombo.currentIndexChanged.connect(self._mic_chosen)
         self.micIcon, self.micText = self._add_step("1. Your microphone", self.micCombo)
 
@@ -114,6 +114,9 @@ class FirstRunDialog(FastMessageBox):
         bridge.path_test_finished.connect(self._test_finished)
         bridge.path_test_state.connect(self._test_state)
         bridge.engine_state_changed.connect(self._engine_state)
+        bridge.devices_changed.connect(self._devices_changed)  # (after the Devices page, whose list this one shows)
+        self.rescanRequested.connect(bridge.rescan_quietly)
+        QGuiApplication.instance().applicationStateChanged.connect(self._app_state)
         self.finished.connect(self._disconnect)
 
         self._fill_mics()
@@ -144,6 +147,17 @@ class FirstRunDialog(FastMessageBox):
             state, InfoBarIcon.INFORMATION))
 
     # ------------------------------------------------------------------ checks
+    def _app_state(self, state: Qt.ApplicationState) -> None:
+        """The player is back from Windows' settings, or has just plugged the mic in. The steps still said what they had
+        said before, "Microphone access is off", with nothing to press that would look again."""
+        if state == Qt.ApplicationState.ApplicationActive:
+            self.refresh()
+            self.rescanRequested.emit()
+
+    def _devices_changed(self, _data: dict) -> None:
+        self._fill_mics()
+        self.refresh()
+
     def refresh(self) -> None:
         privacy = wi.mic_privacy()
         self.privacyText.setText(PRIVACY_TEXT.get(privacy, PRIVACY_TEXT["unknown"]))
@@ -189,6 +203,12 @@ class FirstRunDialog(FastMessageBox):
             label = source.itemText(i)
             if not _is_cable(label):  # CABLE Output is what VALORANT listens to, never the player's mic
                 self.micCombo.addItem(label, userData=i)
+        if source.count() and source.currentIndex() < 0:  # the engine waits for the player's own one: no other in its place
+            self.micCombo.show_unlisted(source.full_text())
+            self.micCombo.blockSignals(False)
+            self.micText.setText("Connect this microphone, or pick another one you talk into.")
+            self._set_icon(self.micIcon, "warn")
+            return
         current = source.currentText()
         pick = self.micCombo.findText(current) if current and not _is_cable(current) else -1
         if pick < 0:
@@ -198,10 +218,8 @@ class FirstRunDialog(FastMessageBox):
         self.micCombo.blockSignals(False)
         if self.micCombo.count():
             self._mic_chosen(self.micCombo.currentIndex())
-            self.micText.setText("Pick the microphone you talk into. A [Windows WASAPI] entry gives the lowest delay.")
-            self._set_icon(self.micIcon, "ok")
         else:
-            self.micText.setText("No microphone found. Plug one in, then press Rescan on the Devices page.")
+            self.micText.setText("No microphone found. Plug one in, then click this window.")
             self._set_icon(self.micIcon, "error")
 
     def _mic_chosen(self, index: int) -> None:
@@ -210,6 +228,8 @@ class FirstRunDialog(FastMessageBox):
         source_index = self.micCombo.itemData(index)
         if source_index is not None and self._devices.inputCombo.currentIndex() != source_index:
             self._devices.inputCombo.setCurrentIndex(source_index)  # the Devices page tells the engine
+        self.micText.setText("Pick the microphone you talk into. A [Windows WASAPI] entry gives the lowest delay.")
+        self._set_icon(self.micIcon, "ok")
 
     # ------------------------------------------------------------------ test
     def _engine_state(self, data: dict) -> None:
@@ -237,6 +257,11 @@ class FirstRunDialog(FastMessageBox):
         self._update_test_enabled()
 
     def _test_finished(self, data: dict) -> None:
+        if data.get("passed") and not data.get("cable_checked"):
+            self.testText.setText("Your microphone and the effects work, but the output device is not VB-CABLE, so VALORANT "
+                                  "would not hear you. Pick CABLE Input as the output on the Devices page, then test again.")
+            self._set_icon(self.testIcon, "warn")
+            return
         if data.get("passed"):
             self.testText.setText("Passed: your voice reaches CABLE Output, which is what VALORANT listens to.")
             self._set_icon(self.testIcon, "ok")
@@ -249,7 +274,9 @@ class FirstRunDialog(FastMessageBox):
     def _disconnect(self, *_args) -> None:
         bridge = self._window.bridge
         for signal, slot in ((bridge.path_test_finished, self._test_finished), (bridge.path_test_state, self._test_state),
-                             (bridge.engine_state_changed, self._engine_state)):
+                             (bridge.engine_state_changed, self._engine_state),
+                             (bridge.devices_changed, self._devices_changed),
+                             (QGuiApplication.instance().applicationStateChanged, self._app_state)):
             try:
                 signal.disconnect(slot)
             except TypeError:

@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 import time
+import types
 
 import numpy as np
 import pytest
@@ -392,6 +393,12 @@ def test_appearance_controls(window):
     sv.liteSwitch.setChecked(True)
     assert pump(lambda: window._lite)
     assert all(t.backgroundColorAni.duration() == 0 for t in window.liveView._tiles.values())
+    assert not sv.quickAiSwitch.isChecked()
+    sv.quickAiSwitch.setChecked(True)
+    assert pump(lambda: window.bridge.config.quick_ai and window.bridge.engine.dsp.onnx_streamer.quick)
+    window.switchTo(sv)
+    sv.flagToggled.emit("quick_ai", False)  # (as from a profile that is loaded)
+    assert pump(lambda: not sv.quickAiSwitch.isChecked() and not window.bridge.engine.dsp.onnx_streamer.quick)
 
 
 def test_lite_mode_is_still_on_at_the_next_launch(isolated_home, fake_sd, qapp):
@@ -671,3 +678,303 @@ def test_second_launch_shows_the_window(window):
     assert pump(lambda: answers, timeout=10)
     t.join()
     assert answers == [True] and pump(lambda: window.isVisible())
+
+
+# ------------------------------------------------------------------------------------------------ iterations 141-160
+@pytest.mark.parametrize("scale, area", [(100, (0, 0, 1920, 1032)), (125, (0, 0, 1536, 816)), (150, (0, 0, 1280, 672)),
+                                         (175, (0, 48, 1097, 501)), (200, (0, 0, 960, 492))])
+def test_the_first_window_is_whole_on_the_screen(isolated_home, qapp, monkeypatch, scale, area):
+    """A 1080p laptop at 150 percent and more: the window was centred with a height the screen does not have, and the
+    title bar, with its close and minimize buttons, was above the top edge."""
+    from PyQt6.QtCore import QRect
+    from PyQt6.QtWidgets import QWidget
+
+    import main_window
+
+    class Screen:
+        def availableGeometry(self):
+            return QRect(*area)
+
+    class App:
+        primaryScreen = staticmethod(Screen)
+        screens = staticmethod(lambda: [Screen()])
+
+    class Window(QWidget):
+        settings = appdata.qsettings()
+
+    monkeypatch.setattr(main_window, "QApplication", App)
+    w = Window()
+    main_window.MainWindow._place_window(w)
+    assert QRect(*area).contains(QRect(w.pos(), w.size())), (w.pos(), w.size())
+    assert w.width() == min(1100, area[2]) and w.minimumHeight() <= area[3]
+    w.deleteLater()
+
+
+def test_a_warning_nobody_could_see_is_there_when_the_player_is_back(window, monkeypatch):
+    """The headset drops out in the middle of a match: the message came and went inside the minimized window."""
+    balloons = []
+    monkeypatch.setattr(window.tray, "showMessage", lambda title, *rest: balloons.append(title))
+    titles = lambda: [b.title for b in window.toasts._bars]  # noqa: E731
+    notify = lambda level, title: window.show_notification({"level": level, "title": title, "text": "x"})  # noqa: E731
+    for away in (window.showMinimized, window.hide):
+        for bar in list(window.toasts._bars):
+            bar.close()
+        balloons.clear()
+        away()
+        pump(timeout=0.05)
+        notify("success", "3 inputs found")  # nothing to come back for
+        notify("error", "Your audio device stopped")
+        notify("success", "Your voice is back")
+        assert balloons == ["Your audio device stopped"] and titles() == []
+        window.showNormal()
+        monkeypatch.setattr(window, "isActiveWindow", lambda: True)  # (the test PC may keep another window in front)
+        window._sync_telemetry()
+        assert titles() == ["Your audio device stopped", "Your voice is back"]
+        window._sync_telemetry()
+        assert len(titles()) == 2  # once
+    for bar in list(window.toasts._bars):
+        bar.close()
+    window.hide()
+    window.bridge._quick_said = False
+    slow = types.SimpleNamespace(too_slow=lambda: "", quick=True, is_rvc=True, quick_fits=False, loaded_path="x")
+    window.bridge._check_ai_speed(slow)  # not worth a balloon in a match, and said only once: it was lost
+    pump(timeout=0.05)
+    window.showNormal()
+    window._sync_telemetry()
+    assert titles() == ["The AI voice keeps its usual delay"] and balloons == ["Your audio device stopped"]
+
+
+def test_a_warning_behind_the_game_waits_for_the_player(window, monkeypatch):
+    import main_window
+
+    balloons, active = [], [None]
+    monkeypatch.setattr(window.tray, "showMessage", lambda title, *rest: balloons.append(title))
+    monkeypatch.setattr(main_window.QApplication, "activeWindow", staticmethod(lambda: active[0]))
+    monkeypatch.setattr(window, "isActiveWindow", lambda: active[0] is not None)
+    window.show_notification({"level": "warning", "title": "Your audio device stopped", "text": ""})
+    window.show_notification({"level": "info", "title": "Applies at the next start", "text": ""})
+    assert balloons == ["Your audio device stopped"]
+    left = [b.expiry.remainingTime() for b in window.toasts._bars]
+    assert left[0] > 60_000 and left[1] <= 4000
+    active[0] = window
+    window._sync_telemetry()  # the player clicks the window
+    assert all(b.expiry.remainingTime() <= 8000 for b in window.toasts._bars)
+    window.show_notification({"level": "warning", "title": "Seen at once", "text": ""})
+    assert len(balloons) == 1 and window.toasts._bars[-1].expiry.remainingTime() <= 8000
+
+
+def test_the_mouse_wheel_scrolls_the_page_and_leaves_the_sliders_alone(window):
+    """Scrolling the Voice page with the pointer over a slider changed the voice the team hears."""
+    from PyQt6.QtCore import QPoint, QPointF
+    from PyQt6.QtGui import QWheelEvent
+
+    sliders = [row.slider for row in window.voiceView.rows.values()] + [window.devicesView.gainSlider]
+    before = [s.value() for s in sliders]
+    for slider in sliders:
+        slider.setFocus()  # also right after it was dragged
+        wheel = QWheelEvent(QPointF(20, 10), QPointF(20, 10), QPoint(0, 0), QPoint(0, -120), Qt.MouseButton.NoButton,
+                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        wheel.accept()
+        slider.event(wheel)
+        assert not wheel.isAccepted()  # the page behind it gets it
+    assert [s.value() for s in sliders] == before
+    pitch = window.voiceView.rows["pitch_semitones"].slider
+    key(pitch, Qt.Key.Key_Right)
+    assert pitch.value() == before[list(window.voiceView.rows).index("pitch_semitones")] + 1
+
+
+def test_a_name_from_a_shared_file_is_shown_as_it_is_written(window, tmp_path):
+    """Qt draws a label's text as HTML when it looks like it: a preset file from someone else, named '<img src=...>', put
+    that picture into the toast, the tile and the Voice page (and could name one on another computer)."""
+    from PyQt6.QtGui import QTextDocument
+    from PyQt6.QtWidgets import QLabel, QWidget
+
+    import presets as pr
+
+    name = '<img src="a.png"><b>x</b>'
+    path = tmp_path / "shared.json"
+    pr.write_export(path, name, eng.TACTICAL_PRESETS["Female Natural (Clear)"])
+    window.liveView.presetImportRequested.emit(str(path))
+    assert pump(lambda: window.bridge.config.active_preset == name and name in window.liveView._tiles)
+    window.stackedWidget.setCurrentWidget(window.voiceView)
+    pump(timeout=0.05)
+    window.liveView._delete_preset(name)
+    window.show_notification({"level": "info", "title": name, "text": name})
+    shown = [label for label in window.findChildren(QLabel) if "<img" in label.text() or "<b>" in label.text()]
+    assert len(shown) >= 5  # the import's toast, this one's title and text, the page's caption, the dialog (and the tile)
+    for label in shown:
+        assert label.textFormat() == Qt.TextFormat.PlainText, label.text()
+    tips = [w.toolTip() for w in window.findChildren(QWidget) if "img" in w.toolTip()]
+    for tip in tips:
+        doc = QTextDocument()
+        doc.setHtml(tip) if tip.startswith("<qt>") else doc.setPlainText(tip)
+        assert "<img" in doc.toPlainText(), tip
+
+
+def test_tooltips_show_names_as_they_are_written(qapp, monkeypatch):
+    from PyQt6.QtGui import QTextDocument
+
+    from views.widgets import ElidedCaption, ElidedComboBox
+
+    # PyQt adds this to Qt with QtGui, unless something used Qt before: then every elided text raised
+    monkeypatch.delattr(Qt, "mightBeRichText", raising=False)
+    name = '<img src="a.png"> a very long device name & <b>more</b>'
+    for widget in (ElidedCaption(name), ElidedComboBox(120)):
+        widget.setText(name)
+        widget.resize(60, 30)
+        widget._elide()
+        doc = QTextDocument()
+        doc.setHtml(widget.toolTip())
+        assert widget.toolTip().startswith("<qt>") and doc.toPlainText() == name
+        widget.setText("Microphone (R & D)" * 3)
+        widget._elide()
+        assert widget.toolTip() == "Microphone (R & D)" * 3  # nothing to escape
+        widget.deleteLater()
+
+
+@pytest.mark.parametrize("width", [686, 880])
+def test_stop_and_exit_stay_on_the_live_page_whatever_the_model_is_called(window, width):
+    """The status pill was as wide as its text: with a long AI model name, or half of a 1080p screen, Exit (and part of
+    the Stop button) was past the right edge of the page, where nothing scrolls to it."""
+    from PyQt6.QtCore import QPoint
+
+    from views.live_view import LiveView
+
+    live = LiveView()
+    live.resize(width, 572)
+    live.set_presets(window.bridge._presets_payload())
+    live.show()
+    live.apply_engine_state({"state": "running", "block_size": 256, "block_ms": 5.333, "sample_rate": 48000})
+    for tag in ("Deep Shadow (Omen)", "Pitch Clean (Up / Helium-Lite)", "AI: valorant_jett_v2_48k_e500_s42500_best",
+                "AI: " + "W" * 32, "Deep Shadow (Omen)"):
+        live._tag = tag
+        live._render_engine()
+        pump(timeout=0.05)
+        assert live.canvas.width() <= live.viewport().width(), tag
+        right = live.quitButton.mapTo(live.canvas, QPoint(live.quitButton.width(), 0)).x()
+        assert right <= live.viewport().width() and live.engineButton.width() >= 188, (tag, right)
+        pill = live.statusPill
+        assert pill.accessibleName() == f"Live  ·  {tag}" and pill._shown.startswith("Live")
+        assert (pill._shown == pill._text) == (pill.width() >= pill.sizeHint().width()) == (pill.toolTip() == "")
+    assert width < 880 or pill._shown == pill._text  # a short name has its full room again
+    live.deleteLater()
+
+
+def test_headphones_that_are_missing_are_shown_as_such_and_any_other_can_be_picked(window, fake_sd):
+    """The box showed the first output, as if Hear Myself played there; picking that very one did nothing."""
+    dv = window.devicesView
+    data = dict(window.bridge._devices_payload())
+    gone = "Headphones (USB Headset) [Windows WASAPI]"
+    data["selected"], data["missing"] = {**data["selected"], "monitor": None}, {"monitor": gone}
+    dv.apply_devices(data)
+    combo, picked = dv.monitorCombo, []
+    assert combo.currentIndex() == -1 and combo._full == f"{gone} (not connected)"
+    assert dv.inputCombo.currentIndex() >= 0 and dv.outputCombo.currentIndex() >= 0
+    dv.deviceSelected.connect(lambda role, i: picked.append((role, i)))
+    combo._onItemClicked(0)
+    assert picked == [("monitor", combo.itemData(0))] and combo._full == combo.itemText(0)
+    assert pump(lambda: window.bridge._selected["monitor"] == combo.itemData(0))
+
+
+def test_the_setup_leaves_a_microphone_that_is_waited_for_alone(window):
+    """Opened while V-COMMS waits for the headset, the setup picked the webcam by itself, and the engine started on it."""
+    import firstrun
+
+    dv = window.devicesView
+    data = dict(window.bridge._devices_payload())
+    gone, before = "Headset Microphone (USB Headset) [Windows WASAPI]", window.bridge.config.input_device_name
+    data["selected"], data["missing"] = {**data["selected"], "input": None}, {"input": gone}
+    dv.apply_devices(data)
+    picked = []
+    dv.deviceSelected.connect(lambda role, i: picked.append((role, i)))
+    dialog = firstrun.FirstRunDialog(window)
+    try:
+        pump(timeout=0.1)
+        assert picked == [] and window.bridge.config.input_device_name == before
+        assert dialog.micCombo.full_text() == f"{gone} (not connected)" and "Connect this microphone" in dialog.micText.text()
+        dialog.micCombo._onItemClicked(0)
+        assert [role for role, _i in picked] == ["input"] and dialog.micText.text().startswith("Pick the microphone")
+        assert dialog.micCombo.currentText() == dv.inputCombo.currentText()
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_a_path_test_without_the_cable_never_says_valorant_hears_you(window, fake_sd, monkeypatch):
+    """The output was the speakers: the setup said "Passed: your voice reaches CABLE Output, which is what VALORANT
+    listens to", the Devices page and a green toast agreed, and in the match nobody heard a word."""
+    import firstrun
+    import winintegration as wi
+
+    monkeypatch.setattr(wi, "mic_privacy", lambda: "ok")
+    monkeypatch.setattr(wi, "cable_status", lambda: {"input": "ok", "output": "ok"})
+    toasts = []
+    monkeypatch.setattr(window.toasts, "show", lambda level, title, text, ms: toasts.append((level, title, text)))
+    dialog, dv = firstrun.FirstRunDialog(window), window.devicesView
+    try:
+        fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+        fake_sd.playrec_fn = lambda sent: sent * 0.9
+        texts = []
+        for output in ("Speakers", "CABLE Input"):
+            combo = dv.outputCombo
+            combo.setCurrentIndex(next(i for i in range(combo.count()) if output in combo.itemText(i)))
+            assert pump(lambda: window.bridge._selected["output"] == combo.currentData())
+            texts.append(dialog.testText.text())
+            dialog.testButton.click()
+            assert pump(lambda: dialog.testText.text() not in texts + ["Testing: say something into your microphone..."], timeout=20)
+            shown = [dv.resultsLayout.itemAt(0).widget().title, dv.resultsLayout.itemAt(0).widget().content]
+            if output == "Speakers":
+                assert "is not VB-CABLE, so VALORANT would not hear you" in dialog.testText.text()
+                assert shown[0] == "Audio path test: the cable was not checked" and "reaches" not in shown[1]
+                assert [t[:2] for t in toasts] == [("warning", shown[0])] and "not VB-CABLE" in toasts[0][2]
+            else:
+                assert dialog.testText.text().startswith("Passed") and shown[0] == "Audio path test passed"
+                assert toasts[-1][:2] == ("success", "Audio path test passed")
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_the_setup_looks_again_when_the_player_comes_back_to_it(window, fake_sd, monkeypatch):
+    """The setup sends the player to Windows' settings and tells them to plug in a mic, and then went on saying what it had
+    said before: there was nothing to press for the microphone access, and "Rescan" was on a page behind the dialog."""
+    import firstrun
+    import winintegration as wi
+
+    state = {"privacy": "desktop_apps_off", "cable": {"input": "disabled", "output": "ok"}}
+    monkeypatch.setattr(wi, "mic_privacy", lambda: state["privacy"])
+    monkeypatch.setattr(wi, "cable_status", lambda: state["cable"])
+    mics = [i for i, d in enumerate(fake_sd.devices) if d["max_input_channels"] and "CABLE" not in d["name"].upper()]
+    channels = {i: fake_sd.devices[i]["max_input_channels"] for i in mics}
+    for i in mics:
+        fake_sd.devices[i]["max_input_channels"] = 0
+    window.devicesView.rescanButton.click()
+    assert pump(lambda: window.devicesView.inputCombo.count() == 1)  # only CABLE Output is left
+    messages = []
+    window.bridge.notify.connect(messages.append)
+    pump(timeout=0.1)
+    messages.clear()
+    dialog = firstrun.FirstRunDialog(window)
+    came_back = lambda: QCoreApplication.instance().applicationStateChanged.emit(Qt.ApplicationState.ApplicationActive)  # noqa: E731
+    try:
+        assert dialog.micCombo.count() == 0 and "No microphone found" in dialog.micText.text()
+        assert not dialog.privacyButton.isHidden() and "turned off" in dialog.cableText.text()
+        QCoreApplication.instance().applicationStateChanged.emit(Qt.ApplicationState.ApplicationInactive)
+        state.update(privacy="ok", cable={"input": "ok", "output": "ok"})
+        for i in mics:
+            fake_sd.devices[i]["max_input_channels"] = channels[i]
+        pump(timeout=0.1)
+        assert dialog.micCombo.count() == 0 and not dialog.privacyButton.isHidden()  # not while they are in the settings
+        came_back()
+        assert dialog.privacyButton.isHidden() and dialog.cableText.text().startswith("CABLE Input found")
+        assert pump(lambda: dialog.micCombo.count() > 0) and "No microphone" not in dialog.micText.text()
+        dialog.micCombo.setCurrentIndex(dialog.micCombo.count() - 1)
+        picked = dialog.micCombo.currentText()
+        assert pump(lambda: window.bridge.config.input_device_name == picked)
+        came_back()  # nothing new: the choice stays, and nothing is said
+        pump(timeout=0.2)
+        assert dialog.micCombo.currentText() == picked == window.devicesView.inputCombo.currentText() and messages == []
+    finally:
+        dialog.done(0)
+        came_back()  # closed: it no longer listens
+        dialog.deleteLater()

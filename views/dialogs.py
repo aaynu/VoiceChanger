@@ -28,7 +28,7 @@ from qfluentwidgets import (
 import preset_names
 import reporting
 from styles import GAP, GAP_SM, danger_color
-from .widgets import muted
+from .widgets import muted, plain
 
 
 class FastMessageBox(MessageBoxBase):
@@ -66,8 +66,8 @@ class ConfirmDialog(FastMessageBox):
         checkbox_text: Optional[str] = None,
     ):
         super().__init__(parent)
-        self.viewLayout.addWidget(SubtitleLabel(title))
-        body = BodyLabel(content)
+        self.viewLayout.addWidget(plain(SubtitleLabel(title)))
+        body = plain(BodyLabel(content))
         body.setWordWrap(True)
         self.viewLayout.addWidget(body)
         self.checkBox: Optional[CheckBox] = None
@@ -108,7 +108,7 @@ class NameDialog(FastMessageBox):
         self._adding = adding
         self._problem: Optional[str] = "Give the preset a name."
 
-        self.viewLayout.addWidget(SubtitleLabel(title))
+        self.viewLayout.addWidget(plain(SubtitleLabel(title)))
         if caption:
             hint = muted(CaptionLabel(caption))
             hint.setWordWrap(True)
@@ -119,7 +119,7 @@ class NameDialog(FastMessageBox):
         self.edit.setAccessibleName("Preset name")
         self.edit.setText(initial)
         self.counter = muted(CaptionLabel(""))
-        self.errorLabel = CaptionLabel("")
+        self.errorLabel = plain(CaptionLabel(""))
         color = danger_color()
         self.errorLabel.setTextColor(color, color)
         self.errorLabel.setWordWrap(True)

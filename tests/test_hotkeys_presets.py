@@ -402,3 +402,28 @@ def test_numbers_too_large_for_a_float_are_rejected_not_raised(tmp_path):
     lib = pr.PresetLibrary(path)
     lib.load()
     assert lib.load_error == "" and lib.names() == ["Mine"] and lib.get("Mine").pitch_semitones == 3.0
+
+
+def test_held_variants_never_take_a_combination_in_daily_use():
+    """Shift and Ctrl held are added to F keys, numpad keys and Ctrl+Alt combinations only, never Alt or Win (AltGr types
+    letters, Alt+F4 closes windows), and what is added is always allowed by the rules."""
+    for vk in hk.KEYS:
+        for mods in range(8):
+            combo = hk.Combo(mods, vk)
+            if hk.rule_error(combo):
+                continue
+            variants = hk.held_variants(combo.pair)
+            assert len(variants) == len(set(variants)) <= 3 and combo.pair not in variants
+            for held in variants:
+                assert held[1] == vk and held[0] & mods == mods and not (held[0] ^ mods) & (hk.MOD_ALT | hk.MOD_WIN)
+                assert hk.rule_error(hk.Combo(*held)) is None and hk.rule_warning(hk.Combo(*held)) is None
+            if vk not in hk.STANDALONE_OK and mods != hk.MOD_CONTROL | hk.MOD_ALT:
+                assert variants == ()
+    for name in ("F4", "F5", "Num0", "NumAdd", "NumSubtract"):  # a browser's close, reload and zoom
+        combo = hk.parse(name)
+        assert (hk.MOD_CONTROL, combo.vk) not in hk.held_variants(combo.pair)
+    assert (hk.MOD_SHIFT, 0x74) in hk.held_variants((0, 0x74))  # walking still works
+    for action in hk.ACTIONS:  # the defaults, walking
+        if action.default:
+            mods, vk = hk.parse(action.default).pair
+            assert hk.held_variants((mods, vk)) == ((mods | hk.MOD_SHIFT, vk),)

@@ -95,6 +95,8 @@ class SettingsView(PageBase):
                 "Keyboard only. V-COMMS takes a combination over from every program, the game included, while it runs. "
                 "Letters, digits, Space and the arrow, Insert, Delete, Home, End and Page keys need Ctrl, Alt or Shift; "
                 "F1 to F11, F13 to F24 and the numpad (with Num Lock on) can stand alone. F12 is reserved by Windows. "
+                "F keys and Ctrl + Alt combinations also work while you hold Shift to walk, and F keys and numpad keys "
+                "while you hold Ctrl to crouch: those are taken over too. "
                 "Esc cancels a change, Backspace or Delete clears a hotkey."
             )
         )
@@ -146,12 +148,21 @@ class SettingsView(PageBase):
         )
         self.modelRow = self.aiCard.add_row(FluentIcon.MUSIC, "Model file", "No model selected.", self.modelButton)
         self.modelRow.contentLabel.setElideMode(Qt.TextElideMode.ElideMiddle)  # keep the file name visible
+        self.quickAiSwitch = SwitchButton()
+        self.quickAiSwitch.setOnText("On")
+        self.quickAiSwitch.setOffText("Off")
+        self.quickAiSwitch.checkedChanged.connect(lambda checked: self.flagToggled.emit("quick_ai", checked))
+        self.aiCard.add_row(
+            FluentIcon.SPEED_HIGH,
+            "Quicker AI voice",
+            "RVC voices come out about 80 ms sooner, for more work on the graphics card.",
+            self.quickAiSwitch,
+        )
         self.content.addWidget(self.aiCard)
         self.aiNote = muted(
             CaptionLabel(
-                "RVC v2 voice models run on their own thread with about 0.2 s of delay and need the HuBERT base model "
-                "(offered as a download the first time). Any other model is fed the last 4096 samples as one "
-                "1 x 4096 float32 input inside the audio callback."
+                "RVC v2 voice models have about 0.25 s of delay and need the HuBERT base model (offered as a download the "
+                "first time). Any other model is fed the last 4096 samples as one 1 x 4096 float32 input."
             )
         )
         self.aiNote.setWordWrap(True)
@@ -313,6 +324,7 @@ class SettingsView(PageBase):
             set_switch(self.onnxSwitch, bool(flags["enable_onnx"] or flags.get("ai_loading")))
             set_switch(self.liteSwitch, bool(flags.get("lite_mode")))
             set_switch(self.stabilitySwitch, bool(flags.get("stability_buffer")))
+            set_switch(self.quickAiSwitch, bool(flags.get("quick_ai")))
 
         self.update_when_shown("flags", apply)
 

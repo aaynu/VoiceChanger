@@ -332,6 +332,7 @@ class AppConfig:
     enable_onnx: bool = False
     lite_mode: bool = False          # for older PCs: slower meters, no fades or Mica, memory trimmed while hidden
     stability_buffer: bool = False   # asks Windows for a bigger audio buffer: fewer dropouts, a little more delay
+    quick_ai: bool = False           # the AI voice converts 80 ms at a time instead of 160: less delay, more GPU work
     hotkeys: Dict[str, str] = field(default_factory=hk.default_bindings)  # action id -> "Ctrl+Alt+F1" ("" = Not set)
     current_params: VoiceParameters = field(
         default_factory=lambda: VoiceParameters(**asdict(TACTICAL_PRESETS["Deep Shadow (Omen)"]))
@@ -666,7 +667,15 @@ class CubicPeriodLockedPitchShifter:
     UPPER_BOUND = 1300.0
     LOWER_BOUND = 330.0
     SPLICE_MIN = 160.0
-    SPLICE_MAX = 1850.0
+    SPLICE_MAX = 2200.0
+    # An attack (the burst of a p, t or k): a stretch of ATTACK_CELL samples whose second difference has ATTACK_RATIO
+    # times the energy of everything in the 15 ms before it. A splice jumps over 5-21 ms of the voice (pitch down) or
+    # goes back over them (pitch up), and a burst lasts only ~6 ms: see _shift_piece.
+    ATTACK_CELL = 64
+    ATTACK_RATIO = 8.0
+    ATTACK_MIN = 1e-5
+    ATTACK_CLEAR = 1100.0  # how far past the start of one a head should be before a splice may jump back
+    ATTACK_WAIT_BOUND = 2600.0  # how far behind the voice a splice may be put off for one (-4 semitones: 35 ms at most)
 
     def __init__(self, sample_rate: int = 48000):
         self.sr = sample_rate
@@ -678,6 +687,16 @@ class CubicPeriodLockedPitchShifter:
         self.upper_bound: float = self.UPPER_BOUND + 20.0
         self.lower_bound: float = self.LOWER_BOUND - 20.0
         self._jitter_state: int = 0x5DEECE66D
+        self._written: int = 0             # samples recorded in all, the clock the attacks are noted by
+        self._attacks: List[int] = [-self.CAPACITY] * 8  # where the last ones started (a ring)
+        self._attack_i: int = 0
+        self._cell_fill: int = 0           # samples in the cell being filled, and its energy so far
+        self._cell_energy: float = 0.0
+        self._cell_last: float = 0.0       # the cell before it (left out of the comparison: an attack may start in it)
+        self._cells: List[float] = [0.0] * 11  # those before that one (a ring)
+        self._cell_i: int = 0
+        self._diff_in = np.zeros(self.MAX_PIECE + 2, dtype=np.float32)
+        self._diff = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._steps = np.arange(self.MAX_PIECE, dtype=np.float32)
         self._da = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._db = np.zeros(self.MAX_PIECE, dtype=np.float32)
@@ -725,6 +744,62 @@ class CubicPeriodLockedPitchShifter:
             self.buffer[w:] = x[:first]
             self.buffer[: end - self.CAPACITY] = x[first:]
         self.write_idx = end & self.MASK
+        for start in range(0, n, self.MAX_PIECE):
+            self._note_attacks(x[start : start + self.MAX_PIECE])
+
+    def _note_attacks(self, x: np.ndarray) -> None:
+        """Keeps the energy of the second difference (mostly what is above ~4 kHz) per cell of the piece just recorded,
+        and notes the cells where it jumps up. No sample buffer is allocated."""
+        n = len(x)
+        line, d = self._diff_in, self._diff[:n]
+        line[2 : n + 2] = x
+        np.add(line[: n], line[2 : n + 2], out=d)
+        np.subtract(d, line[1 : n + 1], out=d)
+        np.subtract(d, line[1 : n + 1], out=d)
+        line[0], line[1] = line[n], line[n + 1]
+        at = 0
+        while at < n:
+            part = d[at : at + self.ATTACK_CELL - self._cell_fill]
+            self._cell_energy += float(np.dot(part, part))
+            self._cell_fill += len(part)
+            at += len(part)
+            if self._cell_fill == self.ATTACK_CELL:
+                e = self._cell_energy
+                if e > self.ATTACK_MIN and e > self.ATTACK_RATIO * max(self._cells):
+                    self._attacks[self._attack_i] = self._written + at - self.ATTACK_CELL
+                    self._attack_i = (self._attack_i + 1) % len(self._attacks)
+                self._cells[self._cell_i] = self._cell_last
+                self._cell_i = (self._cell_i + 1) % len(self._cells)
+                self._cell_last, self._cell_energy, self._cell_fill = e, 0.0, 0
+        self._written += n
+
+    def _attack_between(self, first: float, last: float, latest: bool = False) -> Optional[int]:
+        """Where the first (or the last) attack between these two positions, in samples recorded, started; None when there
+        is none."""
+        found = None
+        for at in self._attacks:
+            if first <= at < last and (found is None or (at > found) == latest):
+                found = at
+        return found
+
+    def delay_at_the_next_attack(self, semitones: float, n: int) -> float:
+        """How late the voice will be when the next attack is played (the delay moves with every sample), or, with none
+        waiting, how late it was in the middle of the last ``n`` samples."""
+        ratio = 2.0 ** (semitones / 12.0)
+        delay = self.delay_b if self.xfade_pos < self.XFADE_LEN else self.delay_a
+        head = self._written - delay
+        attack = self._attack_between(head - n * ratio, self._written)
+        ahead = -0.5 * n if attack is None else (attack - head) / ratio
+        return delay + (1.0 - ratio) * ahead
+
+    def _burst_needs_delay(self, head: float, rate: float, ahead: float) -> bool:
+        """Pitch up, a splice goes back over what was just played, and a burst among it was heard twice ("t-t", one word
+        in five with Pitch Clean). Is one waiting ahead of the head for which the delay left is too short to get well past
+        it before the next splice? Then the splice comes now, in the quiet before it."""
+        attack = self._attack_between(head + 3.0 * self.ATTACK_CELL, float(self._written), latest=True)
+        if attack is None:
+            return False
+        return ahead + rate * (attack - head + self.ATTACK_CLEAR) / (1.0 - rate) < self.lower_bound
 
     def _read_slice(self, start: int, length: int, out: np.ndarray) -> None:
         idx = start & self.MASK
@@ -768,7 +843,8 @@ class CubicPeriodLockedPitchShifter:
         # Only jumps that land inside [SPLICE_MIN, SPLICE_MAX] compete: the best match outside was clamped onto the
         # limit, a jump to a random phase (a crackle) instead of the best match that fits.
         if search_dir == -1:
-            lo, hi = 0, int(self.delay_a - self.MIN_JUMP - self.SPLICE_MIN)
+            lo = int(math.ceil(self.delay_a - self.MIN_JUMP - self.SPLICE_MAX))  # (> 0 after waiting for an attack)
+            hi = int(self.delay_a - self.MIN_JUMP - self.SPLICE_MIN)
         else:
             lo, hi = int(math.ceil(self.delay_a + self.MAX_JUMP - self.SPLICE_MAX)), len(norm_corr) - 1
         lo, hi = max(lo, 0), min(hi, len(norm_corr) - 1)
@@ -898,11 +974,17 @@ class CubicPeriodLockedPitchShifter:
             # bound and into the hard delay limits, which clamped it, a jump of up to ~20 samples (a phase break heard
             # as a crackle) on most splices of the higher presets.
             ahead = self.delay_a + rate * float(n + self.XFADE_LEN)
-            if rate > 0.0 and ahead > self.upper_bound:
+            head = float(self._written - n) - self.delay_a  # the position head A reads next
+            if rate > 0.0 and ahead > self.upper_bound and not (
+                # The jump would go over the burst of a consonant, which then was not heard at all (one in seven at -4
+                # semitones, one in five at -7: "back" became "ba"): put it off until head A has played the burst
+                ahead < self.ATTACK_WAIT_BOUND
+                and self._attack_between(head - 4.0 * self.ATTACK_CELL, head + self.MAX_JUMP) is not None
+            ):
                 self.delay_b = self._find_period_locked_delay(w, search_dir=-1)
                 self.xfade_pos = 0
                 self.upper_bound = self.UPPER_BOUND + self._next_bound_jitter()
-            elif rate < 0.0 and ahead < self.lower_bound:
+            elif rate < 0.0 and (ahead < self.lower_bound or self._burst_needs_delay(head, rate, ahead)):
                 self.delay_b = self._find_period_locked_delay(w, search_dir=1)
                 self.xfade_pos = 0
                 self.lower_bound = self.LOWER_BOUND + 0.5 * self._next_bound_jitter()
@@ -1591,6 +1673,8 @@ class ONNXVoiceStreamer:
     HUBERT_LENGTH_NAME = "sample_length"  # its input's free dimension, in the vec-768-layer-12.onnx everyone uses
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
+    BACKLOG_SAMPLES = 30720  # 640 ms of speech waiting to be converted: too much, only the newest BACKLOG_KEPT is
+    BACKLOG_KEPT = 16320     # 340 ms (one hop and the chunk after it, 80 or 160 ms at a time alike)
     DIRECT_HOP = 1024        # a model that is not RVC converts this much at a time (21 ms at 48 kHz)
     DIRECT_WINDOW = 4096     # and hears this much of the newest sound for it
     DIRECT_PREROLL_MIN_MS = 20.0  # and its output starts this long after the first of them, at least
@@ -1603,6 +1687,12 @@ class ONNXVoiceStreamer:
     PREROLL_MAX_MS = 160.0
     PREROLL_FACTOR = 1.3
     PREROLL_EXTRA_MS = 15.0
+    # A conversion slower than PREROLL_MIN_MS now and then (a game that compiles shaders or loads a level) leaves a hole
+    # in a word. The second within HITCH_HOLD_S widens the margin that is kept in the pauses to what covers them, until
+    # none came for that long.
+    HITCH_HOLD_S = 180.0
+    HITCH_APART_S = 2.0      # slow conversions closer together are one hitch
+    HITCH_MARGIN_MAX_MS = 250.0
     # How often the worker looks for a whole chunk. With time.sleep, which is exact: Event.wait(0.005) takes 16 ms on
     # Windows, and a chunk picked up that late came out of the output margin (with the GPU full the margin was down to
     # 0 ms at its lowest over 40 s of speech, and 16 ms or more is left now)
@@ -1614,7 +1704,23 @@ class ONNXVoiceStreamer:
     F0_MAX_HZ = 1100.0
     YIN_THRESHOLD = 0.15        # a dip of the normalised difference below this is a period
     BROKEN_AFTER = 5            # conversions failed in a row (0.8 s of speech): the model will not recover by itself
+    HANGOVER_CHUNKS = 2         # chunks still converted after the voiced end of a word
+    MEAN_F0_KEEP = 0.88         # how much of the speaker's mean pitch and level so far stays with each chunk
+    MEAN_LEVEL_KEEP = 0.90
     YIN_LOOSE_THRESHOLD = 0.35  # no dip that deep: the deepest one still counts if it is below this (breathy voice)
+
+    # The quicker AI voice (a switch in Settings): 80 ms of speech at a time, 80 ms less delay. The models hear as much
+    # sound as ever, only more of it from the past, so both keep the shapes they were loaded with and it can be switched
+    # while the voice plays. Measured with a real voice on an RTX 5060: as close to the conversion of the whole recording
+    # as with 160 ms, 184 ms behind the mic instead of 263, for 21% of the GPU instead of 16% (12% without a voice).
+    QUICK_SIZES = {
+        "HOP_SAMPLES": 3840, "CHUNK_SAMPLES": 4800, "CTX_SAMPLES_48K": 7680,
+        "HOP_SAMPLES_16K": 1280, "CHUNK_SAMPLES_16K": 1600, "CTX_SAMPLES_16K": 2560, "HUBERT_PAST_16K": 11520,
+        "CHUNK_FRAMES_100HZ": 10, "CTX_FRAMES_100HZ": 16,
+        # what is counted in chunks lasts as long as before
+        "HANGOVER_CHUNKS": 4, "BROKEN_AFTER": 10, "PEAK_DECAY": 0.99, "MEAN_F0_KEEP": 0.938, "MEAN_LEVEL_KEEP": 0.949,
+    }
+    QUICK_CONVERT_MS = 40.0  # half of its hop: a PC that needs longer for a chunk keeps the usual sizes
 
     _slow_gpu = False  # found by the first model loaded (see SLOW_CONVERT_MS), and true for the next ones too
 
@@ -1645,6 +1751,11 @@ class ONNXVoiceStreamer:
         self.error_count = 0
         self._failed_in_a_row = 0
         self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
+        self._block: int = 256  # and how much it takes at a time
+        self.quick = False  # the quicker AI voice is wanted (see QUICK_SIZES)
+        self.quick_fits = False  # and the PC converts quickly enough for it
+        self._resized = False  # the sizes change: the callback starts the output afresh, as after a pause
+        self._long_past = False  # HuBERT hears HUBERT_PAST_16K, not CTX_SAMPLES_16K
         self.loaded_path = ""  # the model file currently loaded ("" when none)
         self.load_message = ""  # what the load of that model said ("RVC Loaded on ...")
         # After a pause the callback publishes where the new audio starts (then bumps the generation); the worker skips
@@ -1655,6 +1766,7 @@ class ONNXVoiceStreamer:
         self.fell_behind = 0  # times speech was skipped because the conversions could not keep up with it
         self._skipped_at: Tuple[float, ...] = ()  # time.monotonic() of the last three of them
         self._convert_peak_ms: float = 0.0  # the slowest recent conversion (decays; see _update_preroll)
+        self._hitch: Tuple[float, float, bool] = (0.0, 0.0, False)  # when, how many ms, and not the first (HITCH_HOLD_S)
         self._update_preroll(0.0)
 
         # Precompute raised-cosine overlap-add crossfade envelopes
@@ -1704,6 +1816,30 @@ class ONNXVoiceStreamer:
         self.current_pitch_semitones = float(semitones)
         self.current_formant_semitones = float(formant_semitones)
 
+    def set_quick(self, on: bool) -> None:
+        """Switches the quicker AI voice on or off, also while the voice plays: that costs a gap as short as the delay."""
+        if bool(on) == self.quick:
+            return
+        self.quick = bool(on)
+        self.quick_fits = self._quick_enough()  # (it may have been given up: tried again)
+        self._resized = True
+
+    def _quick_enough(self) -> bool:
+        return 0.0 < (self.convert_ms or self._convert_peak_ms) <= self.QUICK_CONVERT_MS
+
+    def _size_chunks(self) -> None:
+        """Takes up the sizes the voice is converted in from now on. The worker's (or done while there is none)."""
+        quick = self.quick and self.quick_fits and self.is_rvc
+        for name, value in self.QUICK_SIZES.items():
+            if quick:
+                setattr(self, name, value)
+            else:
+                self.__dict__.pop(name, None)  # (the class has the usual ones)
+        past = self.HUBERT_PAST_16K if self._long_past else self.CTX_SAMPLES_16K
+        if len(self._ctx_16k) != past:
+            self._ctx_16k = np.zeros(past, dtype=np.float32)
+        self._out_ring._target_cushion = self.hop_samples
+
     def _reset_stream_state(self) -> None:
         self._ctx_16k.fill(0.0)
         self._rnd_cache = None
@@ -1729,7 +1865,7 @@ class ONNXVoiceStreamer:
         self._stop_worker()
         self._in_ring.reset()
         self._out_ring.reset()
-        self._out_ring._target_cushion = self.hop_samples
+        self._size_chunks()
         self._reset_stream_state()
         stop = threading.Event()
         self._stop_event = stop
@@ -1789,7 +1925,7 @@ class ONNXVoiceStreamer:
                 self._mean_log_f0 = curr_log_mean
                 self._slow_chunk_rms = max(chunk_rms, 0.008)
                 self._prosody_primed = True
-            self._mean_log_f0 = 0.88 * self._mean_log_f0 + 0.12 * curr_log_mean
+            self._mean_log_f0 = self.MEAN_F0_KEEP * self._mean_log_f0 + (1.0 - self.MEAN_F0_KEEP) * curr_log_mean
 
             # Subtle prosodic expressiveness when shifting up (e.g. male -> female RVC)
             range_scale = 1.08 if self.current_pitch_semitones > 1.5 else (0.95 if self.current_pitch_semitones < -1.5 else 1.0)
@@ -1852,9 +1988,9 @@ class ONNXVoiceStreamer:
 
     def _phase_locked_splice(self, synth_full: np.ndarray, prev_tail: Optional[np.ndarray]) -> np.ndarray:
         """
-        Extracts CHUNK_SAMPLES (8640) from context-padded synth_full (12480), starting at index CTX_SAMPLES_48K
-        (3840) or up to MAX_WSOLA_LAG samples before it, wherever its head best matches ``prev_tail`` (WSOLA phase
-        locking by cross-correlation). Read at one constant offset, so the pitch is exactly the model's.
+        Extracts CHUNK_SAMPLES from context-padded synth_full (12480), starting at index CTX_SAMPLES_48K or up to
+        MAX_WSOLA_LAG samples before it, wherever its head best matches ``prev_tail`` (WSOLA phase locking by
+        cross-correlation). Read at one constant offset, so the pitch is exactly the model's.
         """
         total_chunk = self.CHUNK_SAMPLES
         idx0 = self.CTX_SAMPLES_48K
@@ -1915,7 +2051,7 @@ class ONNXVoiceStreamer:
         self, synth: np.ndarray, raw_chunk: np.ndarray, pitch_18: np.ndarray, chunk_rms: float
     ) -> np.ndarray:
         """
-        Post-vocoder acoustic conditioning on the 180 ms (8640-sample) chunk:
+        Post-vocoder acoustic conditioning on the chunk (180 ms, or 100 with the quicker voice):
           1. Delay-aligned unvoiced sibilant (/s/, /sh/, /f/) & plosive (/p/, /t/, /k/) high-band bypass
           2. Pitch-synchronous glottal chink aspiration air (5.0 - 10.8 kHz modulated by glottal pulses)
           3. Lombard vocal-effort dynamic spectral tilt & smooth syllable envelope restoration
@@ -1936,7 +2072,7 @@ class ONNXVoiceStreamer:
             emphasized[1:] = raw_hf[1:] - 0.35 * raw_hf[:-1]
             raw_hf = emphasized
 
-        # Per-frame (18 x 480 samples = 10 ms) unvoiced consonant blend mask, all frames at once
+        # Per-frame (480 samples = 10 ms) unvoiced consonant blend mask, all frames at once
         frame_len = 480
         n_frames = min(len(pitch_flat), n // frame_len)
         frames = raw_chunk[: n_frames * frame_len].reshape(n_frames, frame_len)
@@ -1975,7 +2111,8 @@ class ONNXVoiceStreamer:
         # tremolo is one more periodic pattern that makes a voice sound machine-made.)
 
         # 3. Lombard Effort-Coupled Spectral Tilt & Smooth Dynamic Envelope Following
-        self._slow_chunk_rms = 0.90 * self._slow_chunk_rms + 0.10 * max(chunk_rms, 0.008)
+        keep = self.MEAN_LEVEL_KEEP
+        self._slow_chunk_rms = keep * self._slow_chunk_rms + (1.0 - keep) * max(chunk_rms, 0.008)
         effort = float(np.clip((chunk_rms - self._slow_chunk_rms) / (self._slow_chunk_rms + 0.012), -0.8, 1.0))
         tilt_coeff = float(np.clip(-0.14 * effort, -0.16, 0.16))
         if abs(tilt_coeff) > 0.01 and n > 1:
@@ -2005,9 +2142,8 @@ class ONNXVoiceStreamer:
 
     def _rvc_worker_loop(self, stop: Optional[threading.Event] = None) -> None:
         stop = stop or self._stop_event
-        hop = self.HOP_SAMPLES
         overlap = self.OVERLAP_SAMPLES
-        total_chunk = self.CHUNK_SAMPLES
+        hop, total_chunk = self.HOP_SAMPLES, self.CHUNK_SAMPLES
         prev_tail: Optional[np.ndarray] = None
         seen_generation = self._feed_generation
 
@@ -2021,8 +2157,10 @@ class ONNXVoiceStreamer:
             generation = self._feed_generation
             if generation != seen_generation:
                 # the callback paused (mute / bypass / AI off) and resumed: speech still queued from before the pause
-                # must not be converted and played now
+                # must not be converted and played now. (Or the quicker voice was switched on or off.)
                 seen_generation = generation
+                self._size_chunks()
+                hop, total_chunk = self.HOP_SAMPLES, self.CHUNK_SAMPLES
                 self._in_ring.skip_to(self._resume_write_pos)
                 prev_tail = None
                 self._reset_stream_state()
@@ -2036,15 +2174,22 @@ class ONNXVoiceStreamer:
                 continue
 
             # Real-Time Bound: If input accumulated a large backlog, skip older samples
-            if avail > hop * 4:
-                self._in_ring.skip_to_latest(total_chunk + hop)
+            if avail > self.BACKLOG_SAMPLES:
                 self.fell_behind += 1
                 self._skipped_at = (*self._skipped_at[-2:], time.monotonic())
+                if hop < type(self).HOP_SAMPLES and self._skips_often():
+                    # the quicker voice is too much for this PC (with this game): back to the usual one, which gets a
+                    # fair try. (The output has run dry long ago: it starts again with the new sizes.)
+                    self.quick_fits = False
+                    self._skipped_at = ()
+                    self._size_chunks()
+                    hop, total_chunk = self.HOP_SAMPLES, self.CHUNK_SAMPLES
+                self._in_ring.skip_to_latest(self.BACKLOG_KEPT)
                 prev_tail = None
                 self._reset_stream_state()
 
             try:
-                # Read total_chunk (180ms) and advance by hop (160ms) so consecutive chunks share 20ms overlap
+                # Read total_chunk and advance by hop so consecutive chunks share 20ms overlap
                 chunk = self._in_ring.peek_chunk(total_chunk)
                 self._in_ring.advance_read(hop)
 
@@ -2053,7 +2198,9 @@ class ONNXVoiceStreamer:
 
                 # Extract Pitch & Energy for Unvoiced-Consonant-Aware Voice Activity Gate
                 chunk_rms = float(np.sqrt(np.mean(chunk * chunk) + 1e-12))
-                nsff0, pitch = self._extract_f0(audio_16k, target_len=18, semitones=self.current_pitch_semitones)
+                nsff0, pitch = self._extract_f0(
+                    audio_16k, target_len=self.CHUNK_FRAMES_100HZ, semitones=self.current_pitch_semitones
+                )
                 voiced_frames = int(np.count_nonzero(pitch > 1))
 
                 # Detect unvoiced consonants (/s/, /sh/, /f/, /p/, /t/, /k/) via high-frequency energy & crest factor
@@ -2064,7 +2211,8 @@ class ONNXVoiceStreamer:
                 has_unvoiced_consonant = (chunk_rms >= 0.0045) and ((hf_rms / (chunk_rms + 1e-7) > 0.42) or (crest > 4.5))
 
                 if voiced_frames > 0 or has_unvoiced_consonant:
-                    self._speech_hangover = 2 if voiced_frames > 0 else max(self._speech_hangover, 1)
+                    held = self.HANGOVER_CHUNKS
+                    self._speech_hangover = held if voiced_frames > 0 else max(self._speech_hangover, held // 2)
                 elif self._speech_hangover > 0 and chunk_rms >= 0.0035:
                     self._speech_hangover -= 1
                 else:
@@ -2078,12 +2226,18 @@ class ONNXVoiceStreamer:
                     # Keep 16 kHz context updated even during silence transitions
                     self._remember_past(audio_16k)
                     self._prev_env_gain = 0.0
+                    quiet = np.zeros(hop, dtype=np.float32)
+                    spoken = 0
                     if prev_tail is not None and len(prev_tail) == overlap:
-                        blended = np.concatenate([prev_tail * self._fade_out, np.zeros(hop - overlap, dtype=np.float32)])
-                        self._out_ring.write(blended)
+                        quiet[:overlap] = prev_tail * self._fade_out
                         prev_tail = None
-                    else:
-                        self._out_ring.write(np.zeros(hop, dtype=np.float32))
+                        spoken = overlap
+                    # More is waiting to be played than the margin asks for: the conversions stalled (a game loading a
+                    # map holds the GPU for a moment), the output ran dry, and everything said since was played that much
+                    # later. For good: after one stall of 0.4 s the voice was half a second late for the rest of the
+                    # match. A pause in the speech is where it catches up, by being that much shorter.
+                    late = self._out_ring.available_read() - self._margin_to_keep() - self._block
+                    self._out_ring.write(quiet[: max(spoken, hop - max(late, 0))])
                     continue
 
                 # Humanize F0 (micro-jitter, pitch-range expansion) & apply Schmitt-trigger coarse hysteresis
@@ -2104,6 +2258,7 @@ class ONNXVoiceStreamer:
                 synth = self._apply_bio_acoustics(synth, chunk, pitch_h, chunk_rms)
                 self.convert_ms = (time.perf_counter() - t_convert) * 1000.0
                 self._update_preroll(self.convert_ms)
+                self._note_hitch(self.convert_ms)
                 if self._feed_generation != seen_generation:
                     continue  # this chunk is from before a pause that ended while it was converted: drop it
                 if stop.is_set():
@@ -2205,12 +2360,15 @@ class ONNXVoiceStreamer:
         """How much of the voice the loaded model converts at a time."""
         return self.HOP_SAMPLES if self.is_rvc else self.DIRECT_HOP
 
+    def _skips_often(self) -> bool:
+        skipped = self._skipped_at
+        return len(skipped) == 3 and time.monotonic() - skipped[0] <= self.GAPS_WITHIN_S
+
     def too_slow(self) -> str:
         """Why the AI voice has gaps, or "" while it keeps up (or only falls behind now and then: the PC woke from sleep,
         a game loaded a map)."""
         slow, hop_ms = self.convert_ms, self.hop_samples * 1000.0 / self.sr
-        skipped = self._skipped_at
-        if not self.active or slow <= hop_ms or len(skipped) < 3 or time.monotonic() - skipped[0] > self.GAPS_WITHIN_S:
+        if not self.active or slow <= hop_ms or not self._skips_often():
             return ""
         on = "processor" if self.session.get_providers()[0] == "CPUExecutionProvider" else "graphics card"
         return f"Every {hop_ms:.0f} ms of speech takes this PC's {on} {slow:.0f} ms to convert"
@@ -2232,11 +2390,33 @@ class ONNXVoiceStreamer:
         the time the reader reaches it, so the margin after the first hop must cover the slowest conversion (the first
         hop is usually a pause, written at once without the model). The output used to wait for two hops instead, a
         fixed 160 ms margin: 340 ms of delay plus the conversion even when the model takes 20 ms on a GPU. A margin
-        that turns out short costs one gap, after which the reader runs that much later and the margin holds."""
+        that turns out short costs one gap, after which the reader runs that much later: the margin then holds, until a
+        pause brings it back to _margin_to_keep."""
         self._convert_peak_ms = max(float(convert_ms), self._convert_peak_ms * self.PEAK_DECAY)
         margin = self.PREROLL_FACTOR * self._convert_peak_ms + self.PREROLL_EXTRA_MS
         margin = min(max(margin, self.PREROLL_MIN_MS if self.is_rvc else self.DIRECT_PREROLL_MIN_MS), self.PREROLL_MAX_MS)
         self._out_ring.preroll = int(margin * self.sr / 1000.0)
+
+    def _note_hitch(self, convert_ms: float) -> None:
+        if convert_ms <= self.PREROLL_MIN_MS:
+            return
+        now = time.monotonic()
+        at, slowest, again = self._hitch
+        if now - at > self.HITCH_HOLD_S:
+            slowest, again = 0.0, False
+        elif now - at > self.HITCH_APART_S:
+            again = True
+        self._hitch = (now, max(slowest, convert_ms), again)
+
+    def _margin_to_keep(self) -> int:
+        """How much of what is queued a pause leaves (in samples): the pre-roll. More when conversions hitch again and
+        again: cut down to the pre-roll after each, every one of them broke a word, where only the first used to. One
+        stall in a long while is not worth being late for."""
+        at, slowest, again = self._hitch
+        if not again or time.monotonic() - at > self.HITCH_HOLD_S:
+            return self._out_ring.preroll
+        margin = min(slowest + self.PREROLL_EXTRA_MS, self.HITCH_MARGIN_MAX_MS)
+        return max(self._out_ring.preroll, int(margin * self.sr / 1000.0))
 
     def _join_head(self, prev_tail: Optional[np.ndarray], head: np.ndarray) -> np.ndarray:
         """The chunk's first 20 ms crossfaded with the previous chunk's last 20 ms (or faded in when there is none).
@@ -2271,7 +2451,8 @@ class ONNXVoiceStreamer:
         """
         Converts one 180 ms chunk at 48 kHz through HuBERT and the RVC generator, returning CHUNK_SAMPLES (8640).
         Both hear some of the past before it (no added latency): the generator 80 ms, HuBERT 640 ms on a GPU. The
-        result is joined to the previous chunk by phase-locked WSOLA splicing.
+        result is joined to the previous chunk by phase-locked WSOLA splicing. (The quicker voice: 100 ms chunks, and
+        80 ms more of the past for both.)
         """
         total_chunk = self.CHUNK_SAMPLES
         if audio_16k is None:
@@ -2290,7 +2471,7 @@ class ONNXVoiceStreamer:
         feats_50hz = self.hubert_session.run(None, {self.hubert_input_name: h_inp})[0]
         if feats_50hz.ndim == 2:
             feats_50hz = feats_50hz[np.newaxis, ...]
-        if use_ctx:  # the generator gets the last 80 ms of the past, as many frames as ever: its cost stays the same
+        if use_ctx:  # the generator gets the end of the past, as many frames as ever: its cost stays the same
             feats_50hz = feats_50hz[:, -(self.TOTAL_FRAMES_100HZ // 2) :]
 
         # Smooth 100 Hz feature interpolation (replaces staircase np.repeat)
@@ -2363,7 +2544,7 @@ class ONNXVoiceStreamer:
                 value = np.array([0])
             else:
                 # Persistent shifting flow noise: overlapping frames share identical noise realization
-                hop_frames = 16  # 160 ms @ 100 Hz
+                hop_frames = self.HOP_SAMPLES // 480  # at 100 Hz
                 if self._rnd_cache is None or self._rnd_cache.shape != (1, channels, frames):
                     self._rnd_cache = self._rng.standard_normal((1, channels, frames)).astype(np.float32)
                 elif frames > hop_frames:
@@ -2438,6 +2619,8 @@ class ONNXVoiceStreamer:
         self.error_count = 0
         self._failed_in_a_row = 0
         self.last_error = ""
+        self.quick_fits = False  # found out below
+        self._size_chunks()
         try:
             self.session = self._open_session(model_path)
             inputs = self.session.get_inputs()
@@ -2467,8 +2650,9 @@ class ONNXVoiceStreamer:
                     return False, "NEED_HUBERT:RVC model detected! HuBERT base model (vec-768-layer-12.onnx) is required."
 
                 on_gpu = self.session.get_providers()[0] != "CPUExecutionProvider"
-                past = self.HUBERT_PAST_16K if on_gpu and not ONNXVoiceStreamer._slow_gpu else self.CTX_SAMPLES_16K
-                self._ctx_16k = np.zeros(past, dtype=np.float32)
+                self._long_past = on_gpu and not ONNXVoiceStreamer._slow_gpu
+                self._size_chunks()
+                past = len(self._ctx_16k)
                 self.hubert_session = self._open_session(
                     hubert_path, {self.HUBERT_LENGTH_NAME: past + self.CHUNK_SAMPLES_16K + 320}
                 )
@@ -2482,11 +2666,12 @@ class ONNXVoiceStreamer:
                     self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
                     # and once more, timed (the first run includes compiling the kernels): it sizes the output margin
                     test_ms = float("inf")
+                    enough = self.QUICK_CONVERT_MS if on_gpu else self.SLOW_CONVERT_MS
                     for _ in range(3):  # (the best of a few when it looks slow: a game may be loading a map right now)
                         t_test = time.perf_counter()
                         self._convert(np.zeros(self.CHUNK_SAMPLES, dtype=np.float32))
                         test_ms = min(test_ms, (time.perf_counter() - t_test) * 1000.0)
-                        if test_ms <= self.SLOW_CONVERT_MS:
+                        if test_ms <= enough:
                             break
                     if test_ms > self.SLOW_CONVERT_MS and past > self.CTX_SAMPLES_16K:
                         # (loaded again from scratch: DirectML crashes when the newer of two sessions is let go)
@@ -2495,6 +2680,7 @@ class ONNXVoiceStreamer:
                         return self.load_model(model_path)
                     self._convert_peak_ms = 0.0
                     self._update_preroll(test_ms)
+                    self.quick_fits = self._quick_enough()
                 except Exception as exc:
                     self.unload()
                     return False, f"The voice model could not run a test chunk ({type(exc).__name__}: {exc})."
@@ -2569,8 +2755,8 @@ class ONNXVoiceStreamer:
         return None
 
     def delay_ms(self) -> float:
-        """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms), and the
-        output starts the pre-roll after the first hop is queued, so the first sample of each hop comes out
+        """How far the AI voice runs behind the mic. A chunk is converted once all of it has arrived (180 ms, or 100 with
+        the quicker voice), and the output starts the pre-roll after the first hop is queued, so the first sample of each hop comes out
         (CHUNK + pre-roll) / rate later (240 ms at 48 kHz with a fast model: 60 ms of pre-roll), plus the conversion
         itself. A model that is not RVC converts 21 ms at a time instead (about 45 ms with a fast one)."""
         if not self.active:
@@ -2593,6 +2779,7 @@ class ONNXVoiceStreamer:
         self._skipped_at = ()
         self.convert_ms = 0.0
         self._convert_peak_ms = 0.0
+        self._hitch = (0.0, 0.0, False)
         self._stop_worker()
         self.loaded_path = ""
         self.load_message = ""
@@ -2700,11 +2887,13 @@ class ONNXVoiceStreamer:
         # 0. The callback stopped feeding us for a while (mic muted, bypass, AI voice switched off): whatever is still
         #    queued for output is speech from before that pause. Drop it instead of playing it on resume.
         now = time.perf_counter()
-        if now - self._last_feed_t > self.STALE_OUTPUT_S:
+        if now - self._last_feed_t > self.STALE_OUTPUT_S or self._resized:
+            self._resized = False
             self._out_ring.discard_unread()
             self._resume_write_pos = self._in_ring._write_pos  # first, then the generation the worker watches
             self._feed_generation += 1
         self._last_feed_t = now
+        self._block = len(x)
 
         # 1. Enqueue incoming microphone audio to the neural inference queue
         self._in_ring.write(x)
@@ -2757,6 +2946,10 @@ class RealTimeDSPChain:
     HF_HISTORY = 8192  # > the pitch shifter's longest delay (~2000) + the largest block (2048)
     LIMIT_CEILING = 0.891  # -1.0 dBFS: the output never goes past it
     LIMIT_KNEE = 0.5       # -6 dBFS: below it the output stage is exactly linear
+    # A voice louder than this is turned down before it gets there, at once, and comes back up after a while
+    RIDE_PEAK = 0.8
+    RIDE_HOLD_S = 0.05
+    RIDE_RELEASE_S = 0.2
     # The gate opens at the preset's threshold and only closes once the level has stayed GATE_HYSTERESIS below it for
     # GATE_HOLD_S. With one threshold and no hold, a level hovering at it (a word's tail, a fan or a hum near the
     # threshold) flipped the gate open and shut block by block: the fast attack pumped the gain up a little each time
@@ -2824,11 +3017,25 @@ class RealTimeDSPChain:
         self._hf_hist = np.zeros(self.HF_HISTORY, dtype=np.float32)
         self._hf_hist_pos: int = 0
         self._hf_aligned = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        # How much of the band to restore, sample by sample at the same positions, and how late both are read
+        self._restore_hist = np.zeros(self.HF_HISTORY, dtype=np.float32)
+        self._restore_ramp = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._quick_steps = np.minimum(self._gate_attack_len, np.arange(1, MAX_BLOCK_SIZE + 1)).astype(np.float32)
+        self._restore_delay: int = 0
+        self._restore_quiet: int = self.HF_HISTORY  # samples recorded since the last one to restore
+        self._restore_fade_in = False
         self._scratch_a = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._scratch_b = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._time_steps = np.arange(MAX_BLOCK_SIZE, dtype=np.float32) / float(sample_rate)
         self._ramp_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)  # 1..n: per-sample gain ramps
+        # A noise nobody can hear (-300 dBFS), added to what goes into the filters. In silence (the mic muted, the gate
+        # shut) their feedback shrinks into denormal numbers, which the CPU computes many times slower, and rounding
+        # keeps it there: a player who said nothing cost five times as much as one who talked, for as long as it lasted
+        # (Omen on an efficiency core: 0.42 ms per block speaking, 2.1 ms after 12 s of silence; now 0.28).
+        self._hush = (1e-15 * np.random.default_rng(1).standard_normal(MAX_BLOCK_SIZE)).astype(np.float32)
         self._limit_scratch = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
+        self._ride: float = 1.0        # the gain ride the last block ended on (1.0: not turned down)
+        self._ride_hold_s: float = 0.0
 
         # Atomic RCU snapshot pointer
         self._snapshot: DSPImmutableSnapshot = self._compile_snapshot(VoiceParameters())
@@ -2924,24 +3131,84 @@ class RealTimeDSPChain:
         """Designs and keeps the filters these parameters need without applying them."""
         self._compile_snapshot(params, pin=True)
 
-    def _blend_ramped(
-        self, x: np.ndarray, src: np.ndarray, prev: float, new: float, duck: float, x_band: np.ndarray,
-        scratch_a: np.ndarray, scratch_b: np.ndarray,
-    ) -> None:
-        """In place: x = x - duck * b * x_band + src * b, with b ramping linearly from ``prev`` to ``new`` over the
-        block (ends exactly at ``new``): ``src`` crossfaded in over ``x_band``, the same band of x, and the rest of x
-        left alone. No allocation; skipped while both amounts are negligible."""
-        if prev <= 0.01 and new <= 0.01:
-            return
-        n = len(x)
-        b = scratch_b
-        np.multiply(self._ramp_steps[:n], (new - prev) / n, out=b)
-        np.add(b, prev, out=b)
-        np.multiply(src, b, out=scratch_a)
-        np.add(x, scratch_a, out=x)
+    @staticmethod
+    def _blend_band(x: np.ndarray, src: np.ndarray, b: np.ndarray, duck: float, x_band: np.ndarray, scratch: np.ndarray) -> None:
+        """In place: x = x - duck * b * x_band + src * b: ``src`` crossfaded in over ``x_band``, the same band of x, by
+        the amounts ``b`` (used up), and the rest of x left alone. No allocation."""
+        np.multiply(src, b, out=scratch)
+        np.add(x, scratch, out=x)
         np.multiply(b, -duck, out=b)
         np.multiply(b, x_band, out=b)
         np.add(x, b, out=x)
+
+    def _note_restore(self, amount: float, n: int) -> None:
+        """Records how much of the consonant band just recorded is to be restored: up from the last block's amount within
+        1 ms (the edge of a burst), down across the block."""
+        prev, ramp = self._prev_restore, self._restore_ramp[:n]
+        if amount > 0.01 or prev > 0.01:
+            self._restore_quiet = 0
+        else:
+            self._restore_quiet = min(self._restore_quiet + n, self.HF_HISTORY)
+            amount = prev = 0.0
+        if amount > prev:
+            np.multiply(self._quick_steps[:n], (amount - prev) / float(self._quick_steps[n - 1]), out=ramp)
+        else:
+            np.multiply(self._ramp_steps[:n], (amount - prev) / n, out=ramp)
+        np.add(ramp, prev, out=ramp)
+        self._history_append(self._restore_hist, (self._hf_hist_pos - n) & (self.HF_HISTORY - 1), ramp)
+        self._prev_restore = amount
+
+    def _restore_consonants(self, x: np.ndarray, x_band: np.ndarray, semitones: float, scratch: np.ndarray) -> None:
+        """Mixes the recorded band, by the recorded amounts, into the pitched voice, as late as the shifter plays it.
+
+        Both are read at one delay, which stays put for as long as there is something to restore. The band used to be
+        read at each block's own delay (it moves by 55-150 samples per block, and by hundreds at a splice): a cut in it
+        at every block edge, a faint crackle below 3.5 kHz under every "s". And the amount was the one of the block
+        coming in, not of the one coming out ~20 ms later: by the time a burst was played its restore was over."""
+        n = len(x)
+        shifter = self.human_shifter
+        if abs(semitones) >= 0.05:
+            late = max(int(shifter.delay_at_the_next_attack(semitones, n)), 1)
+        else:
+            late = 0  # nothing shifted: the voice is not delayed
+        if self._restore_quiet >= max(late, self._restore_delay) + n:  # nothing to restore, whichever delay is used
+            self._restore_delay = late
+            self._restore_fade_in = False
+            return
+        amounts = self._restore_ramp[:n]
+        self._history_read(self._restore_hist, self._hf_hist_pos - n - self._restore_delay, amounts)
+        if late != self._restore_delay:
+            if float(amounts.max()) <= 0.01:  # between two consonants: follow the shifter
+                self._restore_delay = late
+                self._history_read(self._restore_hist, self._hf_hist_pos - n - late, amounts)
+                self._restore_fade_in = self._restore_fade_in or float(amounts[0]) > 0.01
+            elif (late == 0) != (self._restore_delay == 0):  # to or from a voice without pitch: over this block and the next
+                np.multiply(self._ramp_steps[:n], -1.0 / n, out=scratch)
+                np.add(scratch, 1.0, out=scratch)
+                np.multiply(amounts, scratch, out=amounts)
+        band = self._hf_aligned[:n]
+        self._history_read(self._hf_hist, self._hf_hist_pos - n - self._restore_delay, band)
+        if self._restore_fade_in:
+            np.multiply(self._ramp_steps[:n], 1.0 / n, out=scratch)
+            np.multiply(amounts, scratch, out=amounts)
+            self._restore_fade_in = False
+        if (late == 0) != (self._restore_delay == 0):
+            self._restore_delay = late
+            self._restore_fade_in = True
+        self._blend_band(x, band, amounts, 0.55, x_band, scratch)
+
+    @staticmethod
+    def _history_read(hist: np.ndarray, start: int, out: np.ndarray) -> None:
+        """Copies ``len(out)`` samples from position ``start`` (any integer) of a power-of-two history ring."""
+        n, h = len(out), len(hist)
+        start &= h - 1
+        stop = start + n
+        if stop <= h:
+            np.copyto(out, hist[start:stop])
+        else:
+            first = h - start
+            out[:first] = hist[start:]
+            out[first:] = hist[: stop - h]
 
     @staticmethod
     def _history_append(hist: np.ndarray, pos: int, x: np.ndarray) -> int:
@@ -3034,7 +3301,7 @@ class RealTimeDSPChain:
         x_2d = self._work_2d[:, :n]
         scratch_a = self._scratch_a[:n]
         scratch_b = self._scratch_b[:n]
-        np.copyto(x_2d[0], audio_in)
+        np.add(audio_in, self._hush[:n], out=x_2d[0])
 
         # 1. High-Pass Rumble + Low-Pass Filter fused in a single direct compiled C pass
         if snap.band_sos is self._band_sos_applied or self._band_sos_applied is None:
@@ -3082,6 +3349,7 @@ class RealTimeDSPChain:
             np.add(ramp, prev_gate, out=ramp)
             scratch_a[m:].fill(self.gate_env)
             np.multiply(x, scratch_a, out=x)
+        np.add(x, self._hush[:n], out=x)  # (again: a shut gate leaves nothing of the one above)
 
         # Consonant guard analysis (its restore is applied in step 4): the sibilant band filter and the slow level run
         # on every block, the AI voice's too, so switching the AI voice off neither replays a filter state frozen
@@ -3112,7 +3380,8 @@ class RealTimeDSPChain:
             self.human_shifter.record(x)  # (record, not process: a shift fading out must not reach the AI's input)
             self.formant_engine.record(x)
             self.reverb.go_idle()  # unused here: cleared once, so the switch back cannot replay the preset's old tail
-            self._prev_restore = 0.0  # nothing is restored on this path: the switch back ramps the restore in from 0
+            self._prev_restore = 0.0
+            self._note_restore(0.0, n)  # nothing is restored on this path
             self.duck_zi.fill(0.0)
             nxt = self._next_streamer
             if nxt is not None:
@@ -3166,19 +3435,7 @@ class RealTimeDSPChain:
             # mistuned edge on every syllable. Full restore from 15% high band (a /p/, /k/ or /t/ burst), none below 5%.
             plosive_blend = min(onset_crest * 0.45, 0.40) * min(max((sib_ratio - 0.05) * 10.0, 0.0), 1.0)
             restore = max(sibilant_blend, plosive_blend)
-            # The restore is read from the consonant band's history as late as the shifter's voice (its head delay at
-            # the block start, 10-38 ms), so the crisp edge lands on the consonant instead of before it: undelayed, every
-            # "s" and "t" arrived as a flam, a dry copy ahead of the shifted one
-            delay = int(self.human_shifter.delay_a) if abs(p.pitch_semitones) >= 0.05 else 0
-            hf_src = self._hf_aligned[:n]
-            start = (self._hf_hist_pos - n - delay) & (self.HF_HISTORY - 1)
-            stop = start + n
-            if stop <= self.HF_HISTORY:
-                np.copyto(hf_src, self._hf_hist[start:stop])
-            else:
-                first = self.HF_HISTORY - start
-                hf_src[:first] = self._hf_hist[start:]
-                hf_src[first:] = self._hf_hist[: stop - self.HF_HISTORY]
+            self._note_restore(restore, n)  # (applied when the shifter plays these samples, see _restore_consonants)
 
             # 4a. 4-Point Cubic Period-Locked WSOLA Pitch Shifter
             # Called even at 0 semitones (it then only records the input): a delay line left unfed while a pitch-0
@@ -3188,8 +3445,7 @@ class RealTimeDSPChain:
             # 4b. Minimum-Phase Cepstral Formant, Piriform Anchor & Glottal OQ Engine
             self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)  # same: keeps its window current
 
-            # Restore crisp natural sibilants and plosive attacks (ramped from the previous block's amount: a blend that
-            # jumps at the block edge is a gain step, a click). Only the band above 4.2 kHz is restored, for onsets
+            # Restore crisp natural sibilants and plosive attacks. Only the band above 4.2 kHz is restored, for onsets
             # too: the onset guard used to crossfade up to 40% of the whole unshifted input in at every syllable start
             # (14% of speech blocks, measured), so the player's real voice, at its real pitch, was heard as a ghost
             # under each word's attack. Above 4.2 kHz there is the consonant's crispness but little of the voice.
@@ -3199,8 +3455,7 @@ class RealTimeDSPChain:
             x_band = self._duck_2d[:, :n]
             np.copyto(x_band[0], x)
             _sosfilt(self.sib_sos, x_band, self.duck_zi)  # (every block, so its state is current when a restore starts)
-            self._blend_ramped(x, hf_src, self._prev_restore, restore, 0.55, x_band[0], scratch_a, scratch_b)
-            self._prev_restore = restore
+            self._restore_consonants(x, x_band[0], p.pitch_semitones, scratch_a)
 
             # 4c. Phase-Continuous Ring Modulator (In-place algebraic blend)
             # (the mix ramps from the last block's amount, so switching to or from a ring-mod preset fades the
@@ -3281,8 +3536,35 @@ class RealTimeDSPChain:
             np.add(scratch_a, prev_gain, out=scratch_a)
             np.multiply(x, scratch_a, out=x)
             self._applied_out_gain = gain
+        self._ride_gain(x, scratch_a)
         self._soft_limit(x, scratch_a, scratch_b)
         return x
+
+    def _ride_gain(self, x: np.ndarray, scratch: np.ndarray) -> None:
+        """In place: turns a loud voice down so that its peaks end at RIDE_PEAK, within 1 ms, and brings it back slowly
+        once it is quieter. The presets that add gain (the female ones up to 4.6 dB) sent a shout far into the soft
+        limiter below, which bends every peak: 14 to 21% distortion with a steady voice whose peaks are at 0.95, harsh
+        and buzzy. Normal speech never gets there and is left untouched. No allocation."""
+        n = len(x)
+        np.abs(x, out=scratch)
+        peak = float(scratch.max())
+        gain, wanted = self._ride, self.RIDE_PEAK / peak if peak > self.RIDE_PEAK else 1.0
+        if wanted >= 1.0 and gain >= 1.0:
+            return
+        if wanted <= gain:
+            new, self._ride_hold_s = wanted, self.RIDE_HOLD_S
+            np.multiply(self._quick_steps[:n], (new - gain) / float(self._quick_steps[n - 1]), out=scratch)
+        else:
+            self._ride_hold_s -= n / self.sr
+            new = gain
+            if self._ride_hold_s <= 0.0:
+                new = min(wanted, 1.0 - (1.0 - gain) * math.exp(-n / (self.RIDE_RELEASE_S * self.sr)))
+                if new > 0.999:
+                    new = 1.0
+            np.multiply(self._ramp_steps[:n], (new - gain) / n, out=scratch)
+        np.add(scratch, gain, out=scratch)
+        np.multiply(x, scratch, out=x)
+        self._ride = new
 
     def _soft_limit(self, x: np.ndarray, s_a: np.ndarray, s_b: np.ndarray) -> None:
         """In place: exactly linear up to LIMIT_KNEE, then the excess is bent smoothly (slope 1 at the knee, a Pade
@@ -3326,7 +3608,7 @@ class AudioEngineManager:
     so the audio thread never touches a UI object or emits a signal.
     """
 
-    MIC_LAYOUT_SWITCH_BLOCKS = 8  # ~43 ms at 256 samples: a stereo mic's channel choice changes only when it holds
+    MIC_LAYOUT_SWITCH_BLOCKS = 8  # ~43 ms at 256 samples: how a stereo mic's channels are mixed changes only when it holds
     # Hear Myself's ring jumps to the newest audio once more than this is queued (clock drift between the two devices);
     # never less than three blocks, or two unsynced streams one block apart (normal jitter) would trip it
     MONITOR_MAX_LAG = 1536
@@ -3345,6 +3627,7 @@ class AudioEngineManager:
         self.last_error = ""
         self.failed_device = ""  # the device last_error is about, when only one of them did not open
         self.dsp = RealTimeDSPChain(config.sample_rate)
+        self.apply_quick_ai()
         self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=self.MONITOR_MAX_LAG)
         self._stream_block_size: int = int(config.block_size)  # the block size the running streams were opened with
         self._stream_rate: int = int(config.sample_rate)  # and their sample rate
@@ -3376,7 +3659,6 @@ class AudioEngineManager:
         self.stream_latency_ms: Tuple[float, float] = (0.0, 0.0)  # driver buffering reported by PortAudio when it started
         self._current_out_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
-        self._scratch_layout = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # a stereo mic's channel change, crossfaded
         self._mute_gain: float = 1.0  # 1 = live, 0 = muted; a change is faded over one block
         self._bypass_applied: bool = False  # the bypass state the last block was sent in (a change is crossfaded)
         self._fade_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
@@ -3388,7 +3670,7 @@ class AudioEngineManager:
         self._skip_mix = np.zeros(WaitFreeSpscRingBuffer.SKIP_FADE, dtype=np.float32)  # the monitor callback's own
         self._scratch_out = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._silence = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # what the effects hear while muted (never written)
-        self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
+        self._mic_layout: int = -1       # stereo mic: 0 = the average of both channels, 1 = their sum (-1 = not yet)
         self._mic_layout_votes: int = 0  # consecutive blocks that asked for another layout
         self._fx_delay_avg: float = 0.0  # the pitch shifter's delay as the telemetry reports it (see read_telemetry)
 
@@ -3526,22 +3808,32 @@ class AudioEngineManager:
             return None, None
         return tuple(i if isinstance(i, int) and not isinstance(i, bool) and i >= 0 else None for i in ids)
 
-    def _layout_mix(self, layout: int, ch0: np.ndarray, ch1: np.ndarray, frames: int) -> np.ndarray:
-        """The mono signal a stereo mic layout gives: one channel (a view), or the average (in a scratch buffer)."""
-        if layout == 1:
-            return ch0
-        if layout == 2:
-            return ch1
-        mono = self._scratch_mono[:frames]
-        np.add(ch0, ch1, out=mono)
-        np.multiply(mono, 0.5, out=mono)
-        return mono
-
     def _count_bad_block(self, reason: str) -> None:
         """A block sent as silence instead of what the callback would have sent (logged by the bridge)."""
         self.callback_errors += 1
         if self.callback_errors == 1:
             self.last_callback_error = reason
+
+    @staticmethod
+    def _mic_layout_for(ch0: np.ndarray, ch1: np.ndarray, prev: int) -> int:
+        """How the two channels of a mic make one voice: 0 their average (a stereo mic: both hear the player), 1 their sum
+        (one has the voice, the other nothing or something else), or ``prev`` when this block says nothing about it.
+
+        An audio interface with the mic in input 1 has the noise of an empty preamp in input 2, not silence. Only a channel
+        at digital zero counted as empty, so the voice went out 6 dB down, for good. The sum brings it to its full level
+        whichever input it is on. (Taking the louder channel alone lost the voice: a hum on the other input was the louder
+        one between the words, and then in them too.) Between words there is only noise, or digital silence (headsets
+        with built-in noise suppression), and neither is a reason to change."""
+        e0, e1 = float(np.dot(ch0, ch0)), float(np.dot(ch1, ch1))
+        loud, quiet = (e0, e1) if e0 >= e1 else (e1, e0)
+        spoken = loud > 1e-5 * len(ch0)  # above -50 dBFS
+        if (spoken and quiet < 0.003 * loud) or (loud > 1e-7 and quiet < 1e-8):  # 25 dB apart, or one is empty
+            return 1
+        if prev < 0:
+            return 0
+        if spoken and quiet > 0.06 * loud and float(np.dot(ch0, ch1)) > 0.5 * math.sqrt(e0 * e1):
+            return 0  # within 12 dB, and the same sound
+        return prev
 
     def _primary_callback(self, indata: np.ndarray, outdata: np.ndarray, frames: int, time_info, status) -> None:
         t0 = time.perf_counter()
@@ -3557,22 +3849,10 @@ class AudioEngineManager:
             else:
                 ch0 = indata[:, 0]
                 ch1 = indata[:, 1]
-                e0 = float(np.dot(ch0, ch0))
-                e1 = float(np.dot(ch1, ch1))
                 prev_layout = self._mic_layout
-                if e0 > 1e-7 and e1 < 1e-8:
-                    wanted = 1
-                elif e1 > 1e-7 and e0 < 1e-8:
-                    wanted = 2
-                elif e0 <= 1e-7 and e1 <= 1e-7 and prev_layout >= 0:
-                    # nothing on either channel (headsets with built-in noise suppression send digital silence
-                    # between words): no evidence, so keep the choice. Voting for the average here moved a one-sided
-                    # mic to half level during every pause, and the next word started 6 dB down for ~43 ms.
-                    wanted = prev_layout
-                else:
-                    wanted = 0
-                # Hysteresis: a dead channel whose noise floor sits near the threshold would otherwise flip the
-                # layout block by block, and every flip is a 6 dB step (one channel vs. the average with silence)
+                wanted = self._mic_layout_for(ch0, ch1, prev_layout)
+                # Hysteresis: channels near one of the thresholds would otherwise change it block by block, and every
+                # change is a 6 dB step
                 if wanted == prev_layout:
                     self._mic_layout_votes = 0
                 else:
@@ -3580,17 +3860,16 @@ class AudioEngineManager:
                     if self._mic_layout_votes >= self.MIC_LAYOUT_SWITCH_BLOCKS or prev_layout < 0:
                         self._mic_layout = wanted
                         self._mic_layout_votes = 0
-                mono_in = self._layout_mix(self._mic_layout, ch0, ch1, frames)
-                if 0 <= prev_layout != self._mic_layout:
-                    # a real change of channel: crossfade the two over this block instead of stepping between them
-                    old = self._layout_mix(prev_layout, ch0, ch1, frames)
-                    mixed = self._scratch_layout[:frames]
+                mono_in = self._scratch_mono[:frames]
+                np.add(ch0, ch1, out=mono_in)
+                gain = 1.0 if self._mic_layout == 1 else 0.5
+                if 0 <= prev_layout != self._mic_layout:  # a real change: over this block instead of in one step
                     ramp = self._fade_gain[:frames]
-                    np.multiply(self._fade_steps[:frames], 1.0 / frames, out=ramp)
-                    np.subtract(mono_in, old, out=mixed)
-                    np.multiply(mixed, ramp, out=mixed)
-                    np.add(mixed, old, out=mixed)
-                    mono_in = mixed
+                    np.multiply(self._fade_steps[:frames], (2.0 * gain - 1.5) / frames, out=ramp)
+                    np.add(ramp, 1.5 - gain, out=ramp)
+                    np.multiply(mono_in, ramp, out=mono_in)
+                elif gain != 1.0:
+                    np.multiply(mono_in, gain, out=mono_in)
         else:
             mono_in = indata
         # meters through math on plain floats: no NumPy scalar objects (or their ufunc dispatch) per block
@@ -3768,6 +4047,7 @@ class AudioEngineManager:
         try:
             self.dsp = RealTimeDSPChain(self.config.sample_rate)
             self.dsp.update_parameters(self.config.current_params)
+            self.apply_quick_ai()
             # The AI model (and HuBERT, ~360 MB) is only loaded when the AI voice is on; switching it on later loads it
             # then (EngineBridge.set_flag). Loading it on every start costs seconds and memory for a voice not in use.
             self.onnx_message = ""
@@ -3839,7 +4119,9 @@ class AudioEngineManager:
             return True
         except Exception as exc:
             opening = self.primary_stream is None
-            self.stop_engine()
+            # The model stays loaded: the next try comes at once (back to the device that worked, a retry while a headset
+            # reconnects) and loaded it all over again each time, seconds of silence more
+            self.stop_engine(keep_ai_model=self._loaded_ai_to_keep() is not None)
             self.last_error = describe_audio_error(exc)
             self.failed_device = self._device_that_fails(in_idx, out_idx) if opening else ""
             if self.failed_device:
@@ -3933,6 +4215,7 @@ class AudioEngineManager:
         if not ok:
             return False, message
         new.set_pitch(old.current_pitch_semitones, old.current_formant_semitones)
+        new.set_quick(self.config.quick_ai)
         dsp = self.dsp
         dsp.switch_ai_streamer(new)  # the callback fades the current voice out over its next block, then switches
         deadline = time.perf_counter() + self.AI_SWITCH_WAIT_S
@@ -3943,6 +4226,12 @@ class AudioEngineManager:
             dsp._next_streamer = None
         old.unload()
         return True, message
+
+    def apply_quick_ai(self) -> None:
+        """Hands the switch for the quicker AI voice to the voice that plays, and to one about to take over."""
+        for streamer in (self.dsp.onnx_streamer, self.dsp._next_streamer):
+            if streamer is not None:
+                streamer.set_quick(self.config.quick_ai)
 
     def _loaded_ai_to_keep(self) -> Optional["ONNXVoiceStreamer"]:
         """The loaded AI model, when a restart would load that same one again (AI voice on, same file, same rate)."""
@@ -4086,13 +4375,8 @@ def run_audio_path_test(
     sd.wait()
     rec = np.asarray(rec, dtype=np.float32).reshape(len(rec), -1)
     if rec.shape[1] >= 2:
-        e0, e1 = float(np.dot(rec[:, 0], rec[:, 0])), float(np.dot(rec[:, 1], rec[:, 1]))
-        if e0 > 1e-7 and e1 < 1e-8:      # the same choice the callback makes
-            mic = rec[:, 0]
-        elif e1 > 1e-7 and e0 < 1e-8:
-            mic = rec[:, 1]
-        else:
-            mic = 0.5 * (rec[:, 0] + rec[:, 1])
+        layout = AudioEngineManager._mic_layout_for(rec[:, 0], rec[:, 1], -1)  # the same choice the callback makes
+        mic = (rec[:, 0] + rec[:, 1]) * (1.0 if layout == 1 else 0.5)
     else:
         mic = rec[:, 0]
     mic = np.ascontiguousarray(mic, dtype=np.float32)
@@ -4241,6 +4525,9 @@ class Win32HotkeyListener(threading.Thread):
     (emit a Qt signal from it): ``{"token", "kind", "suspended", "table", "registered", "errors", "reverted", "error"}``.
     A change Windows refuses (another program owns the combination) is put back to the previous combination, and its
     id is listed in ``reverted``. ``registered`` maps each bound hotkey id to whether Windows accepts it right now.
+
+    Every combination is also registered with the keys a player holds while moving (see ``hotkeys.held_variants``),
+    under ids of their own that ``callback_fn`` never sees.
     """
 
     WM_HOTKEY = 0x0312
@@ -4259,6 +4546,7 @@ class Win32HotkeyListener(threading.Thread):
     HK_BYPASS   = 105  # Ctrl + Alt + F9
     HK_MUTE     = 106  # Ctrl + Alt + F10
     HK_AI_VOICE = 107  # not set by default
+    HELD_ID = 1000     # the first combination of an action with Shift or Ctrl held is its id + 1000, the next + 2000 ...
 
     @staticmethod
     def default_table() -> Dict[int, Optional[Tuple[int, int]]]:
@@ -4278,6 +4566,7 @@ class Win32HotkeyListener(threading.Thread):
             bindings if bindings is not None else self.default_table()
         )
         self._active: Dict[int, Tuple[int, int]] = {}    # what Windows currently has registered for this thread
+        self._held: List[int] = []                       # ... and the ids registered for the same with Shift or Ctrl held
         self._suspended = False
         self._commands: "queue.SimpleQueue[tuple]" = queue.SimpleQueue()
         self._owner: Optional[int] = None
@@ -4330,6 +4619,7 @@ class Win32HotkeyListener(threading.Thread):
         unregistered before anything new is registered, so two actions can swap combinations. Returns the Win32 error
         for every combination Windows refused."""
         refused: Dict[int, int] = {}
+        self._drop_held()  # an action may be about to get a combination that one of these has
         for hk_id in list(self._active):
             if self._suspended or self._active[hk_id] != self._wanted.get(hk_id):
                 self._unregister(hk_id)
@@ -4340,6 +4630,31 @@ class Win32HotkeyListener(threading.Thread):
                     if error:
                         refused[hk_id] = error
         return refused
+
+    def _drop_held(self) -> None:
+        for held_id in self._held:
+            self._user32.UnregisterHotKey(None, held_id)
+        self._held.clear()
+
+    def _add_held(self) -> None:
+        """Walking (Shift) or crouched (Ctrl), a hotkey did nothing: Windows only reports the exact combination. So each
+        is registered with those held too, unless another action uses that combination; one that another program has
+        stays with it, and nobody needs to know."""
+        if self._suspended:
+            return
+        taken = {combo for combo in self._wanted.values() if combo is not None}
+        variants = [(variant, combo[0], hk_id + k * self.HELD_ID) for hk_id, combo in self._active.items()
+                    for k, variant in enumerate(hk.held_variants(combo), start=1)]
+        # Of two actions that could have a combination, the one with the fewest keys added to it, then with Shift added:
+        # with preset 1 on F1 and mute on Ctrl+F1, Ctrl+F1 while walking is still the mute
+        added = lambda v: v[0][0] ^ v[1]  # noqa: E731
+        variants.sort(key=lambda v: (bin(added(v)).count("1"), added(v) != self.MOD_SHIFT))
+        for variant, _mods, held_id in variants:
+            if variant in taken:
+                continue
+            if self._user32.RegisterHotKey(None, held_id, variant[0] | self.MOD_NOREPEAT, variant[1]):
+                self._held.append(held_id)
+                taken.add(variant)
 
     def _apply(self, table, resume: bool) -> Tuple[Dict[int, int], List[int]]:
         previous = dict(self._wanted)
@@ -4400,10 +4715,17 @@ class Win32HotkeyListener(threading.Thread):
                 else:  # resume
                     self._suspended = False
                     refused, reverted = self._sync(), []
+                self._add_held()
             except Exception as exc:  # a bug here must not end the message pump: the hotkeys would just stop working
                 refused, reverted = {}, []
                 self.last_error = f"{type(exc).__name__}: {exc}"
             self._publish(token, kind, refused, reverted)
+
+    def _pressed(self, registered_id: int) -> None:
+        try:
+            self.callback_fn(registered_id % self.HELD_ID)
+        except Exception:
+            pass
 
     def run(self) -> None:
         if sys.platform != "win32":
@@ -4433,6 +4755,7 @@ class Win32HotkeyListener(threading.Thread):
         self.thread_id = int(kernel32.GetCurrentThreadId())
 
         refused = self._sync()
+        self._add_held()
         self._publish(None, "startup", refused, [])
         self.ready.set()
         self._run_commands()  # anything queued before the pump existed
@@ -4442,15 +4765,13 @@ class Win32HotkeyListener(threading.Thread):
             if status == 0 or status == -1:
                 break
             if msg.message == self.WM_HOTKEY:
-                try:
-                    self.callback_fn(int(msg.wParam))
-                except Exception:
-                    pass
+                self._pressed(int(msg.wParam))
             elif msg.message == self.WM_COMMANDS:
                 self._run_commands()
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
+        self._drop_held()
         for hk_id in list(self._active):
             self._unregister(hk_id)
 
@@ -4486,6 +4807,12 @@ PROFILE_LIMITS: Dict[str, Tuple[float, float]] = {
     "block_size": (32, MAX_BLOCK_SIZE),
     "monitor_volume": (0.0, 1.0),
 }
+
+
+# What a profile neither sets nor keeps: the two switches of the moment. A profile saved earlier, loaded in the middle
+# of a match, opened the microphone of a player who had muted it, and one saved while muted (or bypassed) started V-COMMS
+# silent (or with the untouched voice) at every launch, whatever the switch said at the last quit.
+PROFILE_SKIPS = ("mic_muted", "bypass_effects")
 
 
 def _is_number(value) -> bool:
@@ -4542,7 +4869,7 @@ def load_profile_into(config: AppConfig, path: Path) -> bool:
         return False
     updates = {}
     for f in fields(AppConfig):
-        if f.name in ("current_params", "hotkeys") or f.name not in raw:
+        if f.name in ("current_params", "hotkeys", *PROFILE_SKIPS) or f.name not in raw:
             continue
         updates[f.name] = _profile_value(f.name, getattr(config, f.name), raw[f.name])
     params_raw = raw.get("current_params")
@@ -4558,7 +4885,7 @@ def load_profile_into(config: AppConfig, path: Path) -> bool:
 def save_profile(config: AppConfig, path: Path) -> None:
     """Atomic, like the preset library and hotkeys.json: the old file stays whole until the new one is complete."""
     path = Path(path)
-    data = json.dumps(asdict(config), indent=2)
+    data = json.dumps({k: v for k, v in asdict(config).items() if k not in PROFILE_SKIPS}, indent=2)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

@@ -9,6 +9,7 @@ import ctypes
 import gc
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, QRectF, Qt, QTimer, QUrl, pyqtSignal
@@ -36,6 +37,7 @@ from engine_bridge import EngineBridge
 from views import DevicesView, LiveView, SettingsView, VoiceView
 from views.dialogs import HuBERTDownloadDialog, ReportDialog
 from hubert_downloader import HuBERTDownloadWorker
+from views.devices_view import CABLE_NOT_CHECKED
 from views.widgets import Toasts
 
 THEME_KEYS = {"auto": Theme.AUTO, "light": Theme.LIGHT, "dark": Theme.DARK}
@@ -98,6 +100,10 @@ def make_app_icon() -> QIcon:
     return icon
 
 
+WARNING_TOAST_MS = 8000
+UNSEEN_TOAST_MS = 30 * 60 * 1000  # a warning in a window behind the game stays until the player is back at it
+
+
 class MainWindow(FluentWindow):
     # window -> bridge (the only way the shell talks to the engine besides the views' own signals)
     engineToggleRequested = pyqtSignal()
@@ -110,6 +116,7 @@ class MainWindow(FluentWindow):
     # Qt sends change events while the base class is still being constructed, before __init__ gets to set these
     _lite = False
     _trim_timer = None
+    _unseen = ()
     _path_test_busy = False   # the audio path test owns the devices: no Start or Stop meanwhile
 
     def __init__(self) -> None:
@@ -132,6 +139,7 @@ class MainWindow(FluentWindow):
         self._theme_key = saved_theme
         self._mica_pref = settings.value("appearance/mica", True, type=bool)
         self._last_error_toast = 0.0
+        self._unseen: deque = deque(maxlen=Toasts.MAX_VISIBLE)  # messages that came while the window was away
         self._lite = False   # Lite mode: set by apply_flags once the bridge reports the saved setting
         self._trim_timer = QTimer(self)
         self._trim_timer.setSingleShot(True)
@@ -147,7 +155,6 @@ class MainWindow(FluentWindow):
 
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(make_app_icon())
-        self.setMinimumSize(880, 620)
         self._place_window()
 
         self._init_navigation()
@@ -160,12 +167,18 @@ class MainWindow(FluentWindow):
 
     # ------------------------------------------------------------------ construction
     def _place_window(self) -> None:
+        """Where it was, or in the middle of the screen, and always whole on it. A 1080p laptop at 150 to 200 percent has
+        only 960 x 492 to 1280 x 672 to give: the first window was taller than that and centred all the same, so its
+        title bar, with every button that moves or closes it, was above the top of the screen."""
+        areas = [s.availableGeometry() for s in QApplication.screens()]
+        self.setMinimumSize(min([880, *(a.width() for a in areas)]), min([620, *(a.height() for a in areas)]))
         geometry = self.settings.value("window/geometry")
         if geometry is not None and self.restoreGeometry(geometry):
             return
-        self.resize(1100, 780)
-        screen = QApplication.primaryScreen().availableGeometry()
-        self.move(screen.center().x() - self.width() // 2, screen.center().y() - self.height() // 2)
+        area = QApplication.primaryScreen().availableGeometry()
+        width, height = min(1100, area.width()), min(780, area.height())
+        self.resize(width, height)
+        self.move(area.x() + (area.width() - width) // 2, area.y() + (area.height() - height) // 2)
 
     def _init_navigation(self) -> None:
         self.addSubInterface(self.liveView, FluentIcon.MICROPHONE, "Live")
@@ -364,7 +377,10 @@ class MainWindow(FluentWindow):
         self.trayEngineAction.setEnabled(not data["running"])
 
     def on_path_test_finished(self, data: dict) -> None:
-        if data["passed"]:
+        if data["passed"] and not data["cable_checked"]:
+            self.show_notification({"level": "warning", "title": CABLE_NOT_CHECKED,
+                                    "text": "The output device is not VB-CABLE. VALORANT only hears you through a virtual cable."})
+        elif data["passed"]:
             self.show_notification({"level": "success", "title": "Audio path test passed", "text": ""})
         else:
             self.show_notification(
@@ -372,12 +388,27 @@ class MainWindow(FluentWindow):
             )
 
     def show_notification(self, data: dict) -> None:
+        """A toast in the window. A warning that nobody can see there (the window is minimized, in the tray, or behind the
+        game) is a tray message too, and is there when the player comes back to the window: "Your audio device stopped"
+        used to come and go inside a minimized window, and nothing said later why the team had heard nothing."""
         level, title, text = data["level"], data["title"], data.get("text", "")
-        if not self.isVisible():
-            if level in ("error", "warning"):
-                self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Warning, 4000)
-            return
-        self.toasts.show(level, title, text, 8000 if level in ("error", "warning") else 4000)
+        important = level in ("error", "warning")
+        on_screen = self.isVisible() and not self.isMinimized()
+        looked_at = on_screen and QApplication.activeWindow() is not None
+        if important and not looked_at:
+            self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Warning, 4000)
+        if on_screen:
+            self.toasts.show(level, title, text, UNSEEN_TOAST_MS if (important or data.get("keep")) and not looked_at else
+                             WARNING_TOAST_MS if important else 4000)
+        elif important or data.get("keep") or self._unseen:  # (what follows a warning, "Your voice is back", belongs to it)
+            self._unseen.append((level, title, f"{text} ({time.strftime('%H:%M')})".strip()))
+
+    def _show_unseen(self) -> None:
+        """The player is back at the window: the messages that came meanwhile, for as long as any other toast."""
+        unseen, self._unseen = list(self._unseen), deque(maxlen=Toasts.MAX_VISIBLE)
+        for level, title, text in unseen:
+            self.toasts.show(level, title, text, WARNING_TOAST_MS)
+        self.toasts.expire_within(WARNING_TOAST_MS)
 
     # ------------------------------------------------------------------ problem reports
     def request_report(self) -> None:
@@ -497,6 +528,8 @@ class MainWindow(FluentWindow):
         costs the audio engine nothing (hotkeys and audio keep running regardless)."""
         window_shown = self.isVisible() and not self.isMinimized()
         if window_shown:  # state changes that arrived while nobody could see them (hotkeys in a match)
+            if self.isActiveWindow():
+                self._show_unseen()
             if self._trim_timer is not None:
                 self._trim_timer.stop()
             for page in (self.liveView, self.voiceView, self.devicesView, self.settingsView):

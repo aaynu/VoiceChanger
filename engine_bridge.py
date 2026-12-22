@@ -53,7 +53,7 @@ HOTKEY_CAPTURE_TIMEOUT_MS = 15000  # safety net: hotkeys are switched off while 
 
 BLOCK_SIZES = (128, 256, 512)
 DEVICE_ROLES = ("input", "output", "monitor")
-FLAG_NAMES = ("bypass_effects", "mic_muted", "hear_myself", "enable_onnx", "lite_mode", "stability_buffer")
+FLAG_NAMES = ("bypass_effects", "mic_muted", "hear_myself", "enable_onnx", "lite_mode", "stability_buffer", "quick_ai")
 PARAM_NAMES = tuple(f for f in eng.VoiceParameters.__dataclass_fields__ if f != "name")
 
 # What the UI shows for each preset: (one-line description, Fluent icon name). The DSP numbers live in
@@ -98,6 +98,7 @@ REMEMBERED = (
     ("performance/stability_buffer", "stability_buffer", bool),
     # the AI voice model picked last, offered again (the AI voice itself starts off: loading it takes seconds)
     ("ai/model_path", "onnx_model_path", str),
+    ("ai/quick", "quick_ai", bool),
 )
 
 
@@ -105,10 +106,15 @@ REMEMBERED = (
 # without its sliders, or sliders without the preset they started from, is not restored).
 VOICE_PRESET_KEY = "voice/preset"
 VOICE_PARAMS_KEY = "voice/params"
+# The noise gate the player set by hand: it belongs to their mic and room, so every built-in preset plays with it
+VOICE_GATE_KEY = "voice/noise_gate"
 
 # Whether the player left the audio engine running: the next launch starts it again (see _resume_engine). Only Start
 # and Stop change it; quitting, signing out and a device that stops responding leave it as it was.
 ENGINE_RUNNING_KEY = "engine/running"
+# The microphone and the output it ran on: the next launch waits for them, also when the player never picked any
+LAST_DEVICE_KEYS = (("engine/last_input", "input"), ("engine/last_output", "output"))
+SEEN_INPUTS_KEY = "engine/inputs"  # all microphones that were there then: any other is new (see _follow_new_devices)
 
 # Whether the player left the AI voice on: the next launch switches it on again once its model has loaded (see
 # _resume_ai_voice). Not restored into the config directly: the AI voice without its model is silence.
@@ -231,6 +237,7 @@ class EngineBridge(QObject):
         self._ai_load: Optional[_AiLoad] = None  # the AI voice model being loaded
         self._ai_load_next: Optional[_AiLoad] = None  # picked while that one was loading
         self._ai_slow_said = ""  # the model this PC was reported to be too slow for
+        self._quick_said = False  # it was said that the quicker AI voice is too much for this PC
         self._ai_restarts = 0  # how often a broken AI voice was loaded again (for the problem report)
         self._ai_restarted_at = -math.inf  # time.monotonic() when a broken AI voice was last loaded again
         self._ai_voice_kept = False  # the AI voice was on when V-COMMS last closed (see _resume_ai_voice)
@@ -256,6 +263,11 @@ class EngineBridge(QObject):
         self._twins: set = set()  # names more than one device had at the same time (see engine.twin_devices)
         self._settings = None  # settings.ini (made on the bridge thread): what is remembered between runs
         self._voice_restored = False  # the voice came from settings.ini (it wins over the startup profile's)
+        self._stand_ins: Dict[str, Tuple[str, str]] = {}  # role -> the missing device, and the one a start by hand used
+        self._awaited: Dict[str, str] = {}  # role -> the device used last, not there at launch and never picked by hand
+        self._seen_outputs: List[str] = []  # the outputs at the last start
+        self._auto_monitor = ""  # the headphones Hear Myself uses because Windows does, not because they were picked
+        self._own_gate: Optional[float] = None  # the noise gate set by hand, for every built-in preset (dBFS)
         self._voice_timer: Optional[QTimer] = None
 
     # ======================================================================================================
@@ -367,13 +379,15 @@ class EngineBridge(QObject):
         The engine waits for the player's devices then, as after a device that dropped out (_recover_audio)."""
         if self.engine is None or self.engine.is_running or self._path_test_running:
             return
+        self._want_last_devices()
         missing = self._missing_devices()
         if missing:
             applog.get_logger().info("Waiting for %s to start the audio engine", " and ".join(missing))
             self._wait_for_devices()
             name = _short_device_name(missing[0])
+            other = " To talk through another microphone, pick it on the Devices page." if self._gone("input") else ""
             self._notify("warning", "Waiting for your audio device",
-                         f"{name} isn't connected yet. V-COMMS starts the audio engine as soon as it is.")
+                         f"{name} isn't connected yet. V-COMMS starts the audio engine as soon as it is.{other}")
             return
         self._remember_engine(False)
         self._settings.sync()
@@ -396,12 +410,58 @@ class EngineBridge(QObject):
         applog.get_logger().info("Switching the AI voice on: it was on when V-COMMS last closed")
         self.set_flag("enable_onnx", True)  # kept as on again once the model has loaded
 
+    def _want_last_devices(self) -> None:
+        """A device never picked by hand is "the default one", and that is never missing: with the headset still
+        connecting, Windows' default was the webcam, and the whole match heard the player through it. The device the
+        engine ran on last is waited for too, if it is not there; while it is, the default is followed as before."""
+        for key, role in LAST_DEVICE_KEYS:
+            last = _remembered_value(self._settings.value(key), str)
+            if last and not getattr(self.config, f"{role}_device_name") and self._id_of(role, last) is None:
+                self._awaited[role] = last
+        self._follow_new_devices()
+
+    def _follow_new_devices(self) -> None:
+        """What the engine ran on last is not waited for when there is something better: a microphone that was not there
+        then and is Windows' default now (a new headset, or the player's other one: it waited for the old one as long as
+        V-COMMS ran), or the virtual cable, once it is installed. The webcam that was there all along is neither."""
+        for role in list(self._awaited):
+            back = self._id_of(role, self._awaited[role])
+            if back is not None and not getattr(self.config, f"{role}_device_name"):
+                self._selected[role] = back
+        if "input" in self._awaited and self._gone("input"):
+            now, seen = self._label_for("input"), self._seen_inputs()
+            if now and seen and eng._find_device(now, list(enumerate(seen)), self._twins) is None:
+                del self._awaited["input"]
+        if "output" in self._awaited and any("CABLE INPUT" in label.upper() for _, label in self._outputs):
+            del self._awaited["output"]
+
+    def _seen_inputs(self) -> list:
+        try:
+            seen = json.loads(_remembered_value(self._settings.value(SEEN_INPUTS_KEY), str) or "[]")
+        except (ValueError, TypeError):
+            return []
+        return [str(name) for name in seen] if isinstance(seen, list) else []
+
+    def _id_of(self, role: str, name: str) -> Optional[int]:
+        """The id of the device called ``name``, or None when it is not in the device lists."""
+        entries = self._inputs if role == "input" else self._outputs
+        found = eng._find_device(name, entries, self._twins)
+        return None if found is None else entries[found][0]
+
+    def _gone(self, role: str) -> str:
+        """The device chosen for ``role`` (or waited for, see _want_last_devices) when it is not in the device lists, else
+        "" (a name left empty means the default one, which is never missing)."""
+        name = getattr(self.config, f"{role}_device_name") or self._awaited.get(role, "")
+        return name if name and self._id_of(role, name) is None else ""
+
+    def _stand_in(self, role: str) -> Optional[int]:
+        """The id of the device that a start by hand used instead of the chosen one, while only that one is there."""
+        missing, used = self._stand_ins.get(role, ("", ""))
+        return self._id_of(role, used) if missing and self._gone(role) == missing else None
+
     def _missing_devices(self) -> list:
-        """The microphone and cable the player chose that are not in the device lists (a name left empty means the
-        default one, which is never missing)."""
-        cfg = self.config
-        return [name for name, entries in ((cfg.input_device_name, self._inputs), (cfg.output_device_name, self._outputs))
-                if name and eng._find_device(name, entries, self._twins) is None]
+        """The microphone and cable to wait for: the ones the player chose, not in the device lists."""
+        return [self._gone(role) for role in ("input", "output") if self._gone(role) and self._stand_in(role) is None]
 
     def _wait_for_devices(self) -> None:
         """Starts waiting for the devices: the watchdog tries to start the engine at the times in AUDIO_RETRY_S."""
@@ -409,10 +469,16 @@ class EngineBridge(QObject):
         self._recover_tries = 0
         self._recover_at = time.monotonic() + AUDIO_RETRY_S[0]
         self.engine_state_changed.emit(self._engine_payload())
+        self.devices_changed.emit(self._devices_payload())  # what it waits for, instead of what Windows offers
 
     def _remember_engine(self, running: bool) -> None:
         if self._settings is not None:
             self._settings.setValue(ENGINE_RUNNING_KEY, bool(running))
+            for key, role in LAST_DEVICE_KEYS:
+                if running and self._label_for(role):
+                    self._settings.setValue(key, self._label_for(role))
+            if running:
+                self._settings.setValue(SEEN_INPUTS_KEY, json.dumps([label for _, label in self._inputs]))
 
     def _restore_remembered(self) -> None:
         """The settings kept from the last run (see REMEMBERED), each checked like a profile's value: a damaged or
@@ -446,6 +512,12 @@ class EngineBridge(QObject):
                 cfg.current_params = eng._profile_params(raw)  # every number checked and clamped like a profile's
                 cfg.current_params.name = preset
                 self._voice_restored = True
+        gate = _remembered_value(settings.value(VOICE_GATE_KEY), float)
+        if gate is not None and math.isfinite(gate):
+            lo, hi = eng.PARAM_RANGES["gate_threshold_db"]
+            self._own_gate = min(max(gate, lo), hi)
+        elif self._voice_restored or self._profile_autoloaded:  # (settings from before the gate had its own key)
+            self._adopt_gate()
 
     def _remember_voice(self) -> None:
         """Keeps the voice as it sounds now for the next run: the preset, and every slider moved since it was picked.
@@ -460,6 +532,17 @@ class EngineBridge(QObject):
         params.update(self._pending)  # a slider move not flushed yet
         self._settings.setValue(VOICE_PRESET_KEY, self.config.active_preset)
         self._settings.setValue(VOICE_PARAMS_KEY, json.dumps(params, sort_keys=True))
+        if self._own_gate is None:
+            self._settings.remove(VOICE_GATE_KEY)
+        else:
+            self._settings.setValue(VOICE_GATE_KEY, self._own_gate)
+
+    def _adopt_gate(self) -> None:
+        """The voice came with its sliders (a profile): a gate that is not the built-in preset's own was set by hand."""
+        cfg = self.config
+        if cfg.active_preset in eng.TACTICAL_PRESETS:
+            gate = cfg.current_params.gate_threshold_db
+            self._own_gate = gate if gate != eng.TACTICAL_PRESETS[cfg.active_preset].gate_threshold_db else None
 
     def _remember(self, *names: str) -> None:
         """Keeps these settings for the next run (Qt writes settings.ini shortly after, and at shutdown)."""
@@ -600,6 +683,7 @@ class EngineBridge(QObject):
             "monitor_volume": cfg.monitor_volume,
             "lite_mode": cfg.lite_mode,
             "stability_buffer": cfg.stability_buffer,
+            "quick_ai": cfg.quick_ai,
         }
 
     def _apply_lite(self) -> None:
@@ -619,10 +703,17 @@ class EngineBridge(QObject):
         # back to showing 256 for a profile's 1024 (the engine then started at 1024, unlike what the box said). Its own
         # size is offered too, and picking it again is accepted.
         self._offered_block_sizes = tuple(sorted(set(BLOCK_SIZES) | {int(self.config.block_size)}))
+        missing = {role: self._gone(role) for role in DEVICE_ROLES if self._gone(role) and self._selected[role] is None}
+        if self._recovering:
+            # The box showed the microphone Windows offers meanwhile, as if it were in use, and clicking it did nothing:
+            # it was the one shown already
+            missing.update((role, self._gone(role)) for role in ("input", "output")
+                           if self._gone(role) and self._stand_in(role) is None)
         return {
             "inputs": list(self._inputs),
             "outputs": list(self._outputs),
-            "selected": dict(self._selected),
+            "selected": {role: None if role in missing else device for role, device in self._selected.items()},
+            "missing": missing,
             "block_size": self.config.block_size,
             "block_sizes": list(self._offered_block_sizes),
         }
@@ -678,8 +769,9 @@ class EngineBridge(QObject):
              "autoloaded": self._profile_autoloaded}
         )
 
-    def _notify(self, level: str, title: str, text: str = "") -> None:
-        self.notify.emit({"level": level, "title": title, "text": text})
+    def _notify(self, level: str, title: str, text: str = "", keep: bool = False) -> None:
+        """``keep``: also there when the player comes back to the window (warnings and errors always are)."""
+        self.notify.emit({"level": level, "title": title, "text": text, "keep": keep})
 
     # ======================================================================================================
     # devices
@@ -703,11 +795,22 @@ class EngineBridge(QObject):
             self._twins |= twins
             if self._settings is not None:
                 self._settings.setValue(TWINS_KEY, json.dumps(sorted(self._twins)))
+        default = eng._default_position(default_out, self._outputs)
+        if (self._auto_monitor and self._gone("monitor") == self._auto_monitor and default is not None
+                and eng._find_device(self._outputs[default][1], list(enumerate(self._seen_outputs)), self._twins) is None):
+            self.config.monitor_device_name = ""  # never picked, and Windows' default is a new one: that (not the speakers)
         in_t, out_t, mon_t = eng.pick_device_targets(self.config, self._inputs, self._outputs, default_in, default_out,
                                                      self._twins)
         self._selected["input"] = self._inputs[in_t][0] if self._inputs else None
         self._selected["output"] = self._outputs[out_t][0] if self._outputs else None
-        self._selected["monitor"] = self._outputs[mon_t][0] if self._outputs else None
+        # The chosen headphones missing: no other device in their place. Hear Myself opened Windows' default one instead,
+        # the speakers, and the player's own voice went from there back into the mic
+        self._selected["monitor"] = self._outputs[mon_t][0] if self._outputs and not self._gone("monitor") else None
+        self._follow_new_devices()
+        for role in ("input", "output"):
+            stand_in = self._stand_in(role)
+            if stand_in is not None:
+                self._selected[role] = stand_in
 
     def _label_for(self, role: str) -> str:
         devices = self._inputs if role == "input" else self._outputs
@@ -715,10 +818,14 @@ class EngineBridge(QObject):
         return next((label for i, label in devices if i == idx), "")
 
     def _sync_device_names(self) -> None:
-        cfg = self.config
-        cfg.input_device_name = self._label_for("input")
-        cfg.output_device_name = self._label_for("output")
-        cfg.monitor_device_name = self._label_for("monitor")
+        """The names of the devices in use, for the profile and the next scan. A chosen one that is missing stays chosen:
+        the start took over the name of whatever was used in its place, and the headset had to be picked again."""
+        if not self.config.monitor_device_name:
+            self._auto_monitor = self._label_for("monitor")
+        for role in DEVICE_ROLES:
+            if not self._gone(role):
+                setattr(self.config, f"{role}_device_name", self._label_for(role))
+        self._seen_outputs = [label for _, label in self._outputs]
 
     @pyqtSlot(str, int)
     def select_device(self, role: str, device_index: int) -> None:
@@ -729,6 +836,10 @@ class EngineBridge(QObject):
         self._selected[role] = device_index
         setattr(self.config, f"{role}_device_name", self._label_for(role))
         self._remember(f"{role}_device_name")
+        self._stand_ins.pop(role, None)  # (a later dropout of the one picked now started the engine on the old stand-in)
+        self._awaited.pop(role, None)
+        if role == "monitor":
+            self._auto_monitor = ""
         if self._recovering:
             self._recover_at = 0.0  # waiting for the old device: try the one just picked at the next check, not in 30 s
         if self.engine and self.engine.is_running:
@@ -782,6 +893,17 @@ class EngineBridge(QObject):
             self._remember("block_size")
 
     @pyqtSlot()
+    def rescan_quietly(self) -> None:
+        """For the first-run setup, whenever the player comes back to it: says nothing, and does nothing while the devices
+        are in use."""
+        if self.engine is None or self.engine.is_running or self._path_test_running or self._recovering:
+            return
+        before = (self._inputs, self._outputs, dict(self._selected))
+        self._scan_devices(refresh=True)
+        if (self._inputs, self._outputs, self._selected) != before:
+            self.devices_changed.emit(self._devices_payload())
+
+    @pyqtSlot()
     def rescan_devices(self) -> None:
         if self.engine and self.engine.is_running or self._path_test_running:
             self._notify("warning", "Stop first", "Stop the audio engine before rescanning devices.")
@@ -806,6 +928,9 @@ class EngineBridge(QObject):
             self._notify("warning", "Test in progress", "Wait for the audio path test to finish.")
             return
         self._recovering = False  # a Start by hand: no start of its own after it
+        if not self.engine.is_running and any(self._gone(role) for role in DEVICE_ROLES):
+            self._scan_devices(refresh=True)  # it may have been plugged in since: PortAudio does not notice by itself
+            self.devices_changed.emit(self._devices_payload())
         self._dead_starts = 0
         if self.engine.is_running:
             # a model still loading is left to finish (nothing else may touch its streamer): the next Start has it ready
@@ -821,6 +946,7 @@ class EngineBridge(QObject):
             return
 
         self._sync_device_names()
+        self._stand_ins = {role: (self._gone(role), self._label_for(role)) for role in ("input", "output") if self._gone(role)}
         self.engine_state_changed.emit({**self._engine_payload(), "state": "starting", "text": "Starting…"})
         self._finish_ai_load()
         ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
@@ -832,6 +958,15 @@ class EngineBridge(QObject):
             self._notify("error", "Couldn't start the audio engine", self.engine.last_error or self.engine.status_text)
         else:
             applog.get_logger().info("Audio engine started: %s", self.engine.status_text)
+            for role, (missing, used) in self._stand_ins.items():
+                what = "microphone" if role == "input" else "output device"
+                applog.get_logger().warning("The chosen %s is not connected; started on another one", what)
+                self._notify(
+                    "warning",
+                    f"Your {what} isn't connected",
+                    f"V-COMMS is using {_short_device_name(used)} instead of {_short_device_name(missing)}. "
+                    "Once it is connected, stop and start the audio engine to go back to it.",
+                )
             self._check_monitor()
             self._check_ai_model()
 
@@ -998,6 +1133,12 @@ class EngineBridge(QObject):
             self._notify("warning", "The AI voice has gaps",
                          f"{reason}, so words get lost. A preset voice has no such trouble. Lower graphics settings in the "
                          "game or closing other programs may help.")
+        if streamer.quick and streamer.is_rvc and not streamer.quick_fits and not self._quick_said:
+            self._quick_said = True
+            applog.get_logger().info("The quicker AI voice is too much for this PC: the usual one plays")
+            self._notify("info", "The AI voice keeps its usual delay",
+                         "This PC does not convert speech fast enough for the quicker AI voice at the moment. To try it "
+                         "once more, switch it off and on again in Settings.", keep=True)
 
     def _ai_voice_back(self, job: _AiLoad, ok: bool, message: str) -> None:
         self._ai_restarted_at = time.monotonic()
@@ -1077,6 +1218,10 @@ class EngineBridge(QObject):
         params = self._params_for(name)
         if params is None:
             return
+        if self._own_gate is not None and name in eng.TACTICAL_PRESETS:
+            # The gate was tuned to the player's mic and room (a loud keyboard, a fan): every preset hotkey put it back
+            # to the preset's own, mid-match, and the noise went through again. A saved preset has its own on purpose.
+            params.gate_threshold_db = self._own_gate
         self._pending.clear()
         cfg = self.config
         cfg.active_preset = name
@@ -1091,6 +1236,8 @@ class EngineBridge(QObject):
         if self._params_for(self.config.active_preset) is None:
             self._notify("info", "Nothing to reset to", "The active preset is no longer available. Pick another one.")
             return
+        if self.config.active_preset in eng.TACTICAL_PRESETS:  # (a saved preset has its own gate: nothing to do with it)
+            self._own_gate = None
         self.apply_preset(self.config.active_preset)
 
     @pyqtSlot(str, float)
@@ -1103,6 +1250,8 @@ class EngineBridge(QObject):
             return
         lo, hi = eng.PARAM_RANGES.get(name, (-math.inf, math.inf))
         self._pending[name] = min(max(value, lo), hi)  # the bridge is the door to the engine: enforce the slider range
+        if name == "gate_threshold_db":
+            self._own_gate = self._pending[name]
         if not self._flush_timer.isActive():
             self._flush_timer.start()
 
@@ -1149,6 +1298,9 @@ class EngineBridge(QObject):
         self._remember(name)  # (the ones kept between runs: see REMEMBERED)
         if name == "lite_mode":
             self._apply_lite()
+        elif name == "quick_ai":
+            self._quick_said = False
+            self.engine.apply_quick_ai()
         elif name == "enable_onnx":
             self.onnx_changed.emit(self._onnx_payload())
             self._tick()
@@ -1156,16 +1308,8 @@ class EngineBridge(QObject):
         if name == "hear_myself":
             if self.engine and self.engine.is_running:
                 if value:
-                    mon_idx = self._selected.get("monitor")
-                    out_idx = self._selected.get("output")
-                    if mon_idx is None or mon_idx == out_idx:
-                        self._notify(
-                            "warning",
-                            "Hear Myself needs another device",
-                            "Pick headphones that differ from the Virtual Cable Output.",
-                        )
-                    else:
-                        ok = self.engine.start_monitor(mon_idx)
+                    if not self._monitor_unusable():
+                        ok = self.engine.start_monitor(self._selected["monitor"])
                         if not ok:
                             self._notify("warning", "Couldn't open monitor", "Check that your headphones are plugged in and ready.")
                 else:
@@ -1265,17 +1409,31 @@ class EngineBridge(QObject):
         if not self.config.hear_myself and self.engine is not None:  # switched back on meanwhile: keep the new stream
             self.engine.stop_monitor()
 
-    def _check_monitor(self) -> None:
-        """Hear Myself plays through a second stream, which only opens on a device other than the cable output."""
-        if not self.config.hear_myself:
-            return
-        if self._selected["monitor"] is None or self._selected["monitor"] == self._selected["output"]:
+    def _monitor_unusable(self) -> bool:
+        """Hear Myself has nothing to play on. Says why."""
+        gone, monitor = self._gone("monitor"), self._selected["monitor"]
+        if gone and monitor is None:
+            self._notify(
+                "warning",
+                "Your headphones aren't connected",
+                f"Hear Myself is silent until {_short_device_name(gone)} is connected and the audio engine is started again, "
+                "or until you pick other headphones on the Devices page.",
+            )
+            return True
+        if monitor is None or monitor == self._selected["output"]:
             self._notify(
                 "warning",
                 "Hear Myself needs another device",
                 "Pick headphones that differ from the Virtual Cable Output.",
             )
-        elif self.engine and self.engine.is_running and self.engine.monitor_stream is None:
+            return True
+        return False
+
+    def _check_monitor(self) -> None:
+        """Hear Myself plays through a second stream, which only opens on a device other than the cable output."""
+        if not self.config.hear_myself or self._monitor_unusable():
+            return
+        if self.engine and self.engine.is_running and self.engine.monitor_stream is None:
             ok = self.engine.start_monitor(self._selected["monitor"])
             if not ok:
                 self._notify("warning", "Couldn't open monitor", "Check that your headphones are plugged in and ready.")
@@ -1437,6 +1595,7 @@ class EngineBridge(QObject):
             if f.name != "current_params":
                 setattr(cfg, f.name, getattr(defaults, f.name))
         cfg.current_params = eng.preset_parameters(cfg.active_preset)
+        self._own_gate = None
         self.engine.dsp.update_parameters(cfg.current_params)
         self.engine.dsp.onnx_streamer.unload()
 
@@ -1446,9 +1605,14 @@ class EngineBridge(QObject):
                 self._library.clear()
             except OSError as exc:
                 problems.append(f"{pr.LIBRARY_FILENAME} could not be updated ({exc.strerror or exc})")
+        self._stand_ins.clear()
+        self._awaited.clear()
         self._scan_devices(refresh=not running)
         self._remember_all()                            # the next run starts from the defaults too
+        for key in (SEEN_INPUTS_KEY, *(key for key, _role in LAST_DEVICE_KEYS)):
+            self._settings.remove(key)
         self._apply_lite()
+        self.engine.apply_quick_ai()
         self._hk_conflicts.clear()                      # the defaults came back with the loop above
         self._hotkey_commit(persist=True, restored=True)
         if self._profile_path.is_file():                # the file that is loaded on every start
@@ -1709,7 +1873,9 @@ class EngineBridge(QObject):
             else:
                 steps.append({"status": "fail" if "FAIL" in line else "info", "stage": "", "text": line})
         self.path_test_state.emit({"running": False})
-        self.path_test_finished.emit({"passed": result["passed"], "steps": steps})
+        # With another output than VB-CABLE nothing is checked on the game's side, and all the rest can pass
+        cable = any(step["stage"] == "Cable" and step["status"] == "pass" for step in steps)
+        self.path_test_finished.emit({"passed": result["passed"], "cable_checked": cable, "steps": steps})
 
     # ======================================================================================================
     # profiles & ONNX
@@ -1737,8 +1903,10 @@ class EngineBridge(QObject):
         if self._ai_load is not None:                   # the profile's model and switch win over one still loading
             self._ai_load.done, self._ai_load.wanted = self._ai_load_overtaken, False
         self._scan_devices()
+        self._adopt_gate()
         self._remember_all()                            # what the profile set is the player's latest choice
         self._apply_lite()
+        self.engine.apply_quick_ai()
         self.engine.dsp.update_parameters(self.config.current_params)
         if self.config.hotkeys != hotkeys_before:       # the profile carries its own hotkeys
             self._hk_conflicts.clear()
@@ -1845,6 +2013,7 @@ class EngineBridge(QObject):
             "convert_ms": streamer.convert_ms,
             "hop_ms": streamer.hop_samples * 1000.0 / streamer.sr,
             "delay_ms": streamer.delay_ms(),
+            "quick": streamer.quick,
             "fell_behind": streamer.fell_behind,
             "restarts": self._ai_restarts,
             "errors": streamer.error_count,

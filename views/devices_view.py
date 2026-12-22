@@ -12,18 +12,17 @@ from qfluentwidgets import (
     ComboBox,
     FluentIcon,
     IndeterminateProgressBar,
-    InfoBar,
     InfoBarIcon,
     InfoBarPosition,
     PrimaryPushButton,
     PushButton,
-    Slider,
     SwitchButton,
 )
 
 from styles import GAP, GAP_SM
-from .widgets import Card, ElidedComboBox, GroupCard, PageBase, muted, set_switch
+from .widgets import Card, ElidedComboBox, GroupCard, PageBase, PageSlider, PlainInfoBar, muted, set_switch
 
+CABLE_NOT_CHECKED = "Audio path test: the cable was not checked"
 STAGE_TITLES = {"Mic": "Microphone", "DSP": "Voice effects", "Cable": "Virtual cable"}
 STEP_ICONS = {
     "pass": InfoBarIcon.SUCCESS,
@@ -33,7 +32,7 @@ STEP_ICONS = {
 }
 
 
-class InlineInfoBar(InfoBar):
+class InlineInfoBar(PlainInfoBar):
     """InfoBar that sits in a layout. The stock one shrinks to its text, so ask for the full row width instead."""
 
     def __init__(self, *args, **kwargs):
@@ -108,7 +107,7 @@ class DevicesView(PageBase):
         self.hearSwitch.setOnText("On")
         self.hearSwitch.setOffText("Off")
         self.hearSwitch.checkedChanged.connect(lambda checked: self.flagToggled.emit("hear_myself", checked))
-        self.gainSlider = Slider(Qt.Orientation.Horizontal)
+        self.gainSlider = PageSlider()
         self.gainSlider.setRange(0, 100)
         self.gainSlider.setValue(75)
         self.gainSlider.setFixedWidth(200)
@@ -213,7 +212,11 @@ class DevicesView(PageBase):
                     combo.addItem(label, userData=device_id)
                 wanted = data["selected"].get(role)
                 index = combo.findData(wanted) if wanted is not None else -1
-                combo.setCurrentIndex(index if index >= 0 else (0 if combo.count() else -1))
+                missing = data.get("missing", {}).get(role)
+                if missing:
+                    combo.show_unlisted(f"{missing} (not connected)")
+                else:
+                    combo.setCurrentIndex(index if index >= 0 else (0 if combo.count() else -1))
 
             self.blockCombo.clear()
             for samples in data["block_sizes"]:
@@ -251,14 +254,15 @@ class DevicesView(PageBase):
 
     def show_path_test_result(self, data: dict) -> None:
         self._clear_results()
-        passed = data["passed"]
-        self._add_result(
-            InfoBarIcon.SUCCESS if passed else InfoBarIcon.ERROR,
-            "Audio path test passed" if passed else "Audio path test failed",
-            "Your voice reaches the virtual cable that VALORANT listens to."
-            if passed
-            else "Fix the highlighted step, then run the test again.",
-        )
+        if not data["passed"]:
+            verdict = (InfoBarIcon.ERROR, "Audio path test failed", "Fix the highlighted step, then run the test again.")
+        elif not data["cable_checked"]:
+            verdict = (InfoBarIcon.WARNING, CABLE_NOT_CHECKED,
+                       "Your microphone and the effects work. VALORANT only hears you through a virtual cable.")
+        else:
+            verdict = (InfoBarIcon.SUCCESS, "Audio path test passed",
+                       "Your voice reaches the virtual cable that VALORANT listens to.")
+        self._add_result(*verdict)
         for step in data["steps"]:
             self._add_result(
                 STEP_ICONS.get(step["status"], InfoBarIcon.INFORMATION),

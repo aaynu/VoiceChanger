@@ -117,6 +117,9 @@ _BY_NAME.update({"pgup": 0x21, "pgdn": 0x22, "ins": 0x2D, "del": 0x2E})
 STANDALONE_OK = frozenset(
     [0x6F + n for n in range(1, 25) if 0x6F + n != VK_F12] + list(range(0x60, 0x6B)) + [0x6B, 0x6D, 0x6E, 0x6F]
 )
+_CTRL_IN_BROWSERS = frozenset((0x73, 0x74, 0x60, 0x6B, 0x6D))  # F4, F5, numpad 0, + and - (see held_variants)
+# Typed with Shift, these arrive as another key (Shift + Numpad 0 is Insert)
+_NUMPAD_TYPING = frozenset(list(range(0x60, 0x6A)) + [0x6E])
 _LETTERS_DIGITS = frozenset(list(range(0x30, 0x3A)) + list(range(0x41, 0x5B)))
 
 KEY_HELP = (
@@ -279,6 +282,26 @@ def validate_combo(
             name = label_of(other_id) if label_of else ACTION_BY_ID[other_id].label
             raise HotkeyError(f"{combo.text()} is already used by {name}.", "duplicate", other_id)
     return rule_warning(combo)
+
+
+def held_variants(pair: Tuple[int, int]) -> Tuple[Tuple[int, int], ...]:
+    """The combination again with the keys a player holds while they move: Shift (walk) and Ctrl (crouch). Windows
+    reports only an exact match. Left out where it would take something away that is in daily use: Ctrl+Shift+M belongs
+    to other programs (Ctrl+Alt+M hardly to any), Ctrl+Alt with a letter is how AltGr types € or @, and Ctrl+F5, Ctrl+F4
+    and Ctrl with the numpad's 0, + and - reload, close and zoom a browser's page."""
+    mods, vk = pair
+    adds = []
+    if vk in STANDALONE_OK:  # an F key or a numpad key
+        adds = [MOD_CONTROL] if vk in _NUMPAD_TYPING else [MOD_SHIFT, MOD_CONTROL, MOD_SHIFT | MOD_CONTROL]
+    elif mods & (MOD_CONTROL | MOD_ALT) == MOD_CONTROL | MOD_ALT:
+        adds = [MOD_SHIFT]
+    out = []
+    for add in adds:
+        if mods | add == MOD_CONTROL and vk in _CTRL_IN_BROWSERS:
+            continue
+        if mods | add != mods and (mods | add, vk) not in out:
+            out.append((mods | add, vk))
+    return tuple(out)
 
 
 # ======================================================================================================

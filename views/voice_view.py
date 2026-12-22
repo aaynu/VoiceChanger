@@ -93,6 +93,7 @@ class VoiceView(PageBase):
         menu.addAction(Action(FluentIcon.SHARE, "Export current settings…", triggered=self._export_current))
         self.presetsButton.setMenu(menu)
         self.resetButton = PushButton(FluentIcon.SYNC, "Reset to preset")
+        self.resetButton.setToolTip("Every slider back to the preset's own, the noise gate too")
         self.resetButton.clicked.connect(self.resetRequested)
         self.actions.addWidget(self.presetsButton)
         self.actions.addWidget(self.resetButton)

@@ -804,7 +804,8 @@ def test_period_locked_shifter_heads_never_hit_the_delay_limits():
                 ps.process_into(y[i : i + n], semitones)
                 lo, hi = min(lo, ps.delay_a), max(hi, ps.delay_a)
             assert not clamps, (semitones, n, clamps[:3])
-            assert lo > 100 and hi < 2300, (semitones, n, lo, hi)
+            # (the noise starting out of silence is an attack, which a splice waits for: up to ATTACK_WAIT_BOUND)
+            assert lo > 100 and hi < 2700, (semitones, n, lo, hi)
 
 
 def test_spsc_consumer_only_skips():
@@ -867,24 +868,27 @@ def test_noise_gate_lets_the_start_of_a_word_through():
     assert np.max(np.abs(np.diff(out))) < 2 * np.max(np.abs(np.diff(ref)))  # no click
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_consonant_restore_blend_ramps_and_lands_on_the_new_amount(seed):
-    """The sibilant / plosive restore mixes used to switch amount at the block edge. The ramped blend must follow
-    x - duck * b * x_band + src * b exactly, with b going from the last block's amount to this one's."""
+def test_consonant_restore_amounts_ramp_and_blend_only_the_band(seed):
+    """The restore's amount goes from the last block's to this one's without a step (up within 1 ms: the edge of a burst;
+    down across the block), and the blend is x - duck * b * x_band + src * b exactly."""
     rng = np.random.default_rng(seed)
     chain = eng.RealTimeDSPChain(SR)
     n = int(rng.choice([64, 256, 1024]))
-    x = rng.standard_normal(n).astype(np.float32)
-    src = rng.standard_normal(n).astype(np.float32)
-    x_band = rng.standard_normal(n).astype(np.float32)
     prev, new, duck = float(rng.uniform(0, 0.7)), float(rng.uniform(0, 0.7)), float(rng.choice([0.55, 1.0]))
-    b = prev + (new - prev) * np.arange(1, n + 1) / n
-    want = x - duck * b * x_band + src * b
+    chain._hf_hist_pos = n
+    chain._prev_restore = prev
+    chain._note_restore(new, n)
+    rise = np.minimum(np.arange(1, n + 1) / 48, 1.0) if new > prev else np.arange(1, n + 1) / n
+    b = prev + (new - prev) * rise
+    got_b = chain._restore_hist[:n].copy()
+    assert np.allclose(got_b, b, atol=1e-5) and chain._prev_restore == new
+    x, src, x_band = (rng.standard_normal(n).astype(np.float32) for _ in range(3))
     got = x.copy()
-    chain._blend_ramped(got, src, prev, new, duck, x_band, np.zeros(n, np.float32), np.zeros(n, np.float32))
-    assert np.allclose(got, want, atol=1e-5)
-    untouched = x.copy()
-    chain._blend_ramped(untouched, src, 0.0, 0.005, duck, x_band, np.zeros(n, np.float32), np.zeros(n, np.float32))
-    assert np.array_equal(untouched, x)  # both amounts negligible: nothing mixed in
+    chain._blend_band(got, src, got_b, duck, x_band, np.zeros(n, np.float32))
+    assert np.allclose(got, x - duck * b * x_band + src * b, atol=1e-5)
+    chain._prev_restore = 0.0
+    chain._note_restore(0.005, n)  # negligible: nothing mixed in
+    assert not chain._restore_hist[:n].any()
 
 
 def test_consonant_restore_leaves_the_voice_body_alone_at_an_onset():
@@ -901,7 +905,7 @@ def test_consonant_restore_leaves_the_voice_body_alone_at_an_onset():
         chain = eng.RealTimeDSPChain(SR)
         chain.update_parameters(params)
         if not restore_on:
-            chain._blend_ramped = lambda *a, **k: None
+            chain._blend_band = lambda *a, **k: None
         ys = []
         for s in range(0, len(x) - 255, 256):
             ys.append(chain.process_block(x[s : s + 256].copy()).copy())
@@ -1603,3 +1607,262 @@ def test_presets_keep_the_voice_level(name):
     y = np.concatenate([chain.process_block(x[i * 256 : (i + 1) * 256]).copy() for i in range(80)])[-256 * 30 :]
     gain_db = 20 * np.log10(np.sqrt(np.mean(y**2)) / np.sqrt(np.mean(x[-256 * 30 :] ** 2)))
     assert -4.0 < gain_db < 4.0, f"{name}: {gain_db:.1f} dB"
+
+
+# ------------------------------------------------------------------------------------------------ iterations 141-160
+def spoken(freq=120.0, seconds=1.0, sr=SR, amp=0.3, seed=0):
+    """A buzz with a voice's formants (glottal pulses through three resonances), peak ``amp``."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * sr)
+    phase = np.cumsum(freq * (1 + 0.01 * np.sin(2 * np.pi * 5 * np.arange(n) / sr)) / sr) + rng.random()
+    x = np.diff(np.floor(phase), prepend=0.0)
+    for f, bw in ((600.0, 90.0), (1200.0, 110.0), (2600.0, 160.0)):
+        r = np.exp(-np.pi * bw / sr)
+        x = signal.lfilter([1 - r], [1, -2 * r * np.cos(2 * np.pi * f / sr), r * r], x)
+    return (x * (amp / np.abs(x).max())).astype(np.float32)
+
+
+def float_state(obj, seen=None):
+    """(name, array) for every float array an effect keeps, its parts' included."""
+    seen = set() if seen is None else seen
+    for name, value in vars(obj).items():
+        parts = value if isinstance(value, (list, tuple)) else [value]
+        for part in parts:
+            if id(part) in seen:
+                continue
+            seen.add(id(part))
+            if isinstance(part, np.ndarray) and part.dtype.kind == "f":
+                yield f"{type(obj).__name__}.{name}", part
+            elif type(part).__module__ == eng.__name__ and hasattr(part, "__dict__"):
+                yield from float_state(part, seen)
+
+
+@pytest.mark.parametrize("quiet", ["digital silence", "a hiss under the gate"])
+@pytest.mark.parametrize("name", ["Deep Shadow (Omen)", "Cybernetic Agent (KAY/O)", "Female Cute (Airy)"])
+def test_silence_leaves_no_denormal_numbers_in_the_effects(name, quiet):
+    """Muted, or simply not talking, the reverb and the filters filled with denormal numbers (all 7,000 samples of the
+    reverb after a few seconds) and stayed that way: a block then took five times as long as one of speech."""
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(eng.TACTICAL_PRESETS[name])
+    voice = spoken(seconds=1.0)
+    rest = np.zeros(20 * SR, np.float32)
+    if quiet != "digital silence":
+        rest += (3e-4 * np.random.default_rng(0).standard_normal(len(rest))).astype(np.float32)
+    x = np.concatenate([voice, rest])
+    for i in range(0, len(x) - 255, 256):
+        out = chain.process_block(x[i : i + 256])
+    tiny = np.finfo(np.float32).tiny
+    bad = {n: int(((a != 0) & (np.abs(a) < tiny)).sum()) for n, a in float_state(chain) if a.dtype == np.float32}
+    assert len(bad) > 40 and sum(bad.values()) <= 2, {k: v for k, v in bad.items() if v}
+    assert np.abs(out).max() < 1e-12  # nobody can hear what keeps them away
+
+
+def word_with_a_burst(seed):
+    """"back": a vowel, 50-80 ms of closure, a 6 ms burst of 2.5-9 kHz noise, a vowel. -> (samples, start, length)"""
+    rng = np.random.default_rng(seed)
+    first, second = spoken(120.0, 0.35, seed=seed), spoken(125.0, 0.25, seed=seed + 1000)
+    for v in (first, second):
+        ramp = np.minimum(1.0, np.arange(len(v)) / 480)
+        v *= (ramp * ramp[::-1]).astype(np.float32)
+    n = int(0.006 * SR)
+    burst = signal.sosfilt(signal.butter(4, [2500 / 24000, 9000 / 24000], "bandpass", output="sos"), rng.standard_normal(n))
+    burst *= 0.06 / np.sqrt(np.mean(burst**2)) * np.exp(-np.arange(n) / 150)
+    closure = np.zeros(int((0.05 + rng.random() * 0.03) * SR))
+    x = np.concatenate([first, closure, burst, np.zeros(2400), second, np.zeros(4800)]).astype(np.float32)
+    offset = int(rng.integers(0, 256))  # the burst falls anywhere in a block
+    return x[offset:], len(first) + len(closure) - offset, n
+
+
+HIGH = signal.butter(4, 3500 / 24000, "highpass", output="sos")
+
+
+def shifted(x, semitones, block=256):
+    shifter, y = eng.CubicPeriodLockedPitchShifter(SR), x.copy()
+    for i in range(0, len(y), block):
+        shifter.process_into(y[i : i + block], semitones)
+    return y
+
+
+@pytest.mark.parametrize("block", [100, 256, 512])
+@pytest.mark.parametrize("semitones", [-4.2, -2.5, -7.0, -12.0])
+def test_a_deep_voice_keeps_every_consonant_burst(semitones, block):
+    """Pitched down, the shifter falls behind and jumps forward by 5-21 ms, without looking at what it jumped over: about
+    one p, t or k burst in seven was never heard ("back" became "ba")."""
+    lost = 0
+    for seed in range(40):
+        x, at, n = word_with_a_burst(seed)
+        y = shifted(x, semitones, block)
+        heard = np.sum(signal.sosfilt(HIGH, y)[at + 60 : at + n + 3000] ** 2)
+        lost += heard < 0.1 * np.sum(signal.sosfilt(HIGH, x)[at : at + n] ** 2)
+    assert lost == 0
+
+
+@pytest.mark.parametrize("sizes", [(256,), (128,), (512, 2048), (100, 37, 256, 1)])
+def test_attacks_are_noted_where_they_start_whatever_the_block_size(sizes):
+    x, at, n = word_with_a_burst(3)
+    shifter, i, k = eng.CubicPeriodLockedPitchShifter(SR), 0, 0
+    while i < at + n + 400:
+        size = sizes[k % len(sizes)]
+        shifter.record(x[i : i + size])
+        i, k = i + size, k + 1
+    assert shifter._written == i and shifter._attack_between(at - 64, at + 64) is not None
+    assert shifter._attack_between(at - 2400, at - 64) is None and shifter._attack_between(at + 192, i) is None
+    steady = eng.CubicPeriodLockedPitchShifter(SR)
+    voice = spoken(90.0, 1.0)
+    for i in range(0, SR, 480):
+        steady.record(voice[i : i + 480])
+    assert steady._attack_between(4800, SR) is None  # a voice's own pulses are no attacks
+
+
+@pytest.mark.parametrize("semitones", [1.0, 4.0, 5.5, 8.0, 12.0])
+def test_a_high_voice_says_every_consonant_burst_once(semitones):
+    """Pitched up, the shifter catches up with the voice and jumps back over what it has just played: a p, t or k among it
+    was heard again 5 to 18 ms later, a stutter ("t-t")."""
+    lead, rng, twice, lost = spoken(118.0, 1.2, seed=4), np.random.default_rng(9), 0, 0
+    for seed in range(40):
+        x, at, n = word_with_a_burst(seed)
+        k = int(rng.integers(0, SR))  # the burst comes at any moment between two jumps
+        x, at = np.concatenate([lead[:k], np.zeros(1200, np.float32), x]), at + k + 1200
+        high = signal.sosfilt(HIGH, shifted(x, semitones))[at + 60 : at + n + 2400] ** 2
+        level = np.convolve(high, np.ones(96), "same")
+        peak = int(np.argmax(level))
+        first = level[peak]
+        level[max(0, peak - 260) : peak + 260] = 0
+        twice += level.max() > 0.25 * first
+        lost += high.sum() < 0.1 * np.sum(signal.sosfilt(HIGH, x)[at : at + n] ** 2)
+    assert twice <= 1 and lost == 0
+
+
+@pytest.mark.parametrize("semitones", [-12.0, -7.0, -4.2, 4.0, 8.0, 12.0])
+def test_a_splice_moved_for_a_burst_still_lands_in_phase(semitones):
+    """Put off or brought forward, a splice picks a jump that fits, like any other: in the voice, a jump clamped onto the
+    limit lands at a random phase, a crackle."""
+    landed = []
+    for seed in range(12):
+        x, _, _ = word_with_a_burst(seed)
+        shifter = eng.CubicPeriodLockedPitchShifter(SR)
+        find = shifter._find_period_locked_delay
+
+        def spy(w, search_dir, shifter=shifter, find=find):
+            delay = find(w, search_dir)
+            quiet = shifter._splice_corr == 1.0  # nothing there to match
+            landed.append((delay, quiet))
+            return delay
+
+        shifter._find_period_locked_delay = spy
+        y = x.copy()
+        for i in range(0, len(y), 256):
+            shifter.process_into(y[i : i + 256], semitones)
+    assert len(landed) > 12
+    assert all(quiet or shifter.SPLICE_MIN + 1 < d < shifter.SPLICE_MAX - 1 for d, quiet in landed), max(landed)
+
+
+def chain_output(x, name, block=256):
+    """What a preset makes of ``x`` with everything but the shift, the formants and the consonants off."""
+    p = eng.VoiceParameters(**{**asdict(eng.TACTICAL_PRESETS[name]), "reverb_mix": 0.0, "drive_db": 0.0, "ring_mod_mix": 0.0,
+                               "output_gain_db": 0.0})
+    chain = eng.RealTimeDSPChain(SR)
+    chain.update_parameters(p)
+    return np.concatenate([chain.process_block(x[i : i + block]).copy() for i in range(0, len(x) - block + 1, block)])
+
+
+@pytest.mark.parametrize("block", [128, 256, 512])
+@pytest.mark.parametrize("name", ["Deep Shadow (Omen)", "Female Natural (Clear)", "Female Cute (Airy)"])
+def test_an_s_comes_out_as_it_went_in_without_a_crackle_under_it(name, block):
+    """The band the restore mixes in was read at another delay in every block, a cut in it 94 to 375 times a second: an
+    "s" of 5.5-9 kHz came out with energy at 0.2-3.5 kHz only 30-38 dB below it, a faint crackle, and was not alike."""
+    band = lambda lo, hi, order=8: signal.butter(order, [lo / 24000, hi / 24000], "bandpass", output="sos")  # noqa: E731
+    s = signal.sosfilt(band(5500, 9000), np.random.default_rng(0).standard_normal(2 * SR)).astype(np.float32)
+    s *= 0.05 / np.sqrt(np.mean(s**2))
+    y = chain_output(s, name, block)[SR // 2 :]
+    power = np.abs(np.fft.rfft(y * np.hanning(len(y)))) ** 2
+    freq = np.fft.rfftfreq(len(y), 1 / SR)
+    assert 10 * np.log10(power[(freq > 200) & (freq < 3500)].sum() / power.sum()) < -50
+    said, heard = s[SR // 2 : SR // 2 + 9600], signal.sosfiltfilt(band(5500, 9000, 4), y)[: 9600 + 2400]
+    alike = np.correlate(heard, said, "valid")
+    at = int(np.argmax(np.abs(alike)))
+    likeness = abs(alike[at]) / np.linalg.norm(said) / np.linalg.norm(heard[at : at + len(said)])
+    assert likeness > 0.4, likeness  # (0.1 before)
+
+
+@pytest.mark.parametrize("name", ["Deep Shadow (Omen)", "Female Natural (Clear)", "Female Cute (Airy)", "Female Husky (Low)"])
+def test_the_restored_consonant_and_the_shifted_one_are_heard_as_one(name):
+    """The restore of a burst was over by the time the shifter played it, 20 ms later: it never got its crisp edge back.
+    Now it does, in step with the shifted burst."""
+    likeness, twice = [], 0
+    for seed in range(24):
+        x, at, n = word_with_a_burst(seed)
+        y = signal.sosfilt(HIGH, chain_output(x, name))[at : at + n + 2400]
+        said = signal.sosfilt(HIGH, x)[at : at + n]
+        alike = np.correlate(y, said, "valid")
+        k = int(np.argmax(np.abs(alike)))
+        likeness.append(abs(alike[k]) / np.linalg.norm(said) / np.linalg.norm(y[k : k + n]))
+        level = np.convolve(y**2, np.ones(96), "same")
+        peak = int(np.argmax(level))
+        first = level[peak]
+        level[max(0, peak - 260) : peak + 260] = 0
+        twice += level.max() > 0.25 * first
+    assert np.mean(likeness) > (0.33 if "Omen" in name else 0.42) and twice <= 1, (np.mean(likeness), twice)  # (0.13 to 0.34 before)
+
+
+def test_the_restore_follows_a_switch_to_a_voice_without_pitch():
+    """In the middle of an "s", from a pitched preset (the voice 20 ms late) to Radio's pitch 0 (not late at all) and
+    back: the restored band changes over in fades, never with a cut."""
+    noise = np.random.default_rng(0).standard_normal(SR)
+    s = (0.03 * signal.sosfilt(signal.butter(8, [5500 / 24000, 9000 / 24000], "bandpass", output="sos"), noise)).astype(np.float32)
+    chain, out = eng.RealTimeDSPChain(SR), []
+    params = {**asdict(eng.TACTICAL_PRESETS["Female Natural (Clear)"]), "formant_semitones": 0.0, "output_gain_db": 0.0}
+    for i in range(0, SR - 255, 256):
+        params["pitch_semitones"] = 0.0 if 60 <= i // 256 < 120 else 5.5
+        chain.update_parameters(eng.VoiceParameters(**params))
+        out.append(chain.process_block(s[i : i + 256]).copy())
+        assert (chain._restore_delay == 0) == (61 <= i // 256 < 121) or i // 256 in (0, 60, 120)
+    under = signal.sosfilt(signal.butter(8, [200 / 24000, 3500 / 24000], "bandpass", output="sos"), np.concatenate(out))
+    blocks = np.sqrt(np.mean(under[: len(under) // 256 * 256].reshape(-1, 256) ** 2, axis=1))
+    assert max(blocks[58:64].max(), blocks[118:124].max()) < 0.12 * np.sqrt(np.mean(s**2))
+
+
+@pytest.mark.parametrize("name", ["Pitch Clean (Up / Helium-Lite)", "Female Natural (Clear)", "Female Cute (Airy)"])
+def test_a_shout_is_turned_down_instead_of_bent(name):
+    """The female presets add up to 4.6 dB: a shout went far into the soft limiter, which bent every peak (8 to 10%
+    distortion). It is turned down first now, at once, and comes back up when it is over."""
+    level = 0.75 + 0.25 * np.sin(2 * np.pi * 3 * np.arange(2 * SR) / SR)
+    shout = (spoken(190.0, 2.0) * level).astype(np.float32)
+    shout *= 0.95 / np.abs(shout).max()
+    params = eng.VoiceParameters(**{**asdict(eng.TACTICAL_PRESETS[name]), "reverb_mix": 0.0})
+    outs = []
+    for limited in (True, False):
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(params)
+        if not limited:
+            chain._soft_limit = chain._ride_gain = lambda *a: None
+        outs.append(np.concatenate([chain.process_block(shout[i : i + 256]).copy() for i in range(0, len(shout) - 255, 256)]))
+        if limited:
+            assert chain._ride < 0.9
+            for i in range(0, SR, 256):  # a second later: as before
+                chain.process_block((0.1 * shout[i : i + 256]).astype(np.float32))
+            assert chain._ride > 0.99
+    a, b = (y[SR // 2 :][: SR // 960 * 960].reshape(-1, 960) for y in outs)
+    gain = np.sum(a * b, axis=1, keepdims=True) / np.sum(b * b, axis=1, keepdims=True)  # (a slow change is no distortion)
+    assert np.sqrt(np.sum((a - gain * b) ** 2) / np.sum(a**2)) < 0.04
+    assert np.abs(outs[0]).max() < 0.86
+
+
+def test_the_gain_ride_leaves_normal_speech_alone_and_never_steps():
+    chain = eng.RealTimeDSPChain(SR)
+    x = (0.79 * np.sin(2 * np.pi * 200 * np.arange(4096) / SR)).astype(np.float32)
+    for i in range(0, 4096, 256):
+        y = x[i : i + 256].copy()
+        chain._ride_gain(y, np.zeros(256, np.float32))
+        assert np.array_equal(y, x[i : i + 256])
+    gains = []
+    rng = np.random.default_rng(1)
+    for k in range(400):  # loud and quiet blocks in any order: the gain follows without a step
+        n = int(rng.choice([32, 128, 256, 1024]))
+        y = np.full(n, float(rng.uniform(0.2, 3.0) if k < 200 else 0.2), np.float32)
+        level = y[0]
+        chain._ride_gain(y, np.zeros(n, np.float32))
+        gains.append(y / level)
+        assert abs(y[-1] / level - chain._ride) < 1e-6 and y[-1] <= 0.8 + 1e-5
+    gains = np.concatenate([np.ones(1), *gains])
+    assert np.abs(np.diff(gains)).max() < 0.8 / 32 + 1e-6 and chain._ride == 1.0

@@ -555,6 +555,37 @@ def test_ai_model_only_loads_when_the_ai_voice_is_on(fake_sd, onnx_models):
 
 
 
+def test_a_start_that_fails_keeps_the_ai_model_for_the_next_try(fake_sd, onnx_models, monkeypatch):
+    """The streams did not open (the headset is still reconnecting, another program holds the device): the AI model was
+    thrown away with them, and every try loaded it again, seconds with a real one."""
+    loads = []
+    real_load = eng.ONNXVoiceStreamer.load_model
+
+    def counting_load(self, path):
+        loads.append(path)
+        return real_load(self, path)
+
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "load_model", counting_load)
+    okada = str(onnx_models["rvc_okada"])
+    manager = eng.AudioEngineManager(eng.AppConfig(onnx_model_path=okada, enable_onnx=True))
+    fake_sd.fail_open = "Device unavailable"
+    for _ in range(3):  # the first start loads it, the ones after it do not
+        assert not manager.start_engine(MIC, CABLE_IN, None) and "Device unavailable" in manager.last_error
+        assert loads == [okada] and not manager.is_running
+    fake_sd.fail_open = ""
+    streamer = manager.dsp.onnx_streamer
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert loads == [okada] and manager.dsp.onnx_streamer is streamer and streamer.active
+    assert streamer._worker_thread is not None and streamer._worker_thread.is_alive()
+    fake_sd.fail_open = "Device unavailable"  # a device switch while it runs
+    assert not manager.start_engine(MIC, SPEAKERS, None)
+    assert loads == [okada] and streamer.active
+    manager.config.enable_onnx = False  # switched off meanwhile: nothing left to keep it for
+    assert not manager.start_engine(MIC, CABLE_IN, None)
+    assert not streamer.active and streamer.session is None
+    manager.stop_engine()
+
+
 def test_restart_with_the_ai_voice_on_keeps_its_model_loaded(fake_sd, onnx_models, monkeypatch):
     """A device switch restarts the streams. With the AI voice on, the restart loaded the model all over again: seconds
     of silence (HuBERT alone is ~360 MB) on every switch, and twice the load when the AI voice was switched on while
@@ -1015,6 +1046,63 @@ def test_hotkeys_can_swap_combinations(listener):
     assert lst._user32.mine[101] == b and lst._user32.mine[102] == a
 
 
+def test_hotkeys_also_work_walking_and_crouched(listener):
+    """Windows reports only the exact combination: with Shift held to walk, Ctrl+Alt+F10 did nothing and the mic stayed
+    open. Every combination is registered with the held key too, under an id that never leaves the listener."""
+    lst, results = listener
+    pressed = []
+    lst.callback_fn = pressed.append
+    CTRL, ALT, SHIFT = lst.MOD_CONTROL, lst.MOD_ALT, lst.MOD_SHIFT
+    f5, f10, m, num0 = 0x75, 0x79, ord("M"), 0x61  # (F6 and numpad 1: Ctrl+F5 and Ctrl+0 are for browsers)
+    user32 = lst._user32
+    press = lambda combo: [lst._pressed(i) for i, c in user32.mine.items() if c == combo]  # noqa: E731
+    lst.apply({101: (0, f5), 102: (SHIFT, f5), 103: (CTRL, m), 104: (0, num0), 105: None, 106: (CTRL | ALT, f10),
+               107: (CTRL | ALT, m)})
+    user32.taken.add((CTRL | SHIFT, f5))  # another program's: it keeps it, and nothing is reported
+    lst._run_commands()
+    assert results[-1]["registered"] == {i: True for i in (101, 102, 103, 104, 106, 107)} and results[-1]["errors"] == {}
+    for combo, action in (((0, f5), 101), ((CTRL, f5), 101), ((SHIFT, f5), 102), ((CTRL | ALT | SHIFT, f10), 106),
+                          ((CTRL | ALT | SHIFT, m), 107), ((CTRL, num0), 104)):
+        pressed.clear()
+        press(combo)
+        assert pressed == [action], combo
+    assert (CTRL | SHIFT, m) not in user32.mine.values()  # Ctrl+Shift+M is Discord's mute
+    assert (SHIFT, num0) not in user32.mine.values() and all(mods & ~7 == 0 for mods, _vk in user32.mine.values())
+    lst.suspend()  # while a new combination is picked, every key reaches the window
+    lst._run_commands()
+    assert user32.mine == {}
+    lst.resume()
+    lst.apply({102: (CTRL | ALT | SHIFT, f10), 101: None})  # an action's own combination comes before a held one
+    lst._run_commands()
+    assert user32.mine[102] == (CTRL | ALT | SHIFT, f10) and results[-1]["reverted"] == []
+    pressed.clear()
+    press((CTRL | ALT | SHIFT, f10))
+    press((SHIFT, f5))
+    assert pressed == [102]
+
+
+def test_the_nearest_action_gets_a_combination_while_walking(listener):
+    """With preset 1 on F1 and mute on Ctrl+F1, Ctrl+F1 pressed while walking (Shift) switched the preset."""
+    lst, _results = listener
+    pressed = []
+    lst.callback_fn = pressed.append
+    CTRL, ALT, SHIFT = lst.MOD_CONTROL, lst.MOD_ALT, lst.MOD_SHIFT
+    f1, f10 = 0x70, 0x79
+    for first in (True, False):  # in whatever order they were set
+        table = [(101, (0, f1)), (106, (CTRL, f1)), (102, (ALT, f10)), (105, (CTRL | ALT, f10)), (103, (SHIFT, 0x72)),
+                 (104, (CTRL, 0x72))]
+        lst.apply({i: None for i, _c in table})
+        lst.apply(dict(table if first else reversed(table)))
+        lst._run_commands()
+        for combo, action in (((CTRL | SHIFT, f1), 106), ((SHIFT, f1), 101), ((CTRL | ALT | SHIFT, f10), 105),
+                              ((ALT | SHIFT, f10), 102), ((CTRL | SHIFT, 0x72), 104)):
+            pressed.clear()
+            for i, c in lst._user32.mine.items():
+                if c == combo:
+                    lst._pressed(i)
+            assert pressed == [action], combo
+
+
 def test_hotkey_commands_run_on_the_listener_thread(listener):
     lst, results = listener
     lst._sync()
@@ -1361,17 +1449,70 @@ def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
         out = stream.run_block(np.stack([mono, right], axis=1))
         peaks.append(float(np.abs(out[:, 0]).max()))
     assert max(peaks[1:]) - min(peaks[1:]) < 0.01, peaks
-    # a real change (the mic moves to the right channel) is still followed, after a short hold, and crossfaded: the
-    # block that switches fades from the old choice (the average, so half the voice) into the right channel alone
-    assert manager._mic_layout == 0
+    # the mic moves to the right channel: heard at its full level from the first sample
+    assert manager._mic_layout == 1
+    right = np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1)
+    assert np.allclose(stream.run_block(right)[:, 0], right[:, 1], atol=1e-6)
+    # a real change (now both channels have the voice) is followed after a short hold, and comes in over one block
     blocks, layouts = [], []
+    both = np.stack([tone(256, 220.0, amp=0.3)] * 2, axis=1)
     for _ in range(12):
-        blocks.append(stream.run_block(np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1))[:, 0])
+        blocks.append(stream.run_block(both)[:, 0])
         layouts.append(manager._mic_layout)
-    assert abs(float(np.abs(blocks[-1]).max()) - 0.3) < 0.01
-    switch = layouts.index(2)
-    ramp = np.arange(1, 257) / 256
-    assert np.allclose(blocks[switch], tone(256, 220.0, amp=0.3) * (0.5 + 0.5 * ramp), atol=1e-6)
+    assert np.allclose(blocks[-1], both[:, 0], atol=1e-6)
+    switch = layouts.index(0)
+    assert 3 < switch < 9
+    assert np.allclose(blocks[switch], both[:, 0] * (2.0 - np.arange(1, 257) / 256), atol=1e-6)
+    manager.stop_engine()
+
+
+@pytest.mark.parametrize("mic", [0, 1])
+@pytest.mark.parametrize("hum_db, voice_db", [(-45, -20), (-45, -26), (-30, -15), (-58, -30)])
+def test_a_hum_on_the_other_input_never_replaces_the_voice(fake_sd, mic, hum_db, voice_db):
+    """Between the words the hum of an unplugged cable is the louder input. For a while V-COMMS took the louder one alone:
+    then the hum went out, and nobody heard a word."""
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)
+    rng = np.random.default_rng(2)
+    amp = np.sqrt(2) * 10 ** (voice_db / 20)
+    levels = []
+    for k in range(560):  # words of half a second, half a second apart
+        t = (np.arange(256) + 256 * k) / 48000.0
+        block = 10 ** (-72 / 20) * rng.standard_normal((256, 2))
+        speaking = k % 188 >= 94
+        block[:, 1 - mic] += np.sqrt(2) * 10 ** (hum_db / 20) * np.sin(2 * np.pi * 50 * t)
+        block[:, mic] += amp * speaking * np.sin(2 * np.pi * 750 * t)
+        out = stream.run_block(block.astype(np.float32))[:, 0]
+        if speaking and k > 188:  # (from the second word on: the first may start 6 dB down, for 43 ms)
+            levels.append(2 * abs(np.mean(out * np.exp(-2j * np.pi * 750 * t))) / amp)  # (four whole periods a block)
+    assert 0.9 < min(levels) and max(levels) < 1.1, (min(levels), max(levels))
+    manager.stop_engine()
+
+
+@pytest.mark.parametrize("mic", [0, 1])
+@pytest.mark.parametrize("floor_db", [-90, -75, -60])
+def test_a_mic_on_one_input_of_an_audio_interface_goes_out_at_its_full_level(fake_sd, mic, floor_db):
+    """The other input is an empty preamp: it has noise, not digital silence. Both were averaged, so the voice went out
+    6 dB down and the noise with it."""
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)  # bypass: the output is the chosen mono input
+    rng = np.random.default_rng(1)
+    layouts, levels = [], []
+    for k in range(400):  # words of 0.4 s with pauses of 0.3 s, 2 s in all, over the room's noise at -65 dBFS
+        t = (np.arange(256) + 256 * k) / 48000.0
+        speaking = k % 131 < 75
+        voice = (0.1 if speaking else 0.0) * np.sin(2 * np.pi * 220 * t) + 10 ** (-65 / 20) * rng.standard_normal(256)
+        block = 10 ** (floor_db / 20) * rng.standard_normal((256, 2))
+        block[:, mic] += voice
+        out = stream.run_block(block.astype(np.float32))[:, 0]
+        layouts.append(manager._mic_layout)
+        if speaking and k > 10:
+            levels.append(np.abs(out).max() / 0.1)
+    assert set(layouts[10:]) == {1}  # from the first word on, through every pause
+    assert 0.95 < min(levels) and max(levels) < 1.1
+    # someone speaks into the other input too: both are heard, each at their own level
+    for k in range(20):
+        block = np.stack([tone(256, 220.0, amp=0.2), tone(256, 750.0, amp=0.15)], axis=1)
+        out = stream.run_block(block)[:, 0]
+    assert np.allclose(out, block.sum(axis=1), atol=1e-6)
     manager.stop_engine()
 
 
@@ -1385,7 +1526,7 @@ def test_one_sided_mic_keeps_its_channel_through_digital_silence(fake_sd):
         stream.run_block(right())
     for _ in range(30):  # a pause: digital silence on both channels
         stream.run_block(np.zeros((256, 2), np.float32))
-    assert manager._mic_layout == 2
+    assert manager._mic_layout == 1
     out = stream.run_block(right())[:, 0]
     assert np.allclose(out, tone(256, 220.0, amp=0.3), atol=1e-6)  # the next word at full level from its first sample
     manager.stop_engine()

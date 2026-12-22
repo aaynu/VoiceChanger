@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -82,10 +83,23 @@ from styles import (
 # small helpers
 # ======================================================================================================
 
+def plain(label: QLabel) -> QLabel:
+    """Shows its text as it is written. A Qt label takes text that looks like HTML for HTML, and names come from files and
+    devices: a shared preset named '<img src=...>' put that picture into the window, wherever the picture was."""
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    return label
+
+
+def plain_tip(text: str) -> str:
+    """The same for a tooltip, which has no such setting: what could be taken for HTML is made HTML that shows it as it is.
+    (Qt.mightBeRichText would tell, but it does not exist when anything has used Qt before QtGui was imported.)"""
+    return f"<qt>{html.escape(text)}</qt>" if "<" in text or "&lt;" in text else text
+
+
 def muted(label: CaptionLabel) -> CaptionLabel:
     """Secondary text colour, light/dark aware."""
     label.setTextColor(QColor(96, 96, 96), QColor(206, 206, 206))
-    return label
+    return plain(label)
 
 
 def icon_by_name(name: str, default=FluentIcon.MICROPHONE):
@@ -127,6 +141,7 @@ class _ElideMixin:
     def _start_eliding(self, text: str) -> None:
         self._full = ""
         self._mode = Qt.TextElideMode.ElideRight
+        plain(self)
         self.setText(text)
 
     def setElideMode(self, mode: Qt.TextElideMode) -> None:
@@ -147,7 +162,7 @@ class _ElideMixin:
         shown = metrics.elidedText(self._full, self._mode, max(self.width() - 2, 24))
         if shown != self.text():
             QLabel.setText(self, shown)
-        self.setToolTip(self._full if shown != self._full else "")
+        self.setToolTip(plain_tip(self._full) if shown != self._full else "")
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
@@ -251,7 +266,7 @@ class PageBase(ScrollArea):
         self.content.setSpacing(GAP)
 
         self.titleLabel = TitleLabel(title)
-        self.captionLabel = muted(CaptionLabel(caption))
+        self.captionLabel = muted(ElidedCaption(caption))
         titles = QVBoxLayout()
         titles.setSpacing(2)
         titles.setContentsMargins(0, 0, 0, 0)
@@ -357,6 +372,15 @@ class ReflowGrid(QWidget):
 # notifications
 # ======================================================================================================
 
+class PlainInfoBar(InfoBar):
+    """InfoBar for text with names in it (see ``plain``)."""
+
+    def _adjustText(self) -> None:  # sets the text of both labels; called by the constructor, too
+        plain(self.titleLabel)
+        plain(self.contentLabel)
+        super()._adjustText()
+
+
 class Toasts:
     """
     Transient InfoBars at the window's top-right, without the library's slide and fade animations. Those
@@ -382,7 +406,7 @@ class Toasts:
             oldest = self._bars[0]
             oldest.close()
             self._forget(oldest)  # does nothing when closing it already removed it
-        bar = InfoBar(icon, title, text, Qt.Orientation.Horizontal, True, -1, InfoBarPosition.NONE, self._window)
+        bar = PlainInfoBar(icon, title, text, Qt.Orientation.Horizontal, True, -1, InfoBarPosition.NONE, self._window)
         bar.setGraphicsEffect(None)  # InfoBar keeps an opacity effect attached, which forces offscreen rendering
         bar.closedSignal.connect(lambda b=bar: self._forget(b))
         self._bars.append(bar)
@@ -395,6 +419,13 @@ class Toasts:
         expiry.setSingleShot(True)
         expiry.timeout.connect(lambda b=bar: self._expire(b))
         expiry.start(duration_ms)
+        bar.expiry = expiry
+
+    def expire_within(self, duration_ms: int) -> None:
+        """No toast stays longer than this from now on."""
+        for bar in self._bars:
+            if bar.expiry.remainingTime() > duration_ms:
+                bar.expiry.start(duration_ms)
 
     def relayout(self) -> None:
         y = self.TOP
@@ -645,7 +676,10 @@ class HotkeyEditor(QWidget):
 
 
 class StatusPill(QWidget):
-    """Rounded status chip: coloured dot + text. kind: ok | idle | busy | error."""
+    """Rounded status chip: coloured dot + text. kind: ok | idle | busy | error. A long text (it names the AI model) is
+    cut in the middle where the page is narrow: at its full width it pushed Stop and Exit off the edge of the page."""
+
+    MARGINS = 46
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -653,6 +687,7 @@ class StatusPill(QWidget):
         self._text = ""
         self._kind = "idle"
         self.setFixedHeight(32)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.set_status("Stopped", "idle")
         qconfig.themeChangedFinished.connect(self.update)
 
@@ -660,8 +695,25 @@ class StatusPill(QWidget):
         if text == self._text and kind == self._kind:
             return
         self._text, self._kind = text, kind
-        self.setFixedWidth(QFontMetrics(self._font).horizontalAdvance(text) + 46)
+        self.setAccessibleName(text)
+        self.updateGeometry()
+        self._fit()
         self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(QFontMetrics(self._font).horizontalAdvance(self._text) + self.MARGINS, 32)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(min(self.sizeHint().width(), 130), 32)
+
+    def _fit(self) -> None:
+        room = max(self.width() - self.MARGINS + 1, 0)
+        self._shown = QFontMetrics(self._font).elidedText(self._text, Qt.TextElideMode.ElideMiddle, room)
+        self.setToolTip(plain_tip(self._text) if self._shown != self._text else "")
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._fit()
 
     def _dot(self) -> QColor:
         return {
@@ -686,7 +738,7 @@ class StatusPill(QWidget):
         p.drawText(
             QRectF(30, 0, self.width() - 38, self.height()),
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-            self._text,
+            self._shown,
         )
 
 
@@ -848,6 +900,19 @@ class StatBlock(QWidget):
 # controls
 # ======================================================================================================
 
+class PageSlider(Slider):
+    """A slider that leaves the mouse wheel to its page. Scrolling the Voice page changed whatever slider came under the
+    pointer (pitch by 3.6 semitones in one pass), the team heard it, and the page stood still meanwhile. The arrow keys
+    still move it in small steps."""
+
+    def __init__(self):
+        super().__init__(Qt.Orientation.Horizontal)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # (WheelFocus took the focus while scrolling past)
+
+    def wheelEvent(self, e) -> None:
+        e.ignore()
+
+
 class SliderRow(QWidget):
     """Title on the left, live value on the right, a Fluent slider underneath. Emits (name, real value)."""
 
@@ -872,7 +937,7 @@ class SliderRow(QWidget):
         self.valueLabel = muted(CaptionLabel("0"))
         self.valueLabel.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.valueLabel.setMinimumWidth(80)
-        self.slider = Slider(Qt.Orientation.Horizontal)
+        self.slider = PageSlider()
         self.slider.setRange(int(round(minimum * scale)), int(round(maximum * scale)))
         self.slider.setAccessibleName(title)
         self.slider.valueChanged.connect(self._on_slider)
@@ -932,7 +997,15 @@ class ElidedComboBox(ComboBox):
         metrics = QFontMetrics(self.font())
         shown = metrics.elidedText(self._full, Qt.TextElideMode.ElideMiddle, max(self.width() - 52, 40))
         QPushButton.setText(self, shown)
-        self.setToolTip(self._full if shown != self._full else "")
+        self.setToolTip(plain_tip(self._full) if shown != self._full else "")
+
+    def full_text(self) -> str:
+        return self._full
+
+    def show_unlisted(self, text: str) -> None:
+        """Shows a text that is none of the entries: none is selected, so that each of them can be picked."""
+        self._currentIndex = -1
+        self.setText(text)
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
