@@ -91,8 +91,9 @@ def plain(label: QLabel) -> QLabel:
 
 
 def plain_tip(text: str) -> str:
-    """The same for a tooltip, which has no such setting."""
-    return html.escape(text) if Qt.mightBeRichText(text) else text
+    """The same for a tooltip, which has no such setting: what could be taken for HTML is made HTML that shows it as it is.
+    (Qt.mightBeRichText would tell, but it does not exist when anything has used Qt before QtGui was imported.)"""
+    return f"<qt>{html.escape(text)}</qt>" if "<" in text or "&lt;" in text else text
 
 
 def muted(label: CaptionLabel) -> CaptionLabel:

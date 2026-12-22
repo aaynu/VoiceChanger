@@ -790,15 +790,17 @@ def test_a_name_from_a_shared_file_is_shown_as_it_is_written(window, tmp_path):
     tips = [w.toolTip() for w in window.findChildren(QWidget) if "img" in w.toolTip()]
     for tip in tips:
         doc = QTextDocument()
-        doc.setHtml(tip) if Qt.mightBeRichText(tip) else doc.setPlainText(tip)
+        doc.setHtml(tip) if tip.startswith("<qt>") else doc.setPlainText(tip)
         assert "<img" in doc.toPlainText(), tip
 
 
-def test_tooltips_show_names_as_they_are_written(qapp):
+def test_tooltips_show_names_as_they_are_written(qapp, monkeypatch):
     from PyQt6.QtGui import QTextDocument
 
     from views.widgets import ElidedCaption, ElidedComboBox
 
+    # PyQt adds this to Qt with QtGui, unless something used Qt before: then every elided text raised
+    monkeypatch.delattr(Qt, "mightBeRichText", raising=False)
     name = '<img src="a.png"> a very long device name & <b>more</b>'
     for widget in (ElidedCaption(name), ElidedComboBox(120)):
         widget.setText(name)
@@ -806,7 +808,7 @@ def test_tooltips_show_names_as_they_are_written(qapp):
         widget._elide()
         doc = QTextDocument()
         doc.setHtml(widget.toolTip())
-        assert Qt.mightBeRichText(widget.toolTip()) and doc.toPlainText() == name
+        assert widget.toolTip().startswith("<qt>") and doc.toPlainText() == name
         widget.setText("Microphone (R & D)" * 3)
         widget._elide()
         assert widget.toolTip() == "Microphone (R & D)" * 3  # nothing to escape
