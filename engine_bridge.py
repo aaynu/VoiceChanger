@@ -475,16 +475,24 @@ class EngineBridge(QObject):
         if self.engine and self.engine.is_running:
             if role == "monitor":
                 if self.config.hear_myself:
-                    self.engine.start_monitor(device_index)
+                    # through the same checks as switching Hear Myself on: picking the cable, or headphones that
+                    # will not open, closed the old headphone stream and left the player hearing nothing, unexplained
+                    self.engine.stop_monitor()
+                    self._check_monitor()
             else:
                 in_idx, out_idx = self._selected["input"], self._selected["output"]
                 if in_idx is not None and out_idx is not None:
                     self._sync_device_names()
                     ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
+                    # the restart opens the streams with the buffer size picked since the last start: show that one
+                    # (the Live page kept the old size and delay), and check Hear Myself like Start does (moving the
+                    # cable onto the headphones closes the headphone stream)
+                    self._running_block_size = self.config.block_size
                     self.engine_state_changed.emit(self._engine_payload())
                     if not ok:
                         self._notify("error", "Couldn't switch audio device", self.engine.last_error or self.engine.status_text)
                     else:
+                        self._check_monitor()
                         self._check_ai_model()
 
     @pyqtSlot(int)
@@ -822,7 +830,7 @@ class EngineBridge(QObject):
 
     def _write_export(self, name: str, params: eng.VoiceParameters, path: str) -> None:
         try:
-            Path(path).write_text(pr.export_text(name, params), encoding="utf-8")
+            pr.write_export(Path(path), name, params)
         except OSError as exc:
             self._notify("error", "Couldn't export the preset", f"{Path(path).name} could not be written ({exc.strerror or exc}).")
             return
@@ -899,6 +907,9 @@ class EngineBridge(QObject):
                 problems.append(f"{self._profile_path.name} could not be rewritten ({exc.strerror or exc})")
 
         self._publish_everything()
+        # Hear Myself is off by default: close the headphone stream once its fade-out has played, as the switch does
+        # (it stayed open, playing silence, until the engine was stopped)
+        QTimer.singleShot(MONITOR_FADE_OUT_MS, self._stop_monitor_if_off)
         if problems:
             self._notify("warning", "Reset, with a problem", "; ".join(problems) + ".")
             return
@@ -1171,8 +1182,18 @@ class EngineBridge(QObject):
             self._hotkey_commit(persist=True)
         self._publish_everything()
         self.profile_changed.emit({"path": str(Path(path).resolve()), "autoloaded": False})
-        self._notify("success", "Profile loaded", Path(path).name)
+        # The device boxes and the buffer size show the profile's now, but running streams keep theirs until a restart
+        # (as after a reset): say so, rather than show devices that are not the ones in use
+        later = " Its devices and buffer size apply when you restart the audio engine." if self.engine.is_running else ""
+        self._notify("success", "Profile loaded", f"{Path(path).name}.{later}" if later else Path(path).name)
         self._sync_ai_model_with_config()
+        # A profile that switches Hear Myself on or off while the engine runs does what the switch does: on opens the
+        # headphone stream (or says why it cannot; the voice went into the monitor buffer with nothing to play it),
+        # off closes it once its fade-out has played
+        if self.config.hear_myself:
+            self._check_monitor()
+        else:
+            QTimer.singleShot(MONITOR_FADE_OUT_MS, self._stop_monitor_if_off)
 
     def _sync_ai_model_with_config(self) -> None:
         """A loaded profile can switch the AI voice on, or name another model. Without loading it here the callback
