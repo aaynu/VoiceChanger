@@ -881,3 +881,49 @@ def test_the_engines_own_rate_and_odd_lengths_are_left_alone():
         y = eng.ONNXVoiceStreamer._to_engine_rate(x[:n], 12480)
         assert len(y) == 12480 and np.isfinite(y).all() and y.dtype == np.float32
     assert len(eng.ONNXVoiceStreamer._to_engine_rate(x[:0], 12480)) == 0
+
+
+def _word_starts(streamer, seconds, before=None):
+    """Half a second of voice every second, in real time: how many ms after the start of each second it comes out, and
+    how many ms of it there are."""
+    t = np.arange(48000 * seconds) / 48000.0
+    x = (0.2 * signal.sawtooth(2 * np.pi * 150 * t) * ((t % 1.0) < 0.5)).astype(np.float32)
+    out, start = np.zeros(len(x) + 48000, np.float32), time.perf_counter()
+    for i in range(0, len(out) - 255, 256):
+        if before is not None:
+            before(i / 48000.0)
+        time.sleep(max(0.0, start + i / 48000.0 - time.perf_counter()))
+        block = np.zeros(256, np.float32)
+        block[: len(x[i : i + 256])] = x[i : i + 256]
+        streamer.process_into(block)
+        out[i : i + 256] = block
+    loud = np.abs(out[: len(out) // 48 * 48]).reshape(-1, 48).max(axis=1) > 0.02
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], loud, [0]])))
+    words = [[a, b] for a, b in zip(edges[::2], edges[1::2])]
+    for k in range(len(words) - 1, 0, -1):  # (a crossfade between two chunks may dip)
+        if words[k][0] - words[k - 1][1] < 60:
+            words[k - 1][1] = words.pop(k)[1]
+    return [int(a) for a, _b in words], [int(b - a) for a, b in words]
+
+
+def test_the_voice_catches_up_after_the_gpu_stalled(onnx_models):
+    """A game loading a map held the GPU for 0.4 s: the AI voice ran half a second later from then on, for the rest of the
+    match."""
+    streamer = eng.ONNXVoiceStreamer(48000)
+    assert streamer.load_model(str(onnx_models["rvc_okada"]))[0]
+    real, stalls = streamer._convert, [0.4]
+    try:
+        def convert(*args, **kwargs):
+            if clock[0] > 1.25 and stalls:
+                time.sleep(stalls.pop())
+            return real(*args, **kwargs)
+
+        clock = [0.0]
+        streamer._convert = convert
+        starts, lengths = _word_starts(streamer, 6, lambda t: clock.__setitem__(0, t))
+        assert not stalls and streamer.error_count == 0
+        first, last = starts[0], starts[-1] - 5000
+        assert first < 300 and last < first + 150, (starts, lengths)  # (the margin itself is up to 100 ms wider now)
+        assert all(420 < n < 700 for n in (lengths[0], *lengths[-3:])), lengths  # a pause got shorter, no word did
+    finally:
+        streamer.unload()

@@ -1726,6 +1726,7 @@ class ONNXVoiceStreamer:
         self.error_count = 0
         self._failed_in_a_row = 0
         self._last_feed_t: float = 0.0  # when the audio callback last fed the RVC pipeline
+        self._block: int = 256  # and how much it takes at a time
         self.loaded_path = ""  # the model file currently loaded ("" when none)
         self.load_message = ""  # what the load of that model said ("RVC Loaded on ...")
         # After a pause the callback publishes where the new audio starts (then bumps the generation); the worker skips
@@ -2159,12 +2160,18 @@ class ONNXVoiceStreamer:
                     # Keep 16 kHz context updated even during silence transitions
                     self._remember_past(audio_16k)
                     self._prev_env_gain = 0.0
+                    quiet = np.zeros(hop, dtype=np.float32)
+                    spoken = 0
                     if prev_tail is not None and len(prev_tail) == overlap:
-                        blended = np.concatenate([prev_tail * self._fade_out, np.zeros(hop - overlap, dtype=np.float32)])
-                        self._out_ring.write(blended)
+                        quiet[:overlap] = prev_tail * self._fade_out
                         prev_tail = None
-                    else:
-                        self._out_ring.write(np.zeros(hop, dtype=np.float32))
+                        spoken = overlap
+                    # More is waiting to be played than the margin asks for: the conversions stalled (a game loading a
+                    # map holds the GPU for a moment), the output ran dry, and everything said since was played that much
+                    # later. For good: after one stall of 0.4 s the voice was half a second late for the rest of the
+                    # match. A pause in the speech is where it catches up, by being that much shorter.
+                    late = self._out_ring.available_read() - self._out_ring.preroll - self._block
+                    self._out_ring.write(quiet[: max(spoken, hop - max(late, 0))])
                     continue
 
                 # Humanize F0 (micro-jitter, pitch-range expansion) & apply Schmitt-trigger coarse hysteresis
@@ -2786,6 +2793,7 @@ class ONNXVoiceStreamer:
             self._resume_write_pos = self._in_ring._write_pos  # first, then the generation the worker watches
             self._feed_generation += 1
         self._last_feed_t = now
+        self._block = len(x)
 
         # 1. Enqueue incoming microphone audio to the neural inference queue
         self._in_ring.write(x)
