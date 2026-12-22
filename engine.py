@@ -666,13 +666,14 @@ class CubicPeriodLockedPitchShifter:
     UPPER_BOUND = 1300.0
     LOWER_BOUND = 330.0
     SPLICE_MIN = 160.0
-    SPLICE_MAX = 1850.0
+    SPLICE_MAX = 2200.0
     # An attack (the burst of a p, t or k): a stretch of ATTACK_CELL samples whose second difference has ATTACK_RATIO
     # times the energy of everything in the 15 ms before it. A splice jumps over 5-21 ms of the voice (pitch down) or
     # goes back over them (pitch up), and a burst lasts only ~6 ms: see _shift_piece.
     ATTACK_CELL = 64
     ATTACK_RATIO = 8.0
     ATTACK_MIN = 1e-5
+    ATTACK_CLEAR = 1100.0  # how far past the start of one a head should be before a splice may jump back
     ATTACK_WAIT_BOUND = 2600.0  # how far behind the voice a splice may be put off for one (-4 semitones: 35 ms at most)
 
     def __init__(self, sample_rate: int = 48000):
@@ -771,12 +772,23 @@ class CubicPeriodLockedPitchShifter:
                 self._cell_last, self._cell_energy, self._cell_fill = e, 0.0, 0
         self._written += n
 
-    def _attack_between(self, first: float, last: float) -> bool:
-        """Did an attack start between these two positions (in samples recorded)?"""
+    def _attack_between(self, first: float, last: float, latest: bool = False) -> Optional[int]:
+        """Where the first (or the last) attack between these two positions, in samples recorded, started; None when there
+        is none."""
+        found = None
         for at in self._attacks:
-            if first <= at < last:
-                return True
-        return False
+            if first <= at < last and (found is None or (at > found) == latest):
+                found = at
+        return found
+
+    def _burst_needs_delay(self, head: float, rate: float, ahead: float) -> bool:
+        """Pitch up, a splice goes back over what was just played, and a burst among it was heard twice ("t-t", one word
+        in five with Pitch Clean). Is one waiting ahead of the head for which the delay left is too short to get well past
+        it before the next splice? Then the splice comes now, in the quiet before it."""
+        attack = self._attack_between(head + 3.0 * self.ATTACK_CELL, float(self._written), latest=True)
+        if attack is None:
+            return False
+        return ahead + rate * (attack - head + self.ATTACK_CLEAR) / (1.0 - rate) < self.lower_bound
 
     def _read_slice(self, start: int, length: int, out: np.ndarray) -> None:
         idx = start & self.MASK
@@ -820,7 +832,8 @@ class CubicPeriodLockedPitchShifter:
         # Only jumps that land inside [SPLICE_MIN, SPLICE_MAX] compete: the best match outside was clamped onto the
         # limit, a jump to a random phase (a crackle) instead of the best match that fits.
         if search_dir == -1:
-            lo, hi = 0, int(self.delay_a - self.MIN_JUMP - self.SPLICE_MIN)
+            lo = int(math.ceil(self.delay_a - self.MIN_JUMP - self.SPLICE_MAX))  # (> 0 after waiting for an attack)
+            hi = int(self.delay_a - self.MIN_JUMP - self.SPLICE_MIN)
         else:
             lo, hi = int(math.ceil(self.delay_a + self.MAX_JUMP - self.SPLICE_MAX)), len(norm_corr) - 1
         lo, hi = max(lo, 0), min(hi, len(norm_corr) - 1)
@@ -955,12 +968,12 @@ class CubicPeriodLockedPitchShifter:
                 # The jump would go over the burst of a consonant, which then was not heard at all (one in seven at -4
                 # semitones, one in five at -7: "back" became "ba"): put it off until head A has played the burst
                 ahead < self.ATTACK_WAIT_BOUND
-                and self._attack_between(head - 4.0 * self.ATTACK_CELL, head + self.MAX_JUMP)
+                and self._attack_between(head - 4.0 * self.ATTACK_CELL, head + self.MAX_JUMP) is not None
             ):
                 self.delay_b = self._find_period_locked_delay(w, search_dir=-1)
                 self.xfade_pos = 0
                 self.upper_bound = self.UPPER_BOUND + self._next_bound_jitter()
-            elif rate < 0.0 and ahead < self.lower_bound:
+            elif rate < 0.0 and (ahead < self.lower_bound or self._burst_needs_delay(head, rate, ahead)):
                 self.delay_b = self._find_period_locked_delay(w, search_dir=1)
                 self.xfade_pos = 0
                 self.lower_bound = self.LOWER_BOUND + 0.5 * self._next_bound_jitter()

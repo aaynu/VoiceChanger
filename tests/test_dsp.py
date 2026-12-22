@@ -1702,10 +1702,53 @@ def test_attacks_are_noted_where_they_start_whatever_the_block_size(sizes):
         size = sizes[k % len(sizes)]
         shifter.record(x[i : i + size])
         i, k = i + size, k + 1
-    assert shifter._written == i and shifter._attack_between(at - 64, at + 64)
-    assert not shifter._attack_between(at - 2400, at - 64) and not shifter._attack_between(at + 192, i)
+    assert shifter._written == i and shifter._attack_between(at - 64, at + 64) is not None
+    assert shifter._attack_between(at - 2400, at - 64) is None and shifter._attack_between(at + 192, i) is None
     steady = eng.CubicPeriodLockedPitchShifter(SR)
     voice = spoken(90.0, 1.0)
     for i in range(0, SR, 480):
         steady.record(voice[i : i + 480])
-    assert not steady._attack_between(4800, SR)  # a voice's own pulses are no attacks
+    assert steady._attack_between(4800, SR) is None  # a voice's own pulses are no attacks
+
+
+@pytest.mark.parametrize("semitones", [1.0, 4.0, 5.5, 8.0, 12.0])
+def test_a_high_voice_says_every_consonant_burst_once(semitones):
+    """Pitched up, the shifter catches up with the voice and jumps back over what it has just played: a p, t or k among it
+    was heard again 5 to 18 ms later, a stutter ("t-t")."""
+    lead, rng, twice, lost = spoken(118.0, 1.2, seed=4), np.random.default_rng(9), 0, 0
+    for seed in range(40):
+        x, at, n = word_with_a_burst(seed)
+        k = int(rng.integers(0, SR))  # the burst comes at any moment between two jumps
+        x, at = np.concatenate([lead[:k], np.zeros(1200, np.float32), x]), at + k + 1200
+        high = signal.sosfilt(HIGH, shifted(x, semitones))[at + 60 : at + n + 2400] ** 2
+        level = np.convolve(high, np.ones(96), "same")
+        peak = int(np.argmax(level))
+        first = level[peak]
+        level[max(0, peak - 260) : peak + 260] = 0
+        twice += level.max() > 0.25 * first
+        lost += high.sum() < 0.1 * np.sum(signal.sosfilt(HIGH, x)[at : at + n] ** 2)
+    assert twice <= 1 and lost == 0
+
+
+@pytest.mark.parametrize("semitones", [-12.0, -7.0, -4.2, 4.0, 8.0, 12.0])
+def test_a_splice_moved_for_a_burst_still_lands_in_phase(semitones):
+    """Put off or brought forward, a splice picks a jump that fits, like any other: in the voice, a jump clamped onto the
+    limit lands at a random phase, a crackle."""
+    landed = []
+    for seed in range(12):
+        x, _, _ = word_with_a_burst(seed)
+        shifter = eng.CubicPeriodLockedPitchShifter(SR)
+        find = shifter._find_period_locked_delay
+
+        def spy(w, search_dir, shifter=shifter, find=find):
+            delay = find(w, search_dir)
+            quiet = shifter._splice_corr == 1.0  # nothing there to match
+            landed.append((delay, quiet))
+            return delay
+
+        shifter._find_period_locked_delay = spy
+        y = x.copy()
+        for i in range(0, len(y), 256):
+            shifter.process_into(y[i : i + 256], semitones)
+    assert len(landed) > 12
+    assert all(quiet or shifter.SPLICE_MIN + 1 < d < shifter.SPLICE_MAX - 1 for d, quiet in landed), max(landed)
