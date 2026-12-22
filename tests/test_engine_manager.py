@@ -555,6 +555,37 @@ def test_ai_model_only_loads_when_the_ai_voice_is_on(fake_sd, onnx_models):
 
 
 
+def test_a_start_that_fails_keeps_the_ai_model_for_the_next_try(fake_sd, onnx_models, monkeypatch):
+    """The streams did not open (the headset is still reconnecting, another program holds the device): the AI model was
+    thrown away with them, and every try loaded it again, seconds with a real one."""
+    loads = []
+    real_load = eng.ONNXVoiceStreamer.load_model
+
+    def counting_load(self, path):
+        loads.append(path)
+        return real_load(self, path)
+
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "load_model", counting_load)
+    okada = str(onnx_models["rvc_okada"])
+    manager = eng.AudioEngineManager(eng.AppConfig(onnx_model_path=okada, enable_onnx=True))
+    fake_sd.fail_open = "Device unavailable"
+    for _ in range(3):  # the first start loads it, the ones after it do not
+        assert not manager.start_engine(MIC, CABLE_IN, None) and "Device unavailable" in manager.last_error
+        assert loads == [okada] and not manager.is_running
+    fake_sd.fail_open = ""
+    streamer = manager.dsp.onnx_streamer
+    assert manager.start_engine(MIC, CABLE_IN, None)
+    assert loads == [okada] and manager.dsp.onnx_streamer is streamer and streamer.active
+    assert streamer._worker_thread is not None and streamer._worker_thread.is_alive()
+    fake_sd.fail_open = "Device unavailable"  # a device switch while it runs
+    assert not manager.start_engine(MIC, SPEAKERS, None)
+    assert loads == [okada] and streamer.active
+    manager.config.enable_onnx = False  # switched off meanwhile: nothing left to keep it for
+    assert not manager.start_engine(MIC, CABLE_IN, None)
+    assert not streamer.active and streamer.session is None
+    manager.stop_engine()
+
+
 def test_restart_with_the_ai_voice_on_keeps_its_model_loaded(fake_sd, onnx_models, monkeypatch):
     """A device switch restarts the streams. With the AI voice on, the restart loaded the model all over again: seconds
     of silence (HuBERT alone is ~360 MB) on every switch, and twice the load when the AI voice was switched on while

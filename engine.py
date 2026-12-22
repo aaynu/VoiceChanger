@@ -4013,7 +4013,9 @@ class AudioEngineManager:
             return True
         except Exception as exc:
             opening = self.primary_stream is None
-            self.stop_engine()
+            # The model stays loaded: the next try comes at once (back to the device that worked, a retry while a headset
+            # reconnects) and loaded it all over again each time, seconds of silence more
+            self.stop_engine(keep_ai_model=self._loaded_ai_to_keep() is not None)
             self.last_error = describe_audio_error(exc)
             self.failed_device = self._device_that_fails(in_idx, out_idx) if opening else ""
             if self.failed_device:
