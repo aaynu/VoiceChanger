@@ -3575,7 +3575,7 @@ class AudioEngineManager:
     so the audio thread never touches a UI object or emits a signal.
     """
 
-    MIC_LAYOUT_SWITCH_BLOCKS = 8  # ~43 ms at 256 samples: a stereo mic's channel choice changes only when it holds
+    MIC_LAYOUT_SWITCH_BLOCKS = 8  # ~43 ms at 256 samples: how a stereo mic's channels are mixed changes only when it holds
     # Hear Myself's ring jumps to the newest audio once more than this is queued (clock drift between the two devices);
     # never less than three blocks, or two unsynced streams one block apart (normal jitter) would trip it
     MONITOR_MAX_LAG = 1536
@@ -3626,7 +3626,6 @@ class AudioEngineManager:
         self.stream_latency_ms: Tuple[float, float] = (0.0, 0.0)  # driver buffering reported by PortAudio when it started
         self._current_out_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
-        self._scratch_layout = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # a stereo mic's channel change, crossfaded
         self._mute_gain: float = 1.0  # 1 = live, 0 = muted; a change is faded over one block
         self._bypass_applied: bool = False  # the bypass state the last block was sent in (a change is crossfaded)
         self._fade_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
@@ -3638,7 +3637,7 @@ class AudioEngineManager:
         self._skip_mix = np.zeros(WaitFreeSpscRingBuffer.SKIP_FADE, dtype=np.float32)  # the monitor callback's own
         self._scratch_out = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._silence = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)  # what the effects hear while muted (never written)
-        self._mic_layout: int = -1       # stereo mic: 0 = average both, 1 = left only, 2 = right only (-1 = not yet)
+        self._mic_layout: int = -1       # stereo mic: 0 = the average of both channels, 1 = their sum (-1 = not yet)
         self._mic_layout_votes: int = 0  # consecutive blocks that asked for another layout
         self._fx_delay_avg: float = 0.0  # the pitch shifter's delay as the telemetry reports it (see read_telemetry)
 
@@ -3776,17 +3775,6 @@ class AudioEngineManager:
             return None, None
         return tuple(i if isinstance(i, int) and not isinstance(i, bool) and i >= 0 else None for i in ids)
 
-    def _layout_mix(self, layout: int, ch0: np.ndarray, ch1: np.ndarray, frames: int) -> np.ndarray:
-        """The mono signal a stereo mic layout gives: one channel (a view), or the average (in a scratch buffer)."""
-        if layout == 1:
-            return ch0
-        if layout == 2:
-            return ch1
-        mono = self._scratch_mono[:frames]
-        np.add(ch0, ch1, out=mono)
-        np.multiply(mono, 0.5, out=mono)
-        return mono
-
     def _count_bad_block(self, reason: str) -> None:
         """A block sent as silence instead of what the callback would have sent (logged by the bridge)."""
         self.callback_errors += 1
@@ -3794,21 +3782,24 @@ class AudioEngineManager:
             self.last_callback_error = reason
 
     @staticmethod
-    def _mic_layout_for(e0: float, e1: float, frames: int, prev: int) -> int:
-        """Which of a two-channel mic's channels these energies speak for: 0 both, 1 the left only, 2 the right only, or
-        ``prev`` when they say nothing.
+    def _mic_layout_for(ch0: np.ndarray, ch1: np.ndarray, prev: int) -> int:
+        """How the two channels of a mic make one voice: 0 their average (a stereo mic: both hear the player), 1 their sum
+        (one has the voice, the other nothing or something else), or ``prev`` when this block says nothing about it.
 
-        An audio interface with the mic in input 1 has the noise of an empty preamp on the other channel, not silence:
-        only a channel at digital zero counted as empty, so the voice was averaged with that noise and went out 6 dB
-        down, for good. A channel is empty now when the other one is 25 dB louder while someone speaks. Between words
-        only noise is left, or digital silence (headsets with built-in noise suppression), and neither says anything:
-        going back to the average then started every next word 6 dB down."""
+        An audio interface with the mic in input 1 has the noise of an empty preamp in input 2, not silence. Only a channel
+        at digital zero counted as empty, so the voice went out 6 dB down, for good. The sum brings it to its full level
+        whichever input it is on. (Taking the louder channel alone lost the voice: a hum on the other input was the louder
+        one between the words, and then in them too.) Between words there is only noise, or digital silence (headsets
+        with built-in noise suppression), and neither is a reason to change."""
+        e0, e1 = float(np.dot(ch0, ch0)), float(np.dot(ch1, ch1))
         loud, quiet = (e0, e1) if e0 >= e1 else (e1, e0)
-        spoken = loud > 1e-5 * frames  # above -50 dBFS
-        if (spoken and quiet < 0.003 * loud) or (loud > 1e-7 and quiet < 1e-8):
-            return 1 if e0 >= e1 else 2
-        if prev < 0 or (spoken and quiet > 0.06 * loud):  # both within 12 dB
+        spoken = loud > 1e-5 * len(ch0)  # above -50 dBFS
+        if (spoken and quiet < 0.003 * loud) or (loud > 1e-7 and quiet < 1e-8):  # 25 dB apart, or one is empty
+            return 1
+        if prev < 0:
             return 0
+        if spoken and quiet > 0.06 * loud and float(np.dot(ch0, ch1)) > 0.5 * math.sqrt(e0 * e1):
+            return 0  # within 12 dB, and the same sound
         return prev
 
     def _primary_callback(self, indata: np.ndarray, outdata: np.ndarray, frames: int, time_info, status) -> None:
@@ -3825,11 +3816,10 @@ class AudioEngineManager:
             else:
                 ch0 = indata[:, 0]
                 ch1 = indata[:, 1]
-                e0, e1 = float(np.dot(ch0, ch0)), float(np.dot(ch1, ch1))
                 prev_layout = self._mic_layout
-                wanted = self._mic_layout_for(e0, e1, frames, prev_layout)
-                # Hysteresis: a dead channel whose noise floor sits near the threshold would otherwise flip the
-                # layout block by block, and every flip is a 6 dB step (one channel vs. the average with silence)
+                wanted = self._mic_layout_for(ch0, ch1, prev_layout)
+                # Hysteresis: channels near one of the thresholds would otherwise change it block by block, and every
+                # change is a 6 dB step
                 if wanted == prev_layout:
                     self._mic_layout_votes = 0
                 else:
@@ -3837,17 +3827,16 @@ class AudioEngineManager:
                     if self._mic_layout_votes >= self.MIC_LAYOUT_SWITCH_BLOCKS or prev_layout < 0:
                         self._mic_layout = wanted
                         self._mic_layout_votes = 0
-                mono_in = self._layout_mix(self._mic_layout, ch0, ch1, frames)
-                if 0 <= prev_layout != self._mic_layout:
-                    # a real change of channel: crossfade the two over this block instead of stepping between them
-                    old = self._layout_mix(prev_layout, ch0, ch1, frames)
-                    mixed = self._scratch_layout[:frames]
+                mono_in = self._scratch_mono[:frames]
+                np.add(ch0, ch1, out=mono_in)
+                gain = 1.0 if self._mic_layout == 1 else 0.5
+                if 0 <= prev_layout != self._mic_layout:  # a real change: over this block instead of in one step
                     ramp = self._fade_gain[:frames]
-                    np.multiply(self._fade_steps[:frames], 1.0 / frames, out=ramp)
-                    np.subtract(mono_in, old, out=mixed)
-                    np.multiply(mixed, ramp, out=mixed)
-                    np.add(mixed, old, out=mixed)
-                    mono_in = mixed
+                    np.multiply(self._fade_steps[:frames], (2.0 * gain - 1.5) / frames, out=ramp)
+                    np.add(ramp, 1.5 - gain, out=ramp)
+                    np.multiply(mono_in, ramp, out=mono_in)
+                elif gain != 1.0:
+                    np.multiply(mono_in, gain, out=mono_in)
         else:
             mono_in = indata
         # meters through math on plain floats: no NumPy scalar objects (or their ufunc dispatch) per block
@@ -4353,9 +4342,8 @@ def run_audio_path_test(
     sd.wait()
     rec = np.asarray(rec, dtype=np.float32).reshape(len(rec), -1)
     if rec.shape[1] >= 2:
-        e0, e1 = float(np.dot(rec[:, 0], rec[:, 0])), float(np.dot(rec[:, 1], rec[:, 1]))
-        layout = AudioEngineManager._mic_layout_for(e0, e1, len(rec), -1)  # the same choice the callback makes
-        mic = 0.5 * (rec[:, 0] + rec[:, 1]) if layout == 0 else rec[:, layout - 1]
+        layout = AudioEngineManager._mic_layout_for(rec[:, 0], rec[:, 1], -1)  # the same choice the callback makes
+        mic = (rec[:, 0] + rec[:, 1]) * (1.0 if layout == 1 else 0.5)
     else:
         mic = rec[:, 0]
     mic = np.ascontiguousarray(mic, dtype=np.float32)

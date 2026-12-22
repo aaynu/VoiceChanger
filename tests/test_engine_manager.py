@@ -1427,17 +1427,42 @@ def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
         out = stream.run_block(np.stack([mono, right], axis=1))
         peaks.append(float(np.abs(out[:, 0]).max()))
     assert max(peaks[1:]) - min(peaks[1:]) < 0.01, peaks
-    # a real change (the mic moves to the right channel) is still followed, after a short hold, and crossfaded: the
-    # block that switches fades from the old choice (the left one, silent now) into the right channel alone
+    # the mic moves to the right channel: heard at its full level from the first sample
     assert manager._mic_layout == 1
+    right = np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1)
+    assert np.allclose(stream.run_block(right)[:, 0], right[:, 1], atol=1e-6)
+    # a real change (now both channels have the voice) is followed after a short hold, and comes in over one block
     blocks, layouts = [], []
+    both = np.stack([tone(256, 220.0, amp=0.3)] * 2, axis=1)
     for _ in range(12):
-        blocks.append(stream.run_block(np.stack([np.zeros(256, np.float32), tone(256, 220.0, amp=0.3)], axis=1))[:, 0])
+        blocks.append(stream.run_block(both)[:, 0])
         layouts.append(manager._mic_layout)
-    assert abs(float(np.abs(blocks[-1]).max()) - 0.3) < 0.01
-    switch = layouts.index(2)
-    ramp = np.arange(1, 257) / 256
-    assert np.allclose(blocks[switch], tone(256, 220.0, amp=0.3) * ramp, atol=1e-6)
+    assert np.allclose(blocks[-1], both[:, 0], atol=1e-6)
+    switch = layouts.index(0)
+    assert 3 < switch < 9
+    assert np.allclose(blocks[switch], both[:, 0] * (2.0 - np.arange(1, 257) / 256), atol=1e-6)
+    manager.stop_engine()
+
+
+@pytest.mark.parametrize("mic", [0, 1])
+@pytest.mark.parametrize("hum_db, voice_db", [(-45, -20), (-45, -26), (-30, -15), (-58, -30)])
+def test_a_hum_on_the_other_input_never_replaces_the_voice(fake_sd, mic, hum_db, voice_db):
+    """Between the words the hum of an unplugged cable is the louder input. For a while V-COMMS took the louder one alone:
+    then the hum went out, and nobody heard a word."""
+    manager, stream, _ = started_engine(fake_sd, bypass_effects=True)
+    rng = np.random.default_rng(2)
+    amp = np.sqrt(2) * 10 ** (voice_db / 20)
+    levels = []
+    for k in range(560):  # words of half a second, half a second apart
+        t = (np.arange(256) + 256 * k) / 48000.0
+        block = 10 ** (-72 / 20) * rng.standard_normal((256, 2))
+        speaking = k % 188 >= 94
+        block[:, 1 - mic] += np.sqrt(2) * 10 ** (hum_db / 20) * np.sin(2 * np.pi * 50 * t)
+        block[:, mic] += amp * speaking * np.sin(2 * np.pi * 750 * t)
+        out = stream.run_block(block.astype(np.float32))[:, 0]
+        if speaking and k > 188:  # (from the second word on: the first may start 6 dB down, for 43 ms)
+            levels.append(2 * abs(np.mean(out * np.exp(-2j * np.pi * 750 * t))) / amp)  # (four whole periods a block)
+    assert 0.9 < min(levels) and max(levels) < 1.1, (min(levels), max(levels))
     manager.stop_engine()
 
 
@@ -1459,14 +1484,13 @@ def test_a_mic_on_one_input_of_an_audio_interface_goes_out_at_its_full_level(fak
         layouts.append(manager._mic_layout)
         if speaking and k > 10:
             levels.append(np.abs(out).max() / 0.1)
-    assert layouts[0] == 0 or layouts[0] == mic + 1
-    assert set(layouts[10:]) == {mic + 1}  # from the first word on, through every pause
+    assert set(layouts[10:]) == {1}  # from the first word on, through every pause
     assert 0.95 < min(levels) and max(levels) < 1.1
-    # someone speaks into the other input too: both are heard, as before
+    # someone speaks into the other input too: both are heard, each at their own level
     for k in range(20):
-        block = np.stack([tone(256, 220.0, amp=0.2), tone(256, 330.0, amp=0.15)], axis=1)
-        stream.run_block(block)
-    assert manager._mic_layout == 0
+        block = np.stack([tone(256, 220.0, amp=0.2), tone(256, 750.0, amp=0.15)], axis=1)
+        out = stream.run_block(block)[:, 0]
+    assert np.allclose(out, block.sum(axis=1), atol=1e-6)
     manager.stop_engine()
 
 
@@ -1480,7 +1504,7 @@ def test_one_sided_mic_keeps_its_channel_through_digital_silence(fake_sd):
         stream.run_block(right())
     for _ in range(30):  # a pause: digital silence on both channels
         stream.run_block(np.zeros((256, 2), np.float32))
-    assert manager._mic_layout == 2
+    assert manager._mic_layout == 1
     out = stream.run_block(right())[:, 0]
     assert np.allclose(out, tone(256, 220.0, amp=0.3), atol=1e-6)  # the next word at full level from its first sample
     manager.stop_engine()
