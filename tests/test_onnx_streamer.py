@@ -1012,7 +1012,7 @@ def test_a_pc_too_slow_for_the_quicker_voice_keeps_the_usual_one(onnx_models, mo
         while s._in_ring.available_read() >= 8640 and time.monotonic() < deadline:
             time.sleep(0.005)
         assert s.fell_behind == 3 and not s.quick_fits and s.hop_samples == 7680 and s.too_slow() == ""
-        assert s._out_ring._target_cushion == 7680 and len(s._ctx_16k) in (1280, 10240)
+        assert s._out_ring._target_cushion == 7680 and len(s._ctx_16k) in (1280, 10240, 29120)
         s.set_quick(False)
         s.set_quick(True)
         assert not s.quick_fits  # the last conversion took 120 ms: not now

@@ -13,10 +13,10 @@ from pathlib import Path
 
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 
-# Known SHA-256 of a file, checked after download and on a file that is already there (None: not published).
+# Known SHA-256 of a file, checked after download and on a file that is already there.
 SHA256 = {
     "vec-768-layer-12.onnx": "b3886e7dff1495cda514f94f4680a7b1261e05d6929f5c764cdb17934b413c2a",
-    "rmvpe.onnx": None,
+    "rmvpe.onnx": "5370e71ac80af8b4b7c793d27efd51fd8bf962de3a7ede0766dac0befa3660fd",
 }
 
 MODELS = {

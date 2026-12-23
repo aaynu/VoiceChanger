@@ -33,6 +33,7 @@ Settings, your voice profile and custom presets live in `%APPDATA%\V-COMMS` (Set
   * **Zero-Roll 2x Mirrored ONNX Buffer:** Eliminates $\mathcal{O}(W)$ `np.roll` array copies during streaming AI inference by maintaining a double-length ($2W$) mirrored ring buffer that exposes $\mathcal{O}(1)$ C-contiguous views.
 * **Hybrid CPU Affinity Isolation:** Raises process priority to Above Normal and keeps the whole process to up to four efficiency cores on a CPU that has them (Intel 12th Gen and later), as Windows reports them, leaving VALORANT the P-Cores. On a CPU with equal cores (most AMD Ryzens) nothing is pinned and Windows picks an idle core. The 30Hz GUI telemetry timer also pauses when the window is closed to the system tray.
 * **AI Voice in Its Own Process:** ONNX Runtime and the AI voice's models run in a second V-COMMS process (Task Manager shows two), so a graphics driver crash cannot take the app and your voice down: the preset voice plays while the model loads again by itself. Its threads never spin-wait. On a PC without a usable graphics card that process may use up to six threads on any core.
+* **AI Voice That Hears More:** On a fast graphics card the AI voice converts each moment knowing the 2 seconds before it, without added delay. With the RMVPE pitch model (`rmvpe.onnx`, 345 MB, fetched by `python download_rvc_models.py`, or placed next to your voice model) it follows your pitch with far fewer cracks; without it V-COMMS measures the pitch itself, as before.
 
 ---
 

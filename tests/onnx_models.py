@@ -57,14 +57,16 @@ def build_hubert(path: Path, dtype=TensorProto.FLOAT) -> Path:
 
 
 def build_rvc(path: Path, naming: str = "okada", feats_dtype=TensorProto.FLOAT, feat_dim: int = 768,
-              extra_input: str = "") -> Path:
-    """naming 'okada': phone, phone_lengths, pitch, nsff0, sid.  'webui': phone, phone_lengths, pitch, pitchf, ds, rnd."""
+              extra_input: str = "", frames="T", tail: int = 0) -> Path:
+    """frames: a number for an export that takes one length only. tail: plays only the last so many frames of what it
+    hears, and says so in its output's name.
+    naming 'okada': phone, phone_lengths, pitch, nsff0, sid.  'webui': phone, phone_lengths, pitch, pitchf, ds, rnd."""
     f0_name, spk_name = ("nsff0", "sid") if naming == "okada" else ("pitchf", "ds")
     inputs = [
-        helper.make_tensor_value_info("phone", feats_dtype, [1, "T", feat_dim]),
+        helper.make_tensor_value_info("phone", feats_dtype, [1, frames, feat_dim]),
         helper.make_tensor_value_info("phone_lengths", TensorProto.INT64, [1]),
-        helper.make_tensor_value_info("pitch", TensorProto.INT64, [1, "T"]),
-        helper.make_tensor_value_info(f0_name, TensorProto.FLOAT, [1, "T"]),
+        helper.make_tensor_value_info("pitch", TensorProto.INT64, [1, frames]),
+        helper.make_tensor_value_info(f0_name, TensorProto.FLOAT, [1, frames]),
         helper.make_tensor_value_info(spk_name, TensorProto.INT64, [1]),
     ]
     if naming == "webui":
@@ -100,13 +102,20 @@ def build_rvc(path: Path, naming: str = "okada", feats_dtype=TensorProto.FLOAT, 
             helper.make_node("Add", [prev, f"z{i}"], [f"acc{i}"]),
         ]
         prev = f"acc{i}"
-    nodes.append(helper.make_node("Unsqueeze", [prev, "ax1"], ["audio"]))
+    output, more = "audio", []
+    if tail:
+        output = f"tail_{tail}"
+        nodes.append(helper.make_node("Slice", [prev, "from", "to", "ax1"], ["end"]))
+        prev = "end"
+        more = [numpy_helper.from_array(np.array([-480 * tail], np.int64), "from"),
+                numpy_helper.from_array(np.array([np.iinfo(np.int64).max], np.int64), "to")]
+    nodes.append(helper.make_node("Unsqueeze", [prev, "ax1"], [output]))
     graph = helper.make_graph(
         nodes,
         f"rvc_stub_{naming}",
         inputs,
-        [helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 1, "S"])],
-        [
+        [helper.make_tensor_value_info(output, TensorProto.FLOAT, [1, 1, "S"])],
+        more + [
             numpy_helper.from_array(np.array([2], np.int64), "ax2"),
             numpy_helper.from_array(np.array([1], np.int64), "ax1"),
             numpy_helper.from_array(np.array(1, np.int64), "ax_scalar"),  # CumSum takes its axis as a scalar
@@ -116,6 +125,27 @@ def build_rvc(path: Path, naming: str = "okada", feats_dtype=TensorProto.FLOAT, 
             numpy_helper.from_array(np.array(0.3, np.float32), "amp"),
             numpy_helper.from_array(np.array(0.0, np.float32), "zero"),
         ],
+    )
+    return _save(graph, path)
+
+
+def build_pitch(path: Path, hz: float = 300.0) -> Path:
+    """An RMVPE stand-in: log-mel [1, 128, time] -> [1, time, 360], always sure of one pitch. (12 MB like the HuBERT.)"""
+    peak = 1200.0 * np.log2(hz / 10.0) - 1997.3794084376191
+    row = np.exp(-0.5 * ((20.0 * np.arange(360) - peak) / 25.0) ** 2).astype(np.float32).reshape(1, 1, 360)
+    nodes = [
+        helper.make_node("ReduceSum", ["pad"], ["pad_sum"], keepdims=0),
+        helper.make_node("ReduceSum", ["input", "ax1"], ["loud"], keepdims=1),
+        helper.make_node("Transpose", ["loud"], ["frames"], perm=[0, 2, 1]),
+        helper.make_node("Mul", ["frames", "pad_sum"], ["nothing"]),
+        helper.make_node("Add", ["nothing", "row"], ["output"]),
+    ]
+    graph = helper.make_graph(
+        nodes, "pitch_stub",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 128, "time"])],
+        [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, "time", 360])],
+        [numpy_helper.from_array(row, "row"), numpy_helper.from_array(np.array([1], np.int64), "ax1"),
+         numpy_helper.from_array(np.zeros(3_000_000, np.float32), "pad")],
     )
     return _save(graph, path)
 

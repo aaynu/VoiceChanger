@@ -40,6 +40,7 @@ from typing import Callable, Collection, Dict, Iterable, List, NamedTuple, Optio
 import ai_host
 import applog
 import hotkeys as hk
+import pitch_model
 
 # NumPy and SciPy start a BLAS thread pool per logical CPU and reserve about 60 MB of address space for each: over 700 MB
 # of committed memory on a 12-core PC, for nothing, because the DSP only handles 256-sample vectors and small matrices.
@@ -1607,11 +1608,22 @@ RVC_INPUT_KINDS = {
 
 
 HUBERT_NAMES = ("vec-768-layer-12.onnx", "hubert_base.onnx")
+PITCH_NAMES = ("rmvpe.onnx",)
 RVC_OUTPUT_RATES = (32000, 40000, 44100, 48000)  # what voice models are trained at
 
 
 def find_hubert(model_path: str) -> Optional[str]:
-    """The HuBERT base model on this PC, or None: next to the voice model, where V-COMMS downloads it to, next to this
+    """The HuBERT base model on this PC, or None (see _find_base_model)."""
+    return _find_base_model(HUBERT_NAMES, model_path)
+
+
+def find_pitch_model(model_path: str) -> Optional[str]:
+    """The RMVPE pitch model on this PC, or None: the AI voice then follows the pitch with YIN, as it always did."""
+    return _find_base_model(PITCH_NAMES, model_path)
+
+
+def _find_base_model(names: Tuple[str, ...], model_path: str) -> Optional[str]:
+    """A model every voice shares, or None: next to the voice model, where V-COMMS downloads it to, next to this
     program, or in an installed V-COMMS (its installer puts it in _internal\\models; only "models" was looked in, so
     running from source beside an installed copy downloaded all 360 MB a second time)."""
     here = os.path.dirname(os.path.abspath(__file__))
@@ -1628,7 +1640,7 @@ def find_hubert(model_path: str) -> Optional[str]:
         os.path.join(installed, "models"),
         "",
     )
-    for name in HUBERT_NAMES:
+    for name in names:
         for folder in folders:
             path = os.path.join(folder, name)
             try:
@@ -1668,8 +1680,22 @@ class ONNXVoiceStreamer:
     # the whole sentence at hand, and 0.70 with 640 ms; the converted voice came out 0.8 to 1.1 dB closer (log-mel) to
     # the one made from the whole recording. 3.9 ms per chunk against 2.9 on an RTX 5060. On the CPU it would triple.
     HUBERT_PAST_16K = 10240  # 640 ms @ 16kHz
+    # The generator on a fast GPU hears 2 s too (HuBERT with it), not 260 ms: the past it was trained with is seconds long.
+    # Measured on a real voice through this path with RMVPE's pitch: with 260 ms a speech recogniser got 51% of the words
+    # wrong, with 2 s 28% (14% when the whole recording is converted at once). No delay either: it is sound already heard.
+    # The first of these many frames of 10 ms that a voice model converts in LONG_CONVERT_MS is used (some decode all of
+    # it every time), else TOTAL_FRAMES_100HZ.
+    LONG_FRAMES = (200, 100, 50)
+    LONG_CONVERT_MS = 18.0
+    # A voice exported to play only the end of what it hears names its output like this, and how many frames that is: it
+    # reads 2 s and decodes 0.4 s, in the time others need for 0.4.
+    TAIL_OUTPUT = "tail_"
     GAPS_WITHIN_S = 60.0     # speech skipped three times in this long: the PC is too slow for the model
     SLOW_CONVERT_MS = 80.0   # a GPU that needs half a hop per chunk with it gets the short past
+    # What HuBERT gets beyond the sound it makes frames of: its first frame starts at the first sample and is 400 long, the
+    # step 320. (160 more on either side used to put every frame 10 ms earlier than in the features voices are trained
+    # on: only 0.91 like them, cosine, even with the whole sentence at hand.)
+    HUBERT_EXTRA_16K = 80
     HUBERT_LENGTH_NAME = "sample_length"  # its input's free dimension, in the vec-768-layer-12.onnx everyone uses
     CTX_SAMPLES_48K = 3840   # 80 ms @ 48kHz = 8 * 480 samples
     MAX_WSOLA_LAG = 640      # splice search reads a chunk up to 13 ms early (one pitch period down to 75 Hz)
@@ -1756,6 +1782,11 @@ class ONNXVoiceStreamer:
         self.quick_fits = False  # and the PC converts quickly enough for it
         self._resized = False  # the sizes change: the callback starts the output afresh, as after a pause
         self._long_past = False  # HuBERT hears HUBERT_PAST_16K, not CTX_SAMPLES_16K
+        self._long_frames = 0  # and the generator this many frames with it (0: TOTAL_FRAMES_100HZ, see LONG_FRAMES)
+        self._tail_frames = 0  # the voice plays only this many frames, the end of what it hears (0: all, see TAIL_OUTPUT)
+        self.pitch_session = None
+        self._pitch_model: Optional[pitch_model.PitchModel] = None  # None: YIN
+        self._heard_f0 = np.zeros(self.TOTAL_FRAMES_100HZ, dtype=np.float32)  # its pitch of the past and the chunk, in Hz
         self.loaded_path = ""  # the model file currently loaded ("" when none)
         self.load_message = ""  # what the load of that model said ("RVC Loaded on ...")
         # After a pause the callback publishes where the new audio starts (then bumps the generation); the worker skips
@@ -1835,6 +1866,16 @@ class ONNXVoiceStreamer:
                 setattr(self, name, value)
             else:
                 self.__dict__.pop(name, None)  # (the class has the usual ones)
+        self.__dict__.pop("TOTAL_FRAMES_100HZ", None)
+        if self._long_frames > self.TOTAL_FRAMES_100HZ:
+            # the same length with both sizes of chunk, so neither model needs loading again when that is switched
+            self.TOTAL_FRAMES_100HZ = self._long_frames
+            self.CTX_FRAMES_100HZ = self._long_frames - self.CHUNK_FRAMES_100HZ
+            self.CTX_SAMPLES_16K = self.CTX_FRAMES_100HZ * 160
+            self.CTX_SAMPLES_48K = self.CTX_FRAMES_100HZ * 480
+            self.HUBERT_PAST_16K = max(self.HUBERT_PAST_16K, self.CTX_SAMPLES_16K)
+        if len(self._heard_f0) != self.TOTAL_FRAMES_100HZ:
+            self._heard_f0 = np.zeros(self.TOTAL_FRAMES_100HZ, dtype=np.float32)
         past = self.HUBERT_PAST_16K if self._long_past else self.CTX_SAMPLES_16K
         if len(self._ctx_16k) != past:
             self._ctx_16k = np.zeros(past, dtype=np.float32)
@@ -1842,6 +1883,7 @@ class ONNXVoiceStreamer:
 
     def _reset_stream_state(self) -> None:
         self._ctx_16k.fill(0.0)
+        self._heard_f0.fill(0.0)
         self._rnd_cache = None
         self._speech_hangover = 0
         self._ou_jitter_state = 0.0
@@ -1904,6 +1946,43 @@ class ONNXVoiceStreamer:
         out_rms = float(np.sqrt(np.mean(out * out) + 1e-12))
         out *= (in_rms / out_rms)
         return out
+
+    def _track_pitch(self, audio_16k: np.ndarray, loud: bool = True) -> Tuple[np.ndarray, np.ndarray]:
+        """The chunk's pitch, shifted: Hz and coarse bins, as from _extract_f0. The track so far stays in _heard_f0 for
+        the generator, which hears it again with the next chunks. RMVPE hears the past with the chunk and answers for
+        both; a chunk that is not ``loud`` is a pause whatever its pitch, and gets no GPU time."""
+        n = self.CHUNK_FRAMES_100HZ
+        if not self._remembers_pitch:
+            return self._extract_f0(audio_16k, target_len=n, semitones=self.current_pitch_semitones)
+        heard, hop = self._heard_f0, self.HOP_SAMPLES_16K // 160
+        heard[:-hop] = heard[hop:].copy()
+        if self._pitch_model is None:
+            heard[-n:] = self._extract_f0(audio_16k, target_len=n)[0].ravel()
+        elif loud:
+            f0 = self._pitch_model.track(np.concatenate([self._ctx_16k, audio_16k]))[-len(heard) :]
+            heard[-len(f0) :] = f0
+        else:
+            heard[-n:] = 0.0
+        return self._shifted(heard[-n:])
+
+    @property
+    def _remembers_pitch(self) -> bool:
+        """The past's pitch comes from _heard_f0. (With YIN and 80 ms of past it is measured again for every chunk.)"""
+        return self._pitch_model is not None or self._long_frames > 0
+
+    def _shifted(self, f0: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Pitch in Hz moved by the pitch slider, and its coarse bins, both [1, frames]."""
+        semitones = self.current_pitch_semitones
+        f0 = f0 * np.float32(2.0 ** (semitones / 12.0)) if abs(semitones) > 0.05 else f0
+        return f0.reshape(1, -1).astype(np.float32), self._coarse_bins(f0)
+
+    @staticmethod
+    def _coarse_bins(f0: np.ndarray) -> np.ndarray:
+        """RVC's quantised pitch: mel bins 1 (unvoiced) to 255."""
+        mel = 1127.0 * np.log(1.0 + np.maximum(0.0, f0) / 700.0)
+        low, high = 1127.0 * np.log(1.0 + 50.0 / 700.0), 1127.0 * np.log(1.0 + 1100.0 / 700.0)
+        bins = np.where(f0 > 0.0, (mel - low) * 254.0 / (high - low) + 1.0, 1.0)
+        return np.clip(np.round(bins), 1, 255).astype(np.int64).reshape(1, -1)
 
     def _humanize_f0_and_coarse(self, nsff0: np.ndarray, chunk_rms: float) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -1994,6 +2073,8 @@ class ONNXVoiceStreamer:
         """
         total_chunk = self.CHUNK_SAMPLES
         idx0 = self.CTX_SAMPLES_48K
+        if self._tail_frames:  # the voice left out most of the past
+            idx0 = max(0, len(synth_full) - total_chunk)
         if len(synth_full) < idx0 + total_chunk:
             if len(synth_full) >= total_chunk:
                 return synth_full[-total_chunk:].copy()
@@ -2198,9 +2279,8 @@ class ONNXVoiceStreamer:
 
                 # Extract Pitch & Energy for Unvoiced-Consonant-Aware Voice Activity Gate
                 chunk_rms = float(np.sqrt(np.mean(chunk * chunk) + 1e-12))
-                nsff0, pitch = self._extract_f0(
-                    audio_16k, target_len=self.CHUNK_FRAMES_100HZ, semitones=self.current_pitch_semitones
-                )
+                t_convert = time.perf_counter()
+                nsff0, pitch = self._track_pitch(audio_16k, loud=chunk_rms >= 0.0035)
                 voiced_frames = int(np.count_nonzero(pitch > 1))
 
                 # Detect unvoiced consonants (/s/, /sh/, /f/, /p/, /t/, /k/) via high-frequency energy & crest factor
@@ -2241,7 +2321,6 @@ class ONNXVoiceStreamer:
                     continue
 
                 # Humanize F0 (micro-jitter, pitch-range expansion) & apply Schmitt-trigger coarse hysteresis
-                t_convert = time.perf_counter()
                 nsff0_h, pitch_h = self._humanize_f0_and_coarse(nsff0, chunk_rms)
 
                 synth = self._convert(
@@ -2450,7 +2529,8 @@ class ONNXVoiceStreamer:
     ) -> np.ndarray:
         """
         Converts one 180 ms chunk at 48 kHz through HuBERT and the RVC generator, returning CHUNK_SAMPLES (8640).
-        Both hear some of the past before it (no added latency): the generator 80 ms, HuBERT 640 ms on a GPU. The
+        Both hear some of the past before it (no added latency): 2 s on a fast GPU (see LONG_FRAMES), else the generator
+        80 ms and HuBERT, on any GPU, 640 ms. The
         result is joined to the previous chunk by phase-locked WSOLA splicing. (The quicker voice: 100 ms chunks, and
         80 ms more of the past for both.)
         """
@@ -2462,10 +2542,12 @@ class ONNXVoiceStreamer:
         heard_16k = np.concatenate([self._ctx_16k, audio_16k]) if use_ctx else audio_16k
         full_16k = heard_16k[-(self.CTX_SAMPLES_16K + self.CHUNK_SAMPLES_16K) :]  # what the generator gets
         if use_ctx:
+            if self._remembers_pitch and (nsff0 is None or pitch is None):
+                nsff0, pitch = self._track_pitch(audio_16k)
             self._remember_past(audio_16k)
 
         hubert_16k = self._precondition_16k_for_hubert(heard_16k)
-        padded_16k = np.pad(hubert_16k, (160, 160), mode="reflect")
+        padded_16k = np.pad(hubert_16k, (0, self.HUBERT_EXTRA_16K), mode="reflect")
         h_inp = padded_16k.reshape(1, 1, -1).astype(self._hubert_dtype, copy=False)
 
         feats_50hz = self.hubert_session.run(None, {self.hubert_input_name: h_inp})[0]
@@ -2483,6 +2565,10 @@ class ONNXVoiceStreamer:
                 nsff0_full, pitch_full = self._extract_f0(
                     full_16k, target_len=total_frames, semitones=self.current_pitch_semitones
                 )
+            elif self._remembers_pitch:
+                ctx_f0, ctx_pitch = self._shifted(self._heard_f0[: self.CTX_FRAMES_100HZ])
+                nsff0_full = np.concatenate([ctx_f0, nsff0], axis=1)
+                pitch_full = np.concatenate([ctx_pitch, pitch], axis=1)
             else:
                 ctx_f0, ctx_pitch = self._extract_f0(
                     full_16k[: self.CTX_SAMPLES_16K + 320],
@@ -2503,7 +2589,7 @@ class ONNXVoiceStreamer:
         synth_full = np.asarray(out, dtype=np.float32).ravel()
 
         if use_ctx and total_frames == self.TOTAL_FRAMES_100HZ and len(synth_full) > 0:
-            expected_full = int(round(total_chunk * (total_frames / float(self.CHUNK_FRAMES_100HZ))))
+            expected_full = (self._tail_frames or total_frames) * 480
             return self._phase_locked_splice(self._to_engine_rate(synth_full, expected_full), prev_tail)
         return self._to_engine_rate(synth_full, total_chunk)
 
@@ -2651,14 +2737,18 @@ class ONNXVoiceStreamer:
 
                 on_gpu = self.session.get_providers()[0] != "CPUExecutionProvider"
                 self._long_past = on_gpu and not ONNXVoiceStreamer._slow_gpu
+                self._tail_frames = self._frames_played()
+                self._long_frames = self._longest_past() if self._long_past else 0
                 self._size_chunks()
                 past = len(self._ctx_16k)
                 self.hubert_session = self._open_session(
-                    hubert_path, {self.HUBERT_LENGTH_NAME: past + self.CHUNK_SAMPLES_16K + 320}
+                    hubert_path, {self.HUBERT_LENGTH_NAME: past + self.CHUNK_SAMPLES_16K + self.HUBERT_EXTRA_16K}
                 )
                 h_inps = self.hubert_session.get_inputs()
                 self.hubert_input_name = h_inps[0].name if h_inps else "source"
                 self._hubert_dtype = _ORT_DTYPES.get(getattr(h_inps[0], "type", ""), np.float32) if h_inps else np.float32
+                if self._long_past:
+                    self._open_pitch_model(model_path)
 
                 # One silent chunk through the exact streaming path: compiles the GPU/CPU kernels for the streaming
                 # shape before the first word, and a model that cannot run is reported now instead of going quiet.
@@ -2673,7 +2763,7 @@ class ONNXVoiceStreamer:
                         test_ms = min(test_ms, (time.perf_counter() - t_test) * 1000.0)
                         if test_ms <= enough:
                             break
-                    if test_ms > self.SLOW_CONVERT_MS and past > self.CTX_SAMPLES_16K:
+                    if test_ms > self.SLOW_CONVERT_MS and self._long_past:
                         # (loaded again from scratch: DirectML crashes when the newer of two sessions is let go)
                         ONNXVoiceStreamer._slow_gpu = True
                         inputs = h_inps = None  # (these keep a session of this process alive)
@@ -2717,6 +2807,51 @@ class ONNXVoiceStreamer:
             self.unload()
             return False, str(exc)
 
+    def _frames_played(self) -> int:
+        """How many frames of what it hears the voice model plays (0: all of them), see TAIL_OUTPUT."""
+        name = str(self.session.get_outputs()[0].name) if self.session.get_outputs() else ""
+        frames = name[len(self.TAIL_OUTPUT) :]
+        # at least a chunk, the splice's search and the 80 ms before them that the decoder needs to get going
+        enough = type(self).CHUNK_FRAMES_100HZ + 2 + 8
+        return int(frames) if name.startswith(self.TAIL_OUTPUT) and frames.isdigit() and int(frames) >= enough else 0
+
+    def _longest_past(self) -> int:
+        """The most of LONG_FRAMES the voice model converts quickly enough, or 0. Before the other models are loaded: the
+        lengths they are compiled for depend on it."""
+        for frames in self.LONG_FRAMES:
+            feats = np.zeros((1, frames, 768), dtype=np.float32)
+            f0 = np.full((1, frames), 200.0, dtype=np.float32)
+            best = float("inf")
+            try:
+                for _ in range(4):  # (the first compiles the kernels)
+                    t = time.perf_counter()
+                    self.session.run(None, self._rvc_feed(feats, self._coarse_bins(f0), f0))
+                    best = min(best, (time.perf_counter() - t) * 1000.0)
+            except ai_host.HostGone:
+                raise
+            except Exception:
+                break  # an export that takes one length only
+            finally:
+                self._rnd_cache = None
+            if best <= self.LONG_CONVERT_MS:
+                return frames
+        return 0
+
+    def _open_pitch_model(self, model_path: str) -> None:
+        """RMVPE, when it is on this PC and works. A voice without it still plays, with YIN's pitch."""
+        path = find_pitch_model(model_path)
+        if path is None:
+            return
+        try:
+            self.pitch_session = self._open_session(path, {"time": pitch_model.MEL_FRAMES})
+            model = pitch_model.PitchModel(self.pitch_session)
+            model.track(np.zeros(pitch_model.SAMPLES, dtype=np.float32))
+            self._pitch_model = model
+        except ai_host.HostGone:
+            raise
+        except Exception as exc:  # (the session is kept: DirectML crashes when the newer of two is let go)
+            applog.get_logger().warning("The pitch model cannot be used (%s: %s)", type(exc).__name__, exc)
+
     def runs_on(self) -> str:
         """What the loaded model runs on, e.g. "GPU (DirectML)" or "CPU" ("" when none is loaded)."""
         session = self.session
@@ -2724,7 +2859,7 @@ class ONNXVoiceStreamer:
 
     def _expect_quick_answers(self) -> None:
         """The model has run (its shaders are compiled): from now on a conversion that takes seconds is a GPU that hangs."""
-        for session in (self.session, self.hubert_session):
+        for session in (self.session, self.hubert_session, self.pitch_session):
             if isinstance(session, ai_host.RemoteSession):
                 session.timeout = ai_host.LIVE_TIMEOUT_S
 
@@ -2785,6 +2920,10 @@ class ONNXVoiceStreamer:
         self.load_message = ""
         self.session = None
         self.hubert_session = None
+        self.pitch_session = None
+        self._pitch_model = None
+        self._long_past = False
+        self._long_frames = self._tail_frames = 0
         host, self._host = self._host, None
         if host is not None:
             host.close()
@@ -2870,15 +3009,7 @@ class ONNXVoiceStreamer:
 
         # nsff0: continuous f0 in Hz
         nsff0 = f0.reshape(1, -1).astype(np.float32)
-        # pitch: coarse quantized mel bins (1..255)
-        f0_mel = 1127.0 * np.log(1.0 + np.maximum(0.0, f0) / 700.0)
-        f0_mel[f0 <= 0] = 0.0
-        f0_mel_min = 1127.0 * np.log(1.0 + 50.0 / 700.0)
-        f0_mel_max = 1127.0 * np.log(1.0 + 1100.0 / 700.0)
-        f0_coarse = (f0_mel - f0_mel_min) * 254.0 / (f0_mel_max - f0_mel_min) + 1.0
-        f0_coarse[f0 <= 0] = 1.0
-        pitch = np.clip(np.round(f0_coarse), 1, 255).astype(np.int64).reshape(1, -1)
-        return nsff0, pitch
+        return nsff0, self._coarse_bins(f0)
 
     def process_into(self, x: np.ndarray) -> None:
         if not self.active or self.session is None:

@@ -226,7 +226,7 @@ def gpu_streamer(monkeypatch, delay=0.0):
 @pytest.mark.parametrize("gpu, quick", [(True, False), (False, False), (True, True), (False, True)])
 def test_hubert_hears_the_sound_right_before_each_chunk(onnx_models, monkeypatch, gpu, quick):
     """80 ms of the past was all HuBERT got to tell sounds apart by. On a GPU it is 640 ms, for 1 ms more per chunk; the
-    generator still gets the frames of the last 80 ms and the chunk. What it hears is the stream itself, no gap or
+    generator hears 2 s, and HuBERT with it, when it converts that quickly enough. What it hears is the stream itself, no gap or
     repeat, over quiet stretches (which are not converted) too. The quicker voice converts half as much at a time, and
     both models get as much sound as ever: it can be switched while they stay loaded."""
     s, logs = gpu_streamer(monkeypatch)
@@ -238,7 +238,7 @@ def test_hubert_hears_the_sound_right_before_each_chunk(onnx_models, monkeypatch
     try:
         s._stop_worker()
         s._reset_stream_state()
-        past = (10240 if gpu else 1280) + (1280 if quick else 0)
+        past = (29120 if gpu else 1280) + (1280 if quick else 0)
         assert len(s._ctx_16k) == past and s.hop_samples == (3840 if quick else 7680)
         rng = np.random.default_rng(7)
         hops = 14
@@ -254,9 +254,9 @@ def test_hubert_hears_the_sound_right_before_each_chunk(onnx_models, monkeypatch
             s._convert(chunk, audio_16k=chunk[::3])  # (the stream's own samples, so they can be followed)
             fed = logs["hubert"][-1]["source"].ravel()
             at = k * s.HOP_SAMPLES_16K
-            assert np.array_equal(fed[160:-160], heard[at : at + past + s.CHUNK_SAMPLES_16K]), k
-            assert len(fed) == (13120 if gpu else 4160) + 320
-            assert next(v for v in logs["voice"][-1].values() if v.ndim == 3).shape == (1, 26, 768)
+            assert np.array_equal(fed[:-80], heard[at : at + past + s.CHUNK_SAMPLES_16K]), k
+            assert len(fed) == (32000 if gpu else 4160) + 80
+            assert next(v for v in logs["voice"][-1].values() if v.ndim == 3).shape == (1, 200 if gpu else 26, 768)
     finally:
         s.unload()
 
@@ -270,7 +270,7 @@ def test_a_slow_gpu_gets_the_short_past(onnx_models, monkeypatch):
         ok, message = s.load_model(str(onnx_models["rvc_okada"]))
         assert ok and "RVC" in message and s.active
         assert len(s._ctx_16k) == s.CTX_SAMPLES_16K and logs["loads"] == 4
-        assert logs["hubert"][-1]["source"].shape[-1] == s.CTX_SAMPLES_16K + s.CHUNK_SAMPLES_16K + 320
+        assert logs["hubert"][-1]["source"].shape[-1] == s.CTX_SAMPLES_16K + s.CHUNK_SAMPLES_16K + 80
         assert s.load_model(str(onnx_models["rvc_okada"]))[0] and logs["loads"] == 6
     finally:
         s.unload()
