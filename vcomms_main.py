@@ -98,6 +98,9 @@ def main(argv=None) -> int:
         applog.setup_logging()
         applog.get_logger().exception("moving older V-COMMS data failed")
     appdata.use_documents_as_working_dir()
+    if wi.repair_autostart():
+        applog.setup_logging()
+        applog.get_logger().info("Start with Windows named a copy that is gone; it starts this one now")
 
     import val_voice_changer
 

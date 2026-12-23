@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Dict, Optional
@@ -127,6 +128,26 @@ def autostart_enabled() -> bool:
                 return False
     except OSError:
         pass
+    return True
+
+
+def repair_autostart() -> bool:
+    """Points the Run entry at this copy when the one it names is gone: V-COMMS moved to another folder, or run from a
+    folder that was deleted since. Settings said On, Windows found nothing to start, and the hotkeys and the voice were
+    missing in the next match. An entry whose copy is still there is left alone, and so is Task Manager's own switch.
+    Returns whether the entry was changed."""
+    winreg = _winreg()
+    if winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+            command = str(winreg.QueryValueEx(key, APP_NAME)[0])
+            files = re.findall(r'"([^"]+)"', command)  # the exe, and from source the script too
+            if not files or all(os.path.exists(f) for f in files) or command == launch_command():
+                return False
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, launch_command())
+    except OSError:  # no such entry: Start with Windows is off
+        return False
     return True
 
 

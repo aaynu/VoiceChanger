@@ -348,6 +348,7 @@ def test_a_launch_right_after_exit_takes_over_from_the_copy_on_its_way_out(monke
     monkeypatch.setattr(wi, "message_box", told.append, raising=False)
     monkeypatch.setattr(val_voice_changer, "main", lambda argv=None: ran.append(argv) or 0)
     monkeypatch.setattr(appdata, "use_documents_as_working_dir", lambda: None)
+    monkeypatch.setattr(wi, "repair_autostart", lambda: False, raising=False)
     assert vcomms_main.main([]) == 0
     assert ran == [[]] and clock.now < 104.0 and set(asked) == {"show"} and not told
     # a copy that is there and answers shows its window, and this one ends
@@ -449,10 +450,68 @@ def test_the_exes_icon_is_only_put_on_the_window_in_the_built_exe(monkeypatch):
     assert vvc.apply_native_window_icons(Window()) is False  # never stops the app from starting
 
 
+class _FakeWinreg:
+    """The registry as winintegration uses it: keys of named values, by path."""
+
+    HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_QUERY_VALUE, REG_SZ = "HKCU", 2, 1, 1
+
+    def __init__(self, keys):
+        self.keys = keys
+
+    @contextmanager
+    def OpenKey(self, hive, path, reserved=0, access=1):  # noqa: N802
+        if path not in self.keys:
+            raise FileNotFoundError(2, "no such key")
+        yield (path, access)
+
+    @contextmanager
+    def CreateKey(self, hive, path):  # noqa: N802
+        self.keys.setdefault(path, {})
+        yield (path, 3)
+
+    def QueryValueEx(self, key, name):  # noqa: N802
+        if name not in self.keys[key[0]]:
+            raise FileNotFoundError(2, "no such value")
+        return self.keys[key[0]][name], 1
+
+    def SetValueEx(self, key, name, reserved, kind, value):  # noqa: N802
+        assert key[1] & self.KEY_SET_VALUE, "the key was opened for reading"
+        self.keys[key[0]][name] = value
+
+    def DeleteValue(self, key, name):  # noqa: N802
+        if name not in self.keys[key[0]]:
+            raise FileNotFoundError(2, "no such value")
+        del self.keys[key[0]][name]
+
+
+def test_start_with_windows_follows_v_comms_to_another_folder(monkeypatch, tmp_path):
+    """The Run entry named the folder V-COMMS used to be in: Settings said On, and nothing started at sign-in."""
+    old, new = tmp_path / "Downloads" / "V-COMMS.exe", tmp_path / "Games" / "V-COMMS.exe"
+    new.parent.mkdir()
+    new.write_bytes(b"")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(new))
+    run = {wi.APP_NAME: f'"{old}" {wi.BACKGROUND_ARG}', "Other": '"C:\\gone.exe"'}
+    disabled = {wi.APP_NAME: b"\x03" + bytes(11)}
+    monkeypatch.setattr(wi, "_winreg", lambda: _FakeWinreg({wi.RUN_KEY: run, wi.STARTUP_APPROVED_KEY: disabled}))
+    assert wi.repair_autostart() is True
+    assert run == {wi.APP_NAME: f'"{new}" {wi.BACKGROUND_ARG}', "Other": '"C:\\gone.exe"'}
+    assert disabled and wi.autostart_enabled() is False  # switched off in Task Manager: it stays off
+    disabled.clear()
+    assert wi.autostart_enabled() is True and wi.repair_autostart() is False
+    old.parent.mkdir()
+    old.write_bytes(b"")
+    run[wi.APP_NAME] = f'"{old}" {wi.BACKGROUND_ARG}'
+    assert wi.repair_autostart() is False and str(old) in run[wi.APP_NAME]  # another copy that is there: the player's choice
+    del run[wi.APP_NAME]
+    assert wi.repair_autostart() is False and wi.APP_NAME not in run  # off stays off
+    assert wi.set_autostart(True) and str(new) in run[wi.APP_NAME] and wi.set_autostart(False) and wi.APP_NAME not in run
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="on Windows these write the real Run key and open Settings")
 def test_windows_helpers_are_safe_elsewhere():
     assert wi.claim_instance() is True and wi.instance_running() is False
-    assert wi.autostart_enabled() is False and wi.set_autostart(True) is False
+    assert wi.autostart_enabled() is False and wi.set_autostart(True) is False and wi.repair_autostart() is False
     assert wi.cable_status() == {"input": "unknown", "output": "unknown"} and wi.mic_privacy() == "unknown"
     assert wi.open_uri("ms-settings:sound") is False
     cmd = wi.launch_command()
