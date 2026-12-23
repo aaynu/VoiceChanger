@@ -1245,6 +1245,26 @@ def test_reset_closes_the_hear_myself_headphones(bridge):
     bridge.call("toggle_engine")
 
 
+def test_presets_that_cannot_be_read_are_told_and_kept_in_a_copy(isolated_home, fake_sd, qapp):
+    """Single damaged entries of the library were left out without a word, and erased at the next save."""
+    path = appdata.profile_path().with_name(pr.LIBRARY_FILENAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = [{"name": "Good", "params": {"pitch_semitones": 2}}, {"name": "Broken", "params": {"pitch_semitones": "x"}}]
+    text = json.dumps({"format": pr.LIBRARY_FORMAT, "version": 1, "presets": entries})
+    path.write_text(text, encoding="utf-8")
+    b = Bridge()
+    try:
+        note = b.wait("notify", where=lambda n: n["title"] == "Custom presets could not be loaded")
+        assert note["text"].startswith("1 of the presets in custom_presets.json is damaged") and ".bad" in note["text"]
+        assert b.obj._library.names() == ["Good"]
+        b.call("save_preset", "New")
+        assert pump(lambda: b.obj._library.names() == ["Good", "New"])
+        assert "Broken" not in path.read_text(encoding="utf-8")
+        assert path.with_name(path.name + ".bad").read_text(encoding="utf-8") == text
+    finally:
+        b.close()
+
+
 @pytest.mark.parametrize("content", ["{ cut off", "{}", None])
 def test_a_startup_profile_that_cannot_be_read_is_told(isolated_home, fake_sd, qapp, content):
     """V-COMMS started with other devices, hotkeys and another voice than the profile's, without a word."""

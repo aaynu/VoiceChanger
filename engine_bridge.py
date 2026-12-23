@@ -353,7 +353,7 @@ class EngineBridge(QObject):
                 f"{name} is damaged or is not a profile, so V-COMMS starts with the settings you used last. To replace it, "
                 "save a profile over it on the Settings page.",
             )
-        if self._library.load_error:
+        if self._library.load_error or self._library.skipped:
             self._set_damaged_library_aside()
         if self._hk_file_unreadable:
             applog.get_logger().warning("%s could not be read; the hotkeys come from the profile or the defaults", hk.store_path())
@@ -1537,8 +1537,12 @@ class EngineBridge(QObject):
             kept = f"A copy was kept as {aside.name}."
         except OSError:
             kept = ""
-        applog.get_logger().warning("Custom presets could not be loaded: %s", self._library.load_error)
-        self._notify("warning", "Custom presets could not be loaded", f"{self._library.load_error}. {kept}".strip())
+        why = self._library.load_error
+        if not why:  # only some of them
+            skipped = self._library.skipped
+            why = f"{skipped} of the presets in {path.name} " + ("is" if skipped == 1 else "are") + " damaged, or over the limit"
+        applog.get_logger().warning("Custom presets could not be loaded: %s", why)
+        self._notify("warning", "Custom presets could not be loaded", f"{why}. {kept}".strip())
 
     @pyqtSlot(str)
     def save_preset(self, name: str) -> None:

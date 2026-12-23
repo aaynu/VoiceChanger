@@ -166,6 +166,7 @@ class PresetLibrary:
         self.path = Path(path)
         self.items: Dict[str, eng.VoiceParameters] = {}
         self.load_error = ""
+        self.skipped = 0  # entries of the file that are no usable preset: gone from it at the next save
 
     def names(self) -> List[str]:
         return list(self.items)
@@ -178,6 +179,7 @@ class PresetLibrary:
     def load(self) -> None:
         self.items.clear()
         self.load_error = ""
+        self.skipped = 0
         if not self.path.is_file():
             return
         try:
@@ -197,16 +199,18 @@ class PresetLibrary:
             self.load_error = str(exc) if isinstance(exc, PresetError) else "the preset file could not be read"
             return
         for entry in entries:
-            if len(self.items) >= MAX_CUSTOM_PRESETS or not isinstance(entry, dict):
-                continue
-            name = entry.get("name")
-            name = clip_name(name) if isinstance(name, str) else ""
-            if not name or check_name(name, self.items, adding=False):
-                continue
             try:
-                self.items[name] = clean_params(entry.get("params"), strict=False)
+                if len(self.items) >= MAX_CUSTOM_PRESETS:
+                    raise PresetError("too many")
+                params = clean_params(entry.get("params") if isinstance(entry, dict) else None, strict=False)
             except PresetError:
+                self.skipped += 1
                 continue
+            # A name that is taken gets a number, as at an import. The entry was dropped without a word, and gone for
+            # good at the next save: a preset of the player's own whose name a new version of V-COMMS had given to one
+            # of its built-in voices
+            name = entry.get("name")
+            self.items[unique_name(name if isinstance(name, str) else "", self.items)] = params
 
     def _write(self, items: Dict[str, eng.VoiceParameters]) -> None:
         """Atomic: write a temp file next to the library, then swap it in. Raises OSError when the disk refuses."""
