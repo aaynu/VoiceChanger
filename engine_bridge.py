@@ -36,6 +36,7 @@ import engine as eng
 import hotkeys as hk
 import presets as pr
 import reporting
+import winintegration as wi
 
 TELEMETRY_INTERVAL_MS = 33      # ~30 Hz meters and latency readout
 LITE_TELEMETRY_INTERVAL_MS = 100  # Lite mode: 10 Hz is plenty for the numbers and bars, and a third of the painting
@@ -43,6 +44,7 @@ PARAM_FLUSH_INTERVAL_MS = 25    # slider drags are coalesced to at most ~40 snap
 VOICE_SAVE_DELAY_MS = 1000      # slider moves are kept for the next run once they settle, not at every flush
 MONITOR_FADE_OUT_MS = 150      # Hear Myself off: the monitor stream stays open this long, so its fade-out is heard
 AUDIO_WATCHDOG_INTERVAL_MS = 1000  # how often a running engine is checked for a stream that stopped calling back
+MIC_SILENT_AFTER_S = 15.0      # that long without any sound from the microphone since the start: it is muted, or blocked
 AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one every ~5 ms): the device is gone
 # Once the device is gone the engine is started again by itself, on the same devices only (never quietly onto another
 # microphone), as soon as they are back: tried this many seconds apart, then every 30 s until it works or the player
@@ -119,6 +121,9 @@ SEEN_INPUTS_KEY = "engine/inputs"  # all microphones that were there then: any o
 # Whether the player left the AI voice on: the next launch switches it on again once its model has loaded (see
 # _resume_ai_voice). Not restored into the config directly: the AI voice without its model is silence.
 AI_VOICE_KEY = "ai/enabled"
+
+# Microphones that are silent until somebody talks (see _check_mic_sound), as a JSON list
+QUIET_MICS_KEY = "devices/quiet_microphones"
 
 # The devices that have been connected twice (see engine.twin_devices), as a JSON list
 TWINS_KEY = "devices/twins"
@@ -232,6 +237,8 @@ class EngineBridge(QObject):
         self._hk_baseline: Dict[str, str] = hk.default_bindings()  # what is on disk (or was loaded at start)
         self._hk_watchdog: Optional[QTimer] = None
         self._audio_watchdog: Optional[QTimer] = None
+        self._mic_silence_told = ""  # the microphone just said to send only silence, until it does send something
+        self._mic_told_at = -1.0  # the start of the engine for which that was said
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
         self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
         self._ai_load: Optional[_AiLoad] = None  # the AI voice model being loaded
@@ -994,8 +1001,9 @@ class EngineBridge(QObject):
         self.engine_state_changed.emit(self._engine_payload())
         self._remember_engine(ok)
         if not ok:
-            applog.get_logger().warning("Audio engine could not start: %s", self.engine.last_error or self.engine.status_text)
-            self._notify("error", "Couldn't start the audio engine", self.engine.last_error or self.engine.status_text)
+            error = self.engine.last_error or self.engine.status_text
+            applog.get_logger().warning("Audio engine could not start: %s", error)
+            self._notify("error", "Couldn't start the audio engine", self._mic_blocked() or error)
         else:
             applog.get_logger().info("Audio engine started: %s", self.engine.status_text)
             for role, (missing, used) in self._stand_ins.items():
@@ -1037,6 +1045,8 @@ class EngineBridge(QObject):
             if self._dead_starts and engine is not None and engine.has_called_back:
                 self._dead_starts = 0
                 self._voice_is_back()
+            if engine is not None and engine.is_running:
+                self._check_mic_sound(engine)
             return
         # Twice in a row: the first check after the PC wakes from sleep can come before the stream has resumed
         self._audio_strikes += 1
@@ -1057,6 +1067,41 @@ class EngineBridge(QObject):
             "The microphone or the virtual cable stopped responding (unplugged, or in use by another app). "
             "V-COMMS starts the audio engine again by itself as soon as they are back.",
         )
+
+    def _check_mic_sound(self, engine) -> None:
+        """A microphone that is muted in Windows or with its own button, or that Windows' privacy settings keep from
+        V-COMMS, opens like any other and sends silence: the window said Live, and nobody heard the player. Said once per
+        start, when nothing at all has come since then. Some noise removers (NVIDIA Broadcast) are just as silent until the
+        player talks: one that sounds after all is not told about again."""
+        if self._mic_silence_told and engine._mic_heard:
+            if not self._mic_blocked():
+                quiet = self._quiet_mics() | {self._mic_silence_told}
+                self._settings.setValue(QUIET_MICS_KEY, json.dumps(sorted(quiet)))
+            self._mic_silence_told = ""
+        if engine.mic_silent_for_s() < MIC_SILENT_AFTER_S or engine._stream_opened_at == self._mic_told_at:
+            return
+        self._mic_told_at = engine._stream_opened_at
+        mic, blocked = self._label_for("input"), self._mic_blocked()
+        if not blocked and mic in self._quiet_mics():
+            return
+        self._mic_silence_told = mic
+        applog.get_logger().warning("The microphone has sent only silence since the start%s", " (Windows' privacy)" if blocked else "")
+        self._notify("warning", "Nothing comes from your microphone", blocked or
+                     f"{_short_device_name(mic)} has sent only silence since the start. If you have been talking, it is "
+                     "muted: look at its own mute button, and at its volume in Windows' Sound settings.")
+
+    @staticmethod
+    def _mic_blocked() -> str:
+        """What to do when Windows' privacy settings keep the microphone from V-COMMS, else ""."""
+        what = {"device_off": "Microphone access is turned off for this PC", "all_apps_off": "Microphone access is off",
+                "desktop_apps_off": "\"Let desktop apps access your microphone\" is off"}.get(wi.mic_privacy())
+        return f"{what} in Windows (Settings > Privacy & security > Microphone), so V-COMMS hears nothing. Turn it on." if what else ""
+
+    def _quiet_mics(self) -> set:
+        try:
+            return set(json.loads(_remembered_value(self._settings.value(QUIET_MICS_KEY), str) or "[]"))
+        except (ValueError, TypeError):
+            return set()
 
     def _no_sound_came(self) -> None:
         """The streams opened without an error, and not one block of sound came: the window said Live and the game heard

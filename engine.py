@@ -3692,6 +3692,7 @@ class AudioEngineManager:
         self._stream_opened_at: float = 0.0  # time.perf_counter() when the running streams were opened
         self._monitor_opened_at: float = 0.0
         self.monitor_error: str = ""  # why the headphones of Hear Myself did not open the last time
+        self._mic_heard: bool = False  # the microphone has sent anything but silence since the streams were opened
         self._last_mon_t0: float = 0.0  # when the Hear Myself callback last ran (0: not since the stream opened)
         self.stall_threshold_s: float = 0.040   # re-derived from the stream's own output buffer when it starts
         # totals since the engine was last started (for problem reports); three plain numbers, written by the callback
@@ -3772,6 +3773,14 @@ class AudioEngineManager:
     def _silent_for(self, last_call: float, opened_at: float) -> float:
         since = last_call or opened_at + self.FIRST_CALLBACK_GRACE_S
         return max(0.0, time.perf_counter() - since)
+
+    MIC_SILENCE = 3e-10  # mean square, -95 dBFS: below the noise of any open microphone, above a muted one's last bit
+
+    def mic_silent_for_s(self) -> float:
+        """Seconds since the start, while the microphone has sent nothing but silence (0 once it has sent anything)."""
+        if self._mic_heard or not self.has_called_back:
+            return 0.0
+        return max(0.0, time.perf_counter() - self._stream_opened_at)
 
     @property
     def has_called_back(self) -> bool:
@@ -3924,6 +3933,8 @@ class AudioEngineManager:
             self._count_bad_block("the microphone sent invalid samples (NaN or inf)")
             mono_in = self._silence[:frames]
             in_energy = 0.0
+        if in_energy > self.MIC_SILENCE * frames:
+            self._mic_heard = True
         in_rms = math.sqrt(in_energy / max(frames, 1) + 1e-12)
         self.latest_in_db = max(-80.0, 20.0 * math.log10(in_rms))
 
@@ -4125,6 +4136,7 @@ class AudioEngineManager:
             self._closing = False
             self._bypass_applied = bool(self.config.bypass_effects)
             self._last_cb_t0 = 0.0
+            self._mic_heard = False
             self.peak_dsp_ms = 0.0
             self._dsp_blocks = 0
             self._dsp_total_ms = 0.0

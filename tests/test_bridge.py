@@ -306,6 +306,60 @@ def test_the_games_end_of_the_cable_picked_as_the_microphone_is_told(bridge):
     bridge.call("toggle_engine")
 
 
+def test_a_microphone_that_sends_only_silence_is_told(isolated_home, fake_sd, qapp, watched_by_hand, monkeypatch):
+    """Muted in Windows, with its own button, or kept from V-COMMS by Windows' privacy settings, a microphone opens like
+    any other and sends silence: the window said Live, and nobody heard the player."""
+    import engine_bridge
+    import winintegration as wi
+
+    monkeypatch.setattr(engine_bridge, "MIC_SILENT_AFTER_S", 0.05, raising=False)
+    privacy, title = ["ok"], "Nothing comes from your microphone"
+    monkeypatch.setattr(wi, "mic_privacy", lambda: privacy[0])
+    rng = np.random.default_rng(1)
+
+    def listen(b, level):
+        stream = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        for _ in range(3):
+            stream.run_block((level * rng.standard_normal((256, stream.kwargs["channels"][0]))).astype(np.float32))
+            time.sleep(0.03)
+        stream.run_block(np.zeros((256, stream.kwargs["channels"][0]), np.float32))
+        b.call("_check_audio_alive")
+        pump(timeout=0.1)
+        return [n["text"] for n in b.notes("warning") if n["title"] == title]
+
+    def restart(b):
+        starts = len(b.got["engine_state_changed"])
+        b.call("toggle_engine")
+        b.call("toggle_engine")
+        assert pump(lambda: len(b.got["engine_state_changed"]) >= starts + 3 and b.obj.engine.is_running)
+
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert listen(b, 3e-5) == []  # the noise of a quiet, open microphone (-90 dBFS)
+        restart(b)
+        told = listen(b, 0.0)
+        assert len(told) == 1 and "Microphone (Realtek Audio) has sent only silence" in told[0] and "mute button" in told[0]
+        assert len(listen(b, 0.0)) == 1  # once per start
+        assert len(listen(b, 0.1)) == 1  # it sounds after all: one that is silent until somebody talks
+        restart(b)
+        assert len(listen(b, 0.0)) == 1  # ... and is not told about again
+        privacy[0] = "desktop_apps_off"
+        restart(b)
+        told = listen(b, 0.0)
+        assert len(told) == 2 and "Let desktop apps access your microphone" in told[1]
+        b.call("toggle_engine")
+        fake_sd.fail_open = "Error starting stream: Unanticipated host error [PaErrorCode -9999]: 'UNKNOWN ERROR'"
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["title"] == "Couldn't start the audio engine")
+        assert "Let desktop apps access your microphone" in note["text"]
+    finally:
+        fake_sd.fail_open = ""
+        b.close()
+
+
 def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_sd):
     """Picking the cable or headphones that will not open, while Hear Myself plays, used to go silent with no word."""
     bridge.call("set_flag", "hear_myself", True)
