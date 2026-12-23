@@ -21,7 +21,7 @@ import pytest
 import engine as eng
 import hotkeys as hk
 from conftest import ITERATIONS, SEEDS
-from fakes import CABLE_IN, CABLE_OUT, HEADPHONES, MIC, SPEAKERS
+from fakes import CABLE_IN, CABLE_OUT, HEADPHONES, HEADSET_MIC, MIC, SPEAKERS
 
 
 def tone(n, f=440.0, amp=0.3, sr=48000):
@@ -987,6 +987,49 @@ def test_a_device_that_delivers_no_sound_does_not_hold_the_path_test_forever(fak
     assert stopped == [stuck] and len(waited) == stuck - 1  # the stream is given back; the good take was waited for
 
 
+@pytest.mark.parametrize("bypass", [True, False])
+def test_the_voice_fades_in_at_the_start_and_out_at_the_stop(fake_sd, bypass):
+    """Start, Stop and every change of the microphone or the cable cut the voice in and off mid-wave: a click for the
+    whole team."""
+    engine = eng.AudioEngineManager(eng.AppConfig(bypass_effects=bypass))
+    engine.config.current_params.gate_threshold_db = -90.0
+    voice = tone(256 * 4000, f=187.5, amp=0.4)  # 256 samples a wave: every block edge is at the same point of it
+    voice = np.roll(voice, 64)  # ... its peak
+    heard, stop = [], threading.Event()
+
+    def run(stream):
+        for k in range(4000):
+            if stop.is_set() or stream.closed or not stream.started:
+                break
+            block = np.repeat(voice[k * 256 : (k + 1) * 256, None], 2, axis=1)
+            heard.append(stream.run_block(block)[:, 0].copy())
+            time.sleep(0.002)
+
+    try:
+        assert engine.start_engine(MIC, CABLE_IN, None)
+        first = threading.Thread(target=run, args=(fake_sd.streams[-1],), daemon=True)
+        first.start()
+        time.sleep(0.3)
+        t0 = time.perf_counter()
+        assert engine.start_engine(HEADSET_MIC, CABLE_IN, None)  # another microphone picked
+        assert time.perf_counter() - t0 < 1.0
+        first.join(5)
+        out = np.concatenate(heard)
+        assert np.abs(out).max() > 0.1  # it was talking
+        steady = np.abs(np.diff(out[len(out) // 2 : len(out) // 2 + 4096])).max()
+        edges = np.concatenate([[0.0], out, [0.0]])  # silence before the start and after the stop
+        assert np.abs(np.diff(edges)).max() < 1.5 * steady + 1e-3
+        assert not np.any(heard[-1])  # the last blocks are silent, though the player goes on talking
+        # muted, or with a device that no longer calls back, a stop waits for nothing
+        engine._last_cb_t0 = time.perf_counter() - 5.0
+        t0 = time.perf_counter()
+        engine.stop_engine()
+        assert time.perf_counter() - t0 < 0.1 and not engine._closing
+    finally:
+        stop.set()
+        engine.stop_engine()
+
+
 def spoken_take(peak, n=96000, sr=48000):
     """Syllables of a voice-like pulse train (120 pulses a second, a decaying burst each, 250 ms on and 100 ms off),
     scaled to ``peak``: its blocks sit 12-16 dB under its peaks, as speech does (a steady tone sits 3 dB under)."""
@@ -1654,7 +1697,8 @@ def test_one_sided_mic_keeps_its_channel_through_digital_silence(fake_sd):
 def test_meters_are_plain_floats_in_dbfs(fake_sd):
     manager, stream, _ = started_engine(fake_sd, bypass_effects=True)
     mono = tone(256, 1000.0, amp=0.5)
-    stream.run_block(np.stack([mono, mono], axis=1))
+    for _ in range(2):  # (the first block after a start fades in)
+        stream.run_block(np.stack([mono, mono], axis=1))
     rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
     assert type(manager.latest_in_db) is float and type(manager.latest_out_db) is float
     assert abs(manager.latest_in_db - 20 * np.log10(rms)) < 1e-3 and abs(manager.latest_out_db - manager.latest_in_db) < 1e-3
@@ -1665,10 +1709,11 @@ def test_meters_are_plain_floats_in_dbfs(fake_sd):
 
 def test_mute_fades_instead_of_cutting(fake_sd):
     """Muting used to zero the output mid-waveform (a click everyone in the channel hears); it now fades over one
-    block, then is exact silence, and unmuting fades back in. An engine started muted begins silent, with no fade."""
+    block, then is exact silence, and unmuting fades back in, as does a start. An engine started muted begins silent."""
     manager, stream, _ = started_engine(fake_sd, bypass_effects=True)  # bypass: output = input, easy to compare
     mono = tone(256, 300.0, amp=0.5)
     indata = np.stack([mono, mono], axis=1)
+    assert np.allclose(stream.run_block(indata)[:, 0], mono * (np.arange(1, 257, dtype=np.float32) / 256), atol=1e-6)
     assert np.allclose(stream.run_block(indata)[:, 0], mono)
     manager.config.mic_muted = True
     fade = stream.run_block(indata)[:, 0]

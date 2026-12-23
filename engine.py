@@ -3701,6 +3701,7 @@ class AudioEngineManager:
         self._current_out_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._mute_gain: float = 1.0  # 1 = live, 0 = muted; a change is faded over one block
+        self._closing: bool = False  # the engine is about to stop: the callback fades out as for a mute
         self._bypass_applied: bool = False  # the bypass state the last block was sent in (a change is crossfaded)
         self._fade_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
         self._fade_gain = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
@@ -3925,7 +3926,7 @@ class AudioEngineManager:
         in_rms = math.sqrt(in_energy / max(frames, 1) + 1e-12)
         self.latest_in_db = max(-80.0, 20.0 * math.log10(in_rms))
 
-        muted = self.config.mic_muted
+        muted = self.config.mic_muted or self._closing
         if muted and self._mute_gain == 0.0:  # fully muted (the fade-out already ran)
             outdata.fill(0.0)
             self.latest_out_db = -80.0
@@ -4119,7 +4120,8 @@ class AudioEngineManager:
             self.last_callback_error = ""
             self._mic_layout = -1
             self._mic_layout_votes = 0
-            self._mute_gain = 0.0 if self.config.mic_muted else 1.0
+            self._mute_gain = 0.0  # the first block fades in: a start in the middle of a word was a click for the team
+            self._closing = False
             self._bypass_applied = bool(self.config.bypass_effects)
             self._last_cb_t0 = 0.0
             self.peak_dsp_ms = 0.0
@@ -4289,7 +4291,25 @@ class AudioEngineManager:
             return streamer
         return None
 
+    def _fade_out(self) -> None:
+        """Lets the callback fade the voice out before its stream is stopped. Stop, and every change of the microphone or
+        the cable (which starts the streams again), cut the voice off mid-wave: a click for the whole team, and in the
+        player's own headphones. Takes about as long as the audio still queued in the driver; nothing is waited for
+        when no callback runs (a device that is gone) or the microphone is muted."""
+        last, block_s = self._last_cb_t0, self._stream_block_size / self._stream_rate
+        if self._mute_gain == 0.0 or not last or time.perf_counter() - last > 0.1:
+            return
+        self._closing = True
+        deadline = time.perf_counter() + 0.02 + 3.0 * block_s
+        while self._mute_gain != 0.0:
+            if time.perf_counter() > deadline:
+                return
+            time.sleep(0.001)
+        time.sleep(min(0.15, block_s + self.stream_latency_ms[1] / 1000.0))  # stopping drops what is still queued
+
     def stop_engine(self, keep_ai_model: bool = False) -> None:
+        if self.is_running and self.primary_stream is not None:
+            self._fade_out()
         self.is_running = False
         self.stop_monitor()
         if self.primary_stream is not None:
@@ -4299,6 +4319,7 @@ class AudioEngineManager:
             except Exception:
                 pass
             self.primary_stream = None
+        self._closing = False
         if self.dsp and self.dsp.onnx_streamer and not keep_ai_model:
             self.dsp.onnx_streamer.unload()
         self.latest_in_db = -80.0
