@@ -233,15 +233,23 @@ def test_an_answer_that_comes_too_late_is_not_taken_for_the_next_ones(monkeypatc
     the next call got it as its own."""
     host = ai_host.AIHost()
     try:
-        kill, late = host._proc.kill, []
+        pipe, late = host._conn, []
 
-        def kill_after_the_answer():
-            late.append(host._conn.poll(20.0))
-            kill()
+        class AnswerJustTooLate:
+            """The wait is over without an answer, and it is there before the process is ended."""
 
-        monkeypatch.setattr(host._proc, "kill", kill_after_the_answer)
+            def __getattr__(self, name):
+                return getattr(pipe, name)
+
+            def poll(self, timeout):
+                if late:
+                    return pipe.poll(timeout)
+                late.append(pipe.poll(20.0))
+                return False
+
+        monkeypatch.setattr(host, "_conn", AnswerJustTooLate())
         with pytest.raises(ai_host.HostGone, match="did not answer"):
-            host.call("hello", timeout=0.0)
+            host.call("hello", timeout=0.1)
         assert late == [True]
         with pytest.raises(ai_host.HostGone, match="ended"):
             host.call("loaded", timeout=5.0)
