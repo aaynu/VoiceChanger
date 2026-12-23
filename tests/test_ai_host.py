@@ -21,6 +21,16 @@ from fakes import CABLE_IN, MIC
 VOICED = (0.2 * (2.0 * ((150.0 * np.arange(eng.ONNXVoiceStreamer.CHUNK_SAMPLES) / 48000.0) % 1.0) - 1.0)).astype(np.float32)
 
 
+def freeze(host) -> None:
+    """Stops the AI voice's process where it is, as a hung GPU driver does."""
+    if sys.platform == "win32":
+        import ctypes
+
+        assert ctypes.WinDLL("ntdll").NtSuspendProcess(ctypes.c_void_p(int(host._proc._handle))) == 0
+    else:
+        os.kill(host.pid, signal.SIGSTOP)
+
+
 def gone(pid: int, timeout: float = 10.0) -> bool:
     """Whether process ``pid`` ends within ``timeout`` seconds."""
     deadline = time.monotonic() + timeout
@@ -208,8 +218,9 @@ def test_a_call_that_never_returns_ends_the_process(onnx_models):
     """A hung GPU driver: the wait is bounded, and the stuck process is ended."""
     host = ai_host.AIHost()
     try:
+        freeze(host)  # (a running one can answer before the wait has even begun)
         with pytest.raises(ai_host.HostGone, match="did not answer"):
-            host.call("open", 0, str(onnx_models["hubert"]), 2, timeout=0.0)
+            host.call("open", 0, str(onnx_models["hubert"]), 2, None, timeout=0.2)
         assert gone(host.pid)
         with pytest.raises(ai_host.HostGone):
             host.call("hello", timeout=1.0)
@@ -252,12 +263,7 @@ def test_a_frozen_process_is_ended_though_it_never_takes_the_request():
 
     caller = threading.Thread(target=convert, daemon=True)
     try:
-        if sys.platform == "win32":
-            import ctypes
-
-            assert ctypes.WinDLL("ntdll").NtSuspendProcess(ctypes.c_void_p(int(host._proc._handle))) == 0
-        else:
-            os.kill(host.pid, signal.SIGSTOP)
+        freeze(host)
         caller.start()
         time.sleep(0.6)
         assert host.alive and caller.is_alive()  # late, but not yet given up

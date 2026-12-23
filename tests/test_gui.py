@@ -771,13 +771,15 @@ def test_a_warning_behind_the_game_waits_for_the_player(window, monkeypatch):
     window.show_notification({"level": "warning", "title": "Your audio device stopped", "text": ""})
     window.show_notification({"level": "info", "title": "Applies at the next start", "text": ""})
     assert balloons == ["Your audio device stopped"]
-    left = [b.expiry.remainingTime() for b in window.toasts._bars]
+    # (interval: such a timer may run 5 % late, and remainingTime says so)
+    shown = lambda: [b.expiry.interval() if b.expiry.isActive() else None for b in window.toasts._bars]
+    left = shown()
     assert left[0] > 60_000 and left[1] <= 4000
     active[0] = window
     window._sync_telemetry()  # the player clicks the window
-    assert all(b.expiry.remainingTime() <= 8000 for b in window.toasts._bars)
+    assert len(shown()) == 2 and all(ms <= 8000 for ms in shown())
     window.show_notification({"level": "warning", "title": "Seen at once", "text": ""})
-    assert len(balloons) == 1 and window.toasts._bars[-1].expiry.remainingTime() <= 8000
+    assert len(balloons) == 1 and shown()[-1] <= 8000
 
 
 def test_the_mouse_wheel_scrolls_the_page_and_leaves_the_sliders_alone(window):
