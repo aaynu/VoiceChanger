@@ -4377,6 +4377,25 @@ def wasapi_shared_settings(dev_idx: int):
     return settings
 
 
+PATH_TEST_GRACE_S = 5.0  # a Bluetooth headset can need two seconds before its first sound
+
+
+def _take_finished(seconds: float) -> bool:
+    """Waits until the running sd.rec() or sd.playrec(), ``seconds`` long, is over. False when the device delivers no
+    sound: the streams opened, but Windows never calls them back. sounddevice waits for that without a time limit, and
+    the audio path test ran for good: Start only answered "Wait for the audio path test to finish" until V-COMMS was
+    restarted."""
+    event = getattr(getattr(sd, "_last_callback", None), "event", None)  # set when the last sample is through
+    if event is None or event.wait(seconds + PATH_TEST_GRACE_S):
+        sd.wait()  # closes the streams
+        return True
+    # A driver that delivers nothing may not let go of its stream either: that must not hold the test up as well
+    closing = threading.Thread(target=sd.stop, daemon=True, name="vcomms-path-test-stop")
+    closing.start()
+    closing.join(2.0)
+    return False
+
+
 def run_audio_path_test(
     in_idx: int,
     out_idx: int,
@@ -4416,7 +4435,9 @@ def run_audio_path_test(
         device=in_idx,
         extra_settings=wasapi_shared_settings(in_idx),
     )
-    sd.wait()
+    if not _take_finished(2.0):
+        return False, ["[FAIL] Mic: it opened, but Windows delivers no sound from it. Replug the headset or pick another "
+                       "microphone, then run the test again."]
     rec = np.asarray(rec, dtype=np.float32).reshape(len(rec), -1)
     if rec.shape[1] >= 2:
         layout = AudioEngineManager._mic_layout_for(rec[:, 0], rec[:, 1], -1)  # the same choice the callback makes
@@ -4526,7 +4547,10 @@ def run_audio_path_test(
         device=(cable_rec_idx, out_idx),
         extra_settings=wasapi_shared_settings(out_idx),
     )
-    sd.wait()
+    if not _take_finished(len(tone) / sample_rate):
+        lines.append("[FAIL] Cable: it opened, but Windows moves no sound through it. Restart the PC, or install VB-CABLE "
+                     "again if this stays.")
+        return False, lines
     captured = captured[:, 0]
 
     onset = np.flatnonzero(np.abs(captured) > 0.025)

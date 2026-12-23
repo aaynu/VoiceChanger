@@ -13,6 +13,7 @@ import threading
 import time
 from dataclasses import asdict, fields
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -946,6 +947,44 @@ def test_audio_path_test_failures(fake_sd):
     fake_sd.devices[CABLE_OUT]["max_input_channels"] = 0
     passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
     assert not passed and "could not find" in lines[-1]
+
+
+@pytest.mark.parametrize("stuck, stage", [(1, "Mic"), (2, "Cable")])
+@pytest.mark.parametrize("lets_go", [True, False])
+def test_a_device_that_delivers_no_sound_does_not_hold_the_path_test_forever(fake_sd, monkeypatch, stuck, stage, lets_go):
+    """The streams open and are never called back (a headset between two devices, a driver just updated). sounddevice
+    waits for the last sample without a time limit: the test never ended, and Start only said to wait for it."""
+    takes, waited, stopped = [], [], []
+
+    def start(real):
+        def run(*args, **kwargs):
+            takes.append(threading.Event())
+            fake_sd._last_callback = SimpleNamespace(event=takes[-1])
+            if len(takes) != stuck:
+                takes[-1].set()
+            return real(*args, **kwargs)
+        return run
+
+    def stop():
+        stopped.append(len(takes))
+        if not lets_go:
+            threading.Event().wait(30)
+
+    monkeypatch.setattr(eng, "PATH_TEST_GRACE_S", -1.4, raising=False)
+    monkeypatch.setattr(fake_sd, "rec", start(fake_sd.rec))
+    monkeypatch.setattr(fake_sd, "playrec", start(fake_sd.playrec))
+    monkeypatch.setattr(fake_sd, "wait", lambda: waited.append(takes[-1].wait()))
+    monkeypatch.setattr(fake_sd, "stop", stop, raising=False)
+    fake_sd.rec_result = mic_take(0.3)
+    result = []
+    test = threading.Thread(target=lambda: result.append(
+        eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())), daemon=True)
+    test.start()
+    test.join(20)
+    assert result, "the test still waits for the device"
+    passed, lines = result[0]
+    assert not passed and lines[-1].startswith(f"[FAIL] {stage}: it opened, but") and len(lines) == (1 if stuck == 1 else 3)
+    assert stopped == [stuck] and len(waited) == stuck - 1  # the stream is given back; the good take was waited for
 
 
 def spoken_take(peak, n=96000, sr=48000):
