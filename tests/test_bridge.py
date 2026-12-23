@@ -1998,6 +1998,30 @@ def slow_models(monkeypatch):
     models.go.set()
 
 
+def test_a_hotkey_in_use_by_another_program_is_tried_again(bridge, monkeypatch):
+    table = hk.to_table(bridge.obj.config.hotkeys)
+    mute, tries = eng.Win32HotkeyListener.HK_MUTE, []
+    monkeypatch.setattr(bridge.obj._hotkeys, "retry", lambda: tries.append(1), raising=False)
+
+    def answer(kind, free):
+        bridge.obj._hotkey_result.emit({"token": None, "kind": kind, "suspended": False, "table": table, "errors": {mute: 1409},
+                                        "registered": {i: i != mute or free for i, c in table.items() if c},
+                                        "reverted": [], "error": ""})
+
+    bridge.call("_retry_hotkeys")
+    answer("startup", free=False)
+    bridge.wait("notify", where=lambda n: n["title"] == "Some hotkeys are unavailable")
+    assert not tries
+    bridge.call("_retry_hotkeys")
+    assert pump(lambda: len(tries) == 1)
+    answer("retry", free=True)
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Ctrl + Alt + F10 works now")
+    assert note["level"] == "info" and len(bridge.notes("info")) == 1
+    bridge.call("_retry_hotkeys")  # all of them work: nothing to try
+    pump(timeout=0.1)
+    assert len(tries) == 1
+
+
 def test_the_mute_hotkey_works_while_an_ai_voice_model_loads(bridge, onnx_models, slow_models):
     """The model loaded on the bridge's own thread: for those seconds every hotkey waited, so a player who pressed the
     mute key while the AI voice was coming on went on being heard until it had loaded."""

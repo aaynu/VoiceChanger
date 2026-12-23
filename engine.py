@@ -4688,6 +4688,10 @@ class Win32HotkeyListener(threading.Thread):
     def resume(self, token=None) -> None:
         self._post(("resume", token))
 
+    def retry(self) -> None:
+        """Tries the combinations Windows refused again. Only answers when it accepts one now."""
+        self._post(("retry", None))
+
     def stop(self) -> None:
         self.running = False
         if sys.platform == "win32" and self.thread_id is not None and self._user32 is not None:
@@ -4760,6 +4764,22 @@ class Win32HotkeyListener(threading.Thread):
                 self._held.append(held_id)
                 taken.add(variant)
 
+    def _retry(self) -> Tuple[bool, Dict[int, int]]:
+        """Whether a combination that another program had is ours now, and the errors of those still refused. Nothing
+        that works is touched meanwhile: no press gets lost."""
+        gained, refused = False, {}
+        for hk_id, combo in self._wanted.items():
+            if combo is not None and hk_id not in self._active and not self._suspended:
+                error = self._register(hk_id, combo)
+                if error:
+                    refused[hk_id] = error
+                else:
+                    gained = True
+        if gained:
+            self._drop_held()
+            self._add_held()
+        return gained, refused
+
     def _apply(self, table, resume: bool) -> Tuple[Dict[int, int], List[int]]:
         previous = dict(self._wanted)
         if resume:
@@ -4811,6 +4831,11 @@ class Win32HotkeyListener(threading.Thread):
             kind, token = command[0], command[1]
             self.last_error = ""
             try:
+                if kind == "retry":
+                    gained, refused = self._retry()
+                    if gained:
+                        self._publish(token, kind, refused, [])
+                    continue
                 if kind == "apply":
                     refused, reverted = self._apply(command[2], command[3])
                 elif kind == "suspend":

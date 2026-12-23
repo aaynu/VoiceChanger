@@ -1104,6 +1104,33 @@ def listener(monkeypatch):
     return lst, results
 
 
+def test_a_hotkey_that_another_program_lets_go_of_works_again(listener):
+    """Taken when V-COMMS started, it stayed dead until a restart, also long after the other program was gone."""
+    lst, results = listener
+    user32, wanted = lst._user32, eng.Win32HotkeyListener.default_table()
+    first, second = eng.Win32HotkeyListener.HK_PRESET_1, eng.Win32HotkeyListener.HK_MUTE
+    user32.taken |= {wanted[first], wanted[second]}
+    assert set(lst._sync()) == {first, second}
+    lst._add_held()
+    held, mine = list(lst._held), dict(user32.mine)
+    unregistered = []
+    user32.UnregisterHotKey = lambda hwnd, hk_id: unregistered.append(hk_id) or type(user32).UnregisterHotKey(user32, hwnd, hk_id)
+    lst.retry()
+    lst._run_commands()
+    assert not results and user32.mine == mine and not unregistered  # still taken: nothing said, nothing touched
+    user32.taken.remove(wanted[first])
+    lst.retry()
+    lst._run_commands()
+    assert user32.mine[first] == wanted[first] and len(results) == 1 and not set(unregistered) - set(held)
+    assert results[0]["kind"] == "retry" and results[0]["registered"][first] and not results[0]["registered"][second]
+    assert any(i % lst.HELD_ID == first and i != first for i in user32.mine)  # also while walking
+    lst.suspend()  # while the player picks a new combination nothing is registered
+    user32.taken.clear()
+    lst.retry()
+    lst._run_commands()
+    assert not user32.mine and len(results) == 2
+
+
 def combos_of(table):
     return {k: v for k, v in table.items() if v is not None}
 

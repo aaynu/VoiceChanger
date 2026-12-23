@@ -44,6 +44,7 @@ PARAM_FLUSH_INTERVAL_MS = 25    # slider drags are coalesced to at most ~40 snap
 VOICE_SAVE_DELAY_MS = 1000      # slider moves are kept for the next run once they settle, not at every flush
 MONITOR_FADE_OUT_MS = 150      # Hear Myself off: the monitor stream stays open this long, so its fade-out is heard
 AUDIO_WATCHDOG_INTERVAL_MS = 1000  # how often a running engine is checked for a stream that stopped calling back
+HOTKEY_RETRY_INTERVAL_MS = 20_000  # how often a hotkey that another program had is tried again
 MIC_SILENT_AFTER_S = 15.0      # that long without any sound from the microphone since the start: it is muted, or blocked
 AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one every ~5 ms): the device is gone
 # Once the device is gone the engine is started again by itself, on the same devices only (never quietly onto another
@@ -236,6 +237,7 @@ class EngineBridge(QObject):
         self._hk_suspended = False                            # a hotkey is being picked: nothing is registered
         self._hk_baseline: Dict[str, str] = hk.default_bindings()  # what is on disk (or was loaded at start)
         self._hk_watchdog: Optional[QTimer] = None
+        self._hk_retry: Optional[QTimer] = None
         self._audio_watchdog: Optional[QTimer] = None
         self._mic_silence_told = ""  # the microphone just said to send only silence, until it does send something
         self._mic_told_at = -1.0  # the start of the engine for which that was said
@@ -334,6 +336,10 @@ class EngineBridge(QObject):
         self._audio_watchdog.setInterval(AUDIO_WATCHDOG_INTERVAL_MS)
         self._audio_watchdog.timeout.connect(self._check_audio_alive)
         self._audio_watchdog.start()
+        self._hk_retry = QTimer(self)
+        self._hk_retry.setInterval(HOTKEY_RETRY_INTERVAL_MS)
+        self._hk_retry.timeout.connect(self._retry_hotkeys)
+        self._hk_retry.start()
         # RegisterHotKey runs on the listener thread; the answer arrives as _hotkey_result
         self._hotkeys = eng.Win32HotkeyListener(self._hotkey_pressed.emit, hk.to_table(cfg.hotkeys), self._hotkey_result.emit)
         self._hotkeys.start()
@@ -374,7 +380,8 @@ class EngineBridge(QObject):
     def _shutdown(self) -> None:
         if self._pending or (self._voice_timer is not None and self._voice_timer.isActive()):
             self._remember_voice()  # the last slider moves, still waiting for their flush or for the save delay
-        for timer in (self._flush_timer, self._telemetry_timer, self._hk_watchdog, self._audio_watchdog, self._voice_timer):
+        for timer in (self._flush_timer, self._telemetry_timer, self._hk_watchdog, self._audio_watchdog, self._hk_retry,
+                      self._voice_timer):
             if timer is not None:
                 timer.stop()
         if self._hotkeys is not None:
@@ -1858,6 +1865,13 @@ class EngineBridge(QObject):
         self._hk_conflicts.clear()
         self._hotkey_commit(persist=True, restored=True)
 
+    @pyqtSlot()
+    def _retry_hotkeys(self) -> None:
+        """A hotkey that another program had when V-COMMS started (often one that starts with Windows too, and lets go of
+        it, or is closed) stayed dead until V-COMMS was restarted, also long after the other program was gone."""
+        if self._hotkeys is not None and not self._hk_suspended and False in self._hk_registered.values():
+            self._hotkeys.retry()
+
     @pyqtSlot(object)
     def _on_hotkey_result(self, result: dict) -> None:
         """The listener thread's answer. Its table is the truth about what is bound now: a change Windows refused
@@ -1875,8 +1889,14 @@ class EngineBridge(QObject):
         for action in hk.ACTIONS:
             if action.hk_id in result["table"]:
                 cfg.hotkeys[action.id] = hk.from_table_entry(result["table"][action.hk_id])
-        registered = result["registered"]
+        registered, before = result["registered"], self._hk_registered
         self._hk_registered = {a.id: registered.get(a.hk_id) for a in hk.ACTIONS}
+        if kind == "retry":
+            for action_id, ok in self._hk_registered.items():
+                if ok and before.get(action_id) is False:
+                    label, combo = self._action_label(action_id), hk.combo_text(cfg.hotkeys.get(action_id, ""))
+                    applog.get_logger().info("Hotkey %s works now: %s is free again", action_id, combo)
+                    self._notify("info", f"{combo} works now", f"The other program let go of it: {label}.")
 
         requested = context.get("requested", {})
         for hk_id in result["reverted"]:
