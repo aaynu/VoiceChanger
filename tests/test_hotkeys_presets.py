@@ -237,6 +237,8 @@ def test_preset_import_fuzz(seed):
                 assert lo <= getattr(params, k) <= hi
     with pytest.raises(pr.PresetError):
         pr.parse_preset_bytes(b" " * (pr.MAX_IMPORT_BYTES + 1))
+    with pytest.raises(pr.PresetError, match="is a V-COMMS profile.*Settings page"):  # the other file V-COMMS writes
+        pr.parse_preset_bytes(b'{"block_size": 256, "current_params": {"pitch_semitones": -4}}')
     with pytest.raises(pr.PresetError):
         pr.parse_preset_bytes(b"[" * 100000)  # deep nesting
 

@@ -1089,6 +1089,11 @@ def test_profile_save_and_load(bridge, isolated_home):
     path.write_text("{ broken")
     bridge.call("load_profile", str(path))
     bridge.wait("notify", where=lambda n: n["title"] == "Couldn't load the profile")
+    exported = isolated_home / "Mine.json"  # the other file V-COMMS writes: say what it is and where it goes
+    exported.write_text(pr.export_text("Mine", eng.VoiceParameters()), encoding="utf-8")
+    bridge.call("load_profile", str(exported))
+    note = bridge.wait("notify", count=2, where=lambda n: n["title"] == "Couldn't load the profile")
+    assert "is a single preset" in note["text"] and "Voice page" in note["text"]
 
 
 def test_a_profile_that_turns_hear_myself_on_opens_the_headphones(bridge, isolated_home):

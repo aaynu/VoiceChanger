@@ -1304,6 +1304,41 @@ def test_unreadable_profiles_change_nothing(tmp_path, content):
     assert eng.load_profile_into(cfg, tmp_path / "missing.json") is False
 
 
+def test_a_file_that_is_no_profile_is_not_loaded_as_one(tmp_path, monkeypatch):
+    """Any JSON object passed for a profile: "Profile loaded", and nothing had changed."""
+    import presets as pr
+
+    path = tmp_path / "file.json"
+    for data in (json.loads(pr.export_text("Mine", eng.VoiceParameters())), {}, {"name": "package", "version": "1.0.0"}):
+        path.write_text(json.dumps(data), encoding="utf-8")
+        cfg = eng.AppConfig()
+        assert eng.load_profile_into(cfg, path) is False, data
+        assert asdict(cfg) == asdict(eng.AppConfig())
+    path.write_text(json.dumps({"lite_mode": True}), encoding="utf-8")  # one setting of ours is enough
+    assert eng.load_profile_into(cfg, path) and cfg.lite_mode
+    # a damaged file of any size is refused without being read whole
+    read = []
+    real = open
+
+    class Watched:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+        def read(self, size=-1):
+            read.append(size)
+            return self.f.read(size)
+
+    path.write_bytes(b'{"lite_mode": true, "x": "' + b"a" * eng.PROFILE_MAX_BYTES + b'"}')
+    monkeypatch.setattr("builtins.open", lambda f, *a, **k: Watched(real(f, *a, **k)) if f == path else real(f, *a, **k))
+    assert eng.load_profile_into(eng.AppConfig(), path) is False and read == [eng.PROFILE_MAX_BYTES + 1]
+
+
 def test_profile_with_bom_and_old_hotkeyless_format(tmp_path):
     path = tmp_path / "old.json"
     path.write_text(json.dumps({"active_preset": "Tactical Comms (Radio)", "block_size": 512}), encoding="utf-8-sig")

@@ -1903,7 +1903,13 @@ class EngineBridge(QObject):
     def load_profile(self, path: str) -> None:
         hotkeys_before = dict(self.config.hotkeys)
         if not eng.load_profile_into(self.config, Path(path)):
-            self._notify("error", "Couldn't load the profile", f"{Path(path).name} is not a valid V-COMMS profile.")
+            why = f"{Path(path).name} is not a valid V-COMMS profile."
+            try:
+                pr.parse_preset_file(Path(path))
+                why = (f"{Path(path).name} is a single preset. Add it on the Voice page, with Presets, Import preset.")
+            except pr.PresetError:
+                pass
+            self._notify("error", "Couldn't load the profile", why)
             return
         self._pending.clear()
         self._ai_load_next = None

@@ -4923,17 +4923,30 @@ def _profile_params(raw: dict) -> VoiceParameters:
     return params
 
 
+PROFILE_MAX_BYTES = 1_000_000  # a profile has about 2 KB
+
+
+def _read_profile(path: Path) -> Optional[dict]:
+    """The contents of a profile, or None for a file that is none. Any JSON object passed for one: picking an exported
+    preset (or another program's file) under "Load a profile" said "Profile loaded" and changed nothing. And never more
+    than the limit is read: a MemoryError at a damaged, huge startup profile ended the app at every launch."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(PROFILE_MAX_BYTES + 1)
+        raw = json.loads(data.decode("utf-8-sig")) if len(data) <= PROFILE_MAX_BYTES else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    return raw if isinstance(raw, dict) and any(f.name in raw for f in fields(AppConfig)) else None
+
+
 def load_profile_into(config: AppConfig, path: Path) -> bool:
     """
     Applies a saved JSON profile onto ``config`` in place (the audio engine keeps seeing the same object). Everything
     is checked first and then applied in one go: a file that cannot be read changes nothing, and a single bad value
     is skipped instead of leaving the settings half loaded.
     """
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, RecursionError):
-        return False
-    if not isinstance(raw, dict):
+    raw = _read_profile(path)
+    if raw is None:
         return False
     updates = {}
     for f in fields(AppConfig):

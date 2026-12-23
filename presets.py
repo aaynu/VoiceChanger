@@ -136,6 +136,8 @@ def parse_preset_bytes(raw: bytes) -> Tuple[str, eng.VoiceParameters]:
         raise PresetError("That file is not valid JSON.") from None
     if not isinstance(data, dict):
         raise PresetError("That file is not a V-COMMS preset.")
+    if "current_params" in data and "format" not in data:
+        raise PresetError("That file is a V-COMMS profile, not a preset. Load it on the Settings page.")
     if data.get("format") != PRESET_FORMAT:
         raise PresetError("That file is not a V-COMMS preset (wrong format).")
     if data.get("version") != FORMAT_VERSION or isinstance(data.get("version"), bool):
