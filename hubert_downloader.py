@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -19,9 +20,11 @@ import applog
 HUBERT_FILENAME = "vec-768-layer-12.onnx"
 HUBERT_SHA256 = "b3886e7dff1495cda514f94f4680a7b1261e05d6929f5c764cdb17934b413c2a"
 MIN_MODEL_BYTES = 100_000_000  # the real file is ~360 MB; anything smaller is an error page or a cut-off download
-# A connection that drops in the middle of the ~360 MB is picked up where it stopped (an HTTP Range request), this many
-# times per mirror: it used to throw away everything downloaded so far and start the next mirror from zero.
-RESUME_TRIES = 4
+# A connection that drops in the middle of the ~360 MB is picked up where it stopped (an HTTP Range request). These are
+# the seconds waited before each try in a row that brings nothing new. The tries followed one another at once: Wi-Fi gone
+# for the few seconds it takes to reconnect used them all up, and up to 360 MB were thrown away.
+RETRY_WAITS_S = (0.0, 2.0, 5.0, 10.0, 20.0, 30.0)
+PROGRESS_BYTES = 1_000_000  # this much more counts as going on again: the tries start over
 HUBERT_MIRRORS = [
     "https://huggingface.co/DogManTC/test-rvc-onnx/resolve/main/vec-768-layer-12.onnx",
     "https://huggingface.co/NaruseMioShirakana/MoeSS-SUBModel/resolve/main/vec-768-layer-12.onnx",
@@ -60,12 +63,22 @@ def default_hubert_dest() -> Path:
 
 class HuBERTDownloadWorker(QThread):
     progress = pyqtSignal(int, float, float)  # percent, downloaded_mb, total_mb
+    interrupted = pyqtSignal(float)           # downloaded_mb: the connection is gone, and is tried again
     finished = pyqtSignal(bool, str)          # success, message
 
     def __init__(self, dest_path: Optional[Path] = None, parent: Optional[QObject] = None):
         super().__init__(parent)
         self.dest_path = dest_path or default_hubert_dest()
         self._is_cancelled = False
+        self._start_over()
+
+    def _start_over(self) -> None:
+        """Nothing downloaded so far counts."""
+        self._hasher = hashlib.sha256()
+        self._got = 0            # bytes of the file that are on disk (and in the hash)
+        self._total = 0          # its size, once a server has said it
+        self._tries = 0          # tries in a row without much progress
+        self._got_before = 0     # _got when the first of them began
 
     def cancel(self) -> None:
         self._is_cancelled = True
@@ -81,93 +94,104 @@ class HuBERTDownloadWorker(QThread):
             return
         temp_path = self.dest_path.with_suffix(".tmp")
         failures: List[BaseException] = []
-        for url in HUBERT_MIRRORS:
-            if self._is_cancelled:
-                return
-            try:
-                self._download(url, temp_path)
+        self._start_over()
+        try:
+            for url in HUBERT_MIRRORS:
                 if self._is_cancelled:
-                    self._remove(temp_path)
                     return
                 try:
-                    os.replace(temp_path, self.dest_path)  # atomic, and replaces an older copy in one step
-                except OSError as exc:
-                    raise _SaveError(exc) from exc
-                self.finished.emit(True, "HuBERT ContentVec base model verified and installed successfully.")
-                return
-            except Exception as exc:
-                self._remove(temp_path)
-                failures.append(exc)
-                # the log goes with a problem report: say which mirror failed and how
-                applog.get_logger().warning("HuBERT download from %s failed: %s", urlsplit(url).netloc, _reason(exc))
-                if isinstance(exc, _SaveError):
-                    break  # the disk, not the mirror: another mirror would fail the same way
+                    self._download(url, temp_path)
+                    if self._is_cancelled:
+                        return
+                    try:
+                        os.replace(temp_path, self.dest_path)  # atomic, and replaces an older copy in one step
+                    except OSError as exc:
+                        raise _SaveError(exc) from exc
+                    self.finished.emit(True, "HuBERT ContentVec base model verified and installed successfully.")
+                    return
+                except Exception as exc:
+                    failures.append(exc)
+                    # the log goes with a problem report: say which mirror failed and how
+                    applog.get_logger().warning("HuBERT download from %s failed: %s", urlsplit(url).netloc, _reason(exc))
+                    if isinstance(exc, _SaveError):
+                        break  # the disk, not the mirror: another mirror would fail the same way
+                    if isinstance(exc, _NotTheModel):
+                        self._start_over()  # (else the next mirror, which has the same file, goes on from here)
+        finally:
+            self._remove(temp_path)
         if not self._is_cancelled:
             self.finished.emit(False, self._failure_message(failures))
 
     def _download(self, url: str, temp_path: Path) -> None:
-        """One mirror into temp_path, checked. Raises _SaveError, _NotTheModel or the network's own error."""
-        hasher = hashlib.sha256()
-        downloaded = 0
-        total = 0
-        resumes = 0
-        f = None
-        try:
-            while True:
-                headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-                if downloaded:
-                    headers["Range"] = f"bytes={downloaded}-"
-                req = urllib.request.Request(url, headers=headers)
-                try:
-                    with urllib.request.urlopen(req, timeout=25) as resp:
-                        if f is None:
-                            try:
-                                f = open(temp_path, "wb")
-                            except OSError as exc:
-                                raise _SaveError(exc) from exc
-                        if downloaded and getattr(resp, "status", 200) != 206:
-                            # the server sent the whole file again instead of the rest: start over with it
-                            f.seek(0)
-                            f.truncate()
-                            hasher = hashlib.sha256()
-                            downloaded = 0
-                        length = int(resp.headers.get("Content-Length", 0) or 0)
-                        if not total and length:
-                            total = downloaded + length
-                        total_mb = total / (1024 * 1024) if total else 360.2
-                        chunk_size = 1024 * 256
-                        while not self._is_cancelled:
-                            chunk = resp.read(chunk_size)
-                            if not chunk:
-                                break
-                            try:
-                                f.write(chunk)
-                            except OSError as exc:
-                                raise _SaveError(exc) from exc
-                            hasher.update(chunk)
-                            downloaded += len(chunk)
-                            pct = int((downloaded / total) * 100) if total else 0
-                            self.progress.emit(pct, downloaded / (1024 * 1024), total_mb)
-                    if self._is_cancelled:
-                        return
-                    if total and downloaded < total:  # (http.client ends a cut-off body quietly, without an error)
-                        raise ConnectionError(f"the connection closed after {downloaded} of {total} bytes")
-                    break
-                except (OSError, http.client.HTTPException) as exc:  # the network's (a full disk is a _SaveError)
-                    if not downloaded or resumes >= RESUME_TRIES or self._is_cancelled:
-                        raise
-                    resumes += 1
-                    applog.get_logger().info("HuBERT download from %s interrupted at %.0f MB (%s); resuming",
-                                             urlsplit(url).netloc, downloaded / (1024 * 1024), _reason(exc))
-        finally:
-            if f is not None:
-                f.close()
+        """The (rest of the) file from one mirror into temp_path, checked. Raises _SaveError, _NotTheModel or the
+        network's own error; returns early when cancelled."""
+        host = urlsplit(url).netloc
+        while not self._is_cancelled:
+            try:
+                self._fetch(url, temp_path)
+                if self._is_cancelled:
+                    return
+                if self._total and self._got < self._total:  # (http.client ends a cut-off body quietly, without an error)
+                    raise ConnectionError(f"the connection closed after {self._got} of {self._total} bytes")
+                break
+            except (OSError, http.client.HTTPException) as exc:  # the network's (a full disk is a _SaveError)
+                refused = isinstance(exc, urllib.error.HTTPError) and exc.code < 500 and exc.code not in (408, 429)
+                if self._got - self._got_before >= PROGRESS_BYTES:
+                    self._tries = 0
+                if not self._got or refused or self._tries >= len(RETRY_WAITS_S):
+                    raise
+                if not self._tries:
+                    self._got_before = self._got
+                wait_s = RETRY_WAITS_S[self._tries]
+                self._tries += 1
+                got_mb = self._got / (1024 * 1024)
+                applog.get_logger().info("HuBERT download from %s interrupted at %.0f MB (%s); resuming in %.0f s",
+                                         host, got_mb, _reason(exc), wait_s)
+                self.interrupted.emit(got_mb)
+                until = time.monotonic() + wait_s
+                while time.monotonic() < until and not self._is_cancelled:
+                    time.sleep(0.05)
+        if self._is_cancelled:
+            return
         # Verify SHA256 integrity check against canonical HuBERT weights
-        computed_hash = hasher.hexdigest().lower()
+        computed_hash = self._hasher.hexdigest().lower()
         if computed_hash != HUBERT_SHA256.lower():
             raise _NotTheModel(f"checksum mismatch (got {computed_hash[:12]}...)")
-        if downloaded <= MIN_MODEL_BYTES:
-            raise _NotTheModel(f"only {downloaded} bytes, too small to be the HuBERT model")
+        if self._got <= MIN_MODEL_BYTES:
+            raise _NotTheModel(f"only {self._got} bytes, too small to be the HuBERT model")
+
+    def _fetch(self, url: str, temp_path: Path) -> None:
+        """One request: what is still missing, appended to temp_path as it comes."""
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        if self._got:
+            headers["Range"] = f"bytes={self._got}-"
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=25) as resp:
+            if self._got and getattr(resp, "status", 200) != 206:
+                self._start_over()  # the server sent the whole file again instead of the rest
+            length = int(resp.headers.get("Content-Length", 0) or 0)
+            if length and not self._total:
+                self._total = self._got + length
+            elif length and self._got + length != self._total:
+                raise _NotTheModel(f"its size is {self._got + length} bytes, not the {self._total} of the file begun")
+            total_mb = self._total / (1024 * 1024) if self._total else 360.2
+            try:
+                f = open(temp_path, "r+b" if self._got else "wb")
+            except OSError as exc:
+                raise _SaveError(exc) from exc
+            with f:
+                f.seek(self._got)
+                while not self._is_cancelled:
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    try:
+                        f.write(chunk)
+                    except OSError as exc:
+                        raise _SaveError(exc) from exc
+                    self._hasher.update(chunk)
+                    self._got += len(chunk)
+                    pct = int((self._got / self._total) * 100) if self._total else 0
+                    self.progress.emit(pct, self._got / (1024 * 1024), total_mb)
 
     @staticmethod
     def _remove(path: Path) -> None:

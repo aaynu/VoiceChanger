@@ -372,6 +372,10 @@ class HuBERTDownloadDialog(FastMessageBox):
         self.progressBar.show()
         self.statusLabel.show()
 
+    def show_interrupted(self, mb: float) -> None:
+        """It stood still at the last number, which looks like a dialog that has crashed."""
+        self.statusLabel.setText(f"The connection was lost at {mb:.1f} MB. Trying again…")
+
     def update_progress(self, pct: int, mb: float, total_mb: float) -> None:
         self.progressBar.setValue(pct)
         if total_mb > 0:

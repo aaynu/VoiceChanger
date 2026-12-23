@@ -440,6 +440,7 @@ class MainWindow(FluentWindow):
             # AI voice switched itself on (in the middle of a match, perhaps) for a download the player had cancelled
             dialog.rejected.connect(worker.cancel)
             worker.progress.connect(dialog.update_progress)
+            worker.interrupted.connect(dialog.show_interrupted)
 
             def on_finished(success: bool, msg: str) -> None:
                 dialog.close()

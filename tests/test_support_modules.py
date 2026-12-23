@@ -645,10 +645,76 @@ def test_a_hubert_download_that_drops_picks_up_where_it_stopped(isolated_home, q
         assert _DroppingHandler.asked == [None, f"bytes={a}-"]
         worker.dest_path.unlink()
 
-        cuts = sorted(rnd.sample(range(1000, len(good) - 1000), hd.RESUME_TRIES + 1))
-        worker, results, _ = download(cuts + [], mirrors=("/model", "/model"))  # this mirror keeps dropping: the next
+        # this mirror stops delivering: the next one, which has the same file, goes on from there
+        monkeypatch.setattr(hd, "RETRY_WAITS_S", (0.0, 0.02, 0.02))
+        worker, results, _ = download([a, a, a, a], mirrors=("/model", "/model"))
         assert results[0][0] is True and worker.dest_path.read_bytes() == good
-        assert _DroppingHandler.asked.count(None) == 2  # the second mirror started from the top
+        assert _DroppingHandler.asked == [None] + 4 * [f"bytes={a}-"]
+        worker.dest_path.unlink()
+        # ... and with none that delivers it ends, with the network's reason and nothing left behind
+        worker, results, _ = download([a] * 9, mirrors=("/model", "/model"))
+        assert len(results) == 1 and not results[0][0] and hd.NO_MIRROR_MESSAGE in results[0][1]
+        assert len(_DroppingHandler.asked) == 5 and not worker.dest_path.with_suffix(".tmp").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_wifi_gone_for_a_few_seconds_does_not_throw_the_download_away(isolated_home, qapp, monkeypatch):
+    """The tries to go on followed one another at once: all of them failed while the connection came back, and up to 360
+    MB were thrown away. They wait now, longer each time, and count again from the start once it goes on."""
+    import hubert_downloader as hd
+
+    good = os.urandom(600_000)
+    monkeypatch.setattr(hd, "HUBERT_SHA256", hashlib.sha256(good).hexdigest())
+    monkeypatch.setattr(hd, "MIN_MODEL_BYTES", 1000)
+    monkeypatch.setattr(hd, "PROGRESS_BYTES", 50_000, raising=False)
+    clock = _Clock()
+    offline, outages, lost = [], [], []  # when the connection is gone, on that clock; how long each time; the MB it had
+
+    def interrupted(mb):
+        if mb not in lost:
+            offline[:] = [(clock.now, clock.now + outages.pop(0))]
+        lost.append(mb)
+
+    real_open = hd.urllib.request.urlopen
+
+    def urlopen(request, timeout=None):
+        if any(start <= clock.now < end for start, end in offline):
+            raise urllib.error.URLError("[Errno 11001] getaddrinfo failed")
+        return real_open(request, timeout=timeout)
+
+    monkeypatch.setattr(hd.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(hd, "time", clock, raising=False)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DroppingHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(hd, "HUBERT_MIRRORS", [f"http://127.0.0.1:{server.server_address[1]}/model"])
+    _DroppingHandler.body, _DroppingHandler.ranges, _DroppingHandler.asked = good, True, []
+    try:
+        # gone once for 12 s, and twice for longer than all the tries of one time last together with the other's
+        for cuts, gone in (([200_000], [12.0]), ([200_000, 400_000], [40.0, 60.0])):
+            _DroppingHandler.cuts, outages[:] = list(cuts), gone
+            lost.clear(), offline.clear()
+            worker = hd.HuBERTDownloadWorker()
+            results, got, began = [], [], clock.now
+            worker.finished.connect(lambda ok, msg: results.append((ok, msg)))
+            worker.interrupted.connect(interrupted)
+            worker.progress.connect(lambda pct, mb, total: got.append(mb))
+            worker.run()
+            assert results == [(True, "HuBERT ContentVec base model verified and installed successfully.")], results
+            assert worker.dest_path.read_bytes() == good and clock.now - began >= sum(gone)
+            assert abs(lost[0] - 200_000 / 2**20) < 1e-6 and got == sorted(got) and len(set(lost)) == len(cuts)
+            worker.dest_path.unlink()
+        # Cancel does not wait for the next try
+        _DroppingHandler.cuts, outages[:], results = [200_000], [1e9], []
+        lost.clear(), offline.clear()
+        worker = hd.HuBERTDownloadWorker()
+        worker.finished.connect(lambda ok, msg: results.append((ok, msg)))
+        worker.interrupted.connect(interrupted)
+        worker.interrupted.connect(lambda mb: worker.cancel() if len(lost) == 3 else None)
+        began = clock.now
+        worker.run()
+        assert not results and clock.now - began < 5.0 and not worker.dest_path.with_suffix(".tmp").exists()
     finally:
         server.shutdown()
         server.server_close()

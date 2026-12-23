@@ -577,6 +577,7 @@ def test_hubert_download_hands_the_model_to_the_bridge_thread(window, onnx_model
 
     class InstantWorker(QObject):
         progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
         finished = pyqtSignal(bool, str)
 
         def __init__(self, parent=None):
@@ -617,6 +618,7 @@ def test_quitting_mid_download_stops_the_download_first(window, monkeypatch):
 
     class SlowWorker(QThread):
         progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
         finished = pyqtSignal(bool, str)
         hold_s = 0.0  # how long a cancel goes unnoticed (a network read that has not returned yet)
 
@@ -655,6 +657,7 @@ def test_escape_on_the_download_dialog_cancels_the_download(window, monkeypatch)
 
     class SlowWorker(QThread):
         progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
         finished = pyqtSignal(bool, str)
 
         def __init__(self, parent=None):
