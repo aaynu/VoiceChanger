@@ -54,7 +54,11 @@ def claim_instance() -> bool:
     kernel32.CreateMutexW.restype = ctypes.c_void_p
     handle = kernel32.CreateMutexW(None, False, APP_MUTEX)
     already = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
-    if handle:
+    if handle and already:
+        # A handle kept here would itself keep the mutex alive: once the other copy has ended, this one could never take
+        # its place, and every further launch would take this one for the running copy
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+    elif handle:
         _mutex_handle = handle
     return not already
 
@@ -70,6 +74,15 @@ def instance_running() -> bool:
         return False
     kernel32.CloseHandle(ctypes.c_void_p(handle))
     return True
+
+
+def message_box(text: str) -> None:
+    """Windows' own message box: for a copy that has no window to show anything in."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(None, text, APP_NAME, 0x00010030)  # MB_ICONWARNING | MB_SETFOREGROUND
+        except Exception:
+            pass
 
 
 def allow_other_to_take_focus() -> None:

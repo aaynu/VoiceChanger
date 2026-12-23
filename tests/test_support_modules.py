@@ -305,6 +305,11 @@ def test_second_copy_is_detected_from_the_saved_last_error(monkeypatch):
         def GetLastError():
             return 0  # what a later call can see once something else has reset it
 
+        @staticmethod
+        def CloseHandle(handle):
+            closed.append(handle.value)
+
+    closed = []
     saved = {"error": 0}
     opened = []
     monkeypatch.setattr(wi.sys, "platform", "win32")
@@ -312,9 +317,72 @@ def test_second_copy_is_detected_from_the_saved_last_error(monkeypatch):
     monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error=False: opened.append((name, use_last_error)) or FakeKernel32, raising=False)
     monkeypatch.setattr(ctypes, "get_last_error", lambda: saved["error"], raising=False)
     assert wi.claim_instance() is False and opened == [("kernel32", True)]
+    assert closed == [1234] and wi._mutex_handle is None  # its own handle would keep the mutex alive after the other copy
     saved["error"] = 0
     FakeKernel32.CreateMutexW.__new__ = lambda cls, *_a: 99
-    assert wi.claim_instance() is True and wi._mutex_handle == 99
+    assert wi.claim_instance() is True and wi._mutex_handle == 99 and closed == [1234]
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 100.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def test_a_launch_right_after_exit_takes_over_from_the_copy_on_its_way_out(monkeypatch):
+    """The copy that was still ending held the mutex and no longer answered: the new one asked it for its window for 30
+    seconds and ended. Nothing opened."""
+    import val_voice_changer
+    import vcomms_main
+
+    clock, asked, ran, told = _Clock(), [], [], []
+    ends_at, answers = 103.0, False
+    monkeypatch.setattr(vcomms_main, "time", clock)
+    monkeypatch.setattr(vcomms_main, "_send", lambda command, timeout_ms=1500: asked.append(command) or answers)
+    monkeypatch.setattr(wi, "claim_instance", lambda: clock.now >= ends_at)
+    monkeypatch.setattr(wi, "message_box", told.append, raising=False)
+    monkeypatch.setattr(val_voice_changer, "main", lambda argv=None: ran.append(argv) or 0)
+    monkeypatch.setattr(appdata, "use_documents_as_working_dir", lambda: None)
+    assert vcomms_main.main([]) == 0
+    assert ran == [[]] and clock.now < 104.0 and set(asked) == {"show"} and not told
+    # a copy that is there and answers shows its window, and this one ends
+    clock.now, ends_at, answers = 100.0, 1e9, True
+    assert vcomms_main.main([]) == 0 and len(ran) == 1 and clock.now == 100.0
+    # one that never answers (frozen): said, instead of a double click that does nothing
+    answers = False
+    assert vcomms_main.main([]) == 0 and len(ran) == 1 and 129.0 < clock.now < 132.0
+    assert len(told) == 1 and "does not answer" in told[0]
+    assert vcomms_main.main(["--background"]) == 0 and len(told) == 1  # at sign-in: nothing to show, nothing to say
+
+
+def test_quit_reaches_a_copy_that_is_still_starting(monkeypatch):
+    """--quit asked once: a copy that was still loading did not hear it, and the installer ran into its files."""
+    import vcomms_main
+
+    clock, asked, running = _Clock(), [], [True]
+
+    def send(command, timeout_ms=1500):
+        asked.append((command, clock.now))
+        if clock.now < 102.0:
+            return False  # its window is not there yet
+        running.clear()
+        return True
+
+    monkeypatch.setattr(vcomms_main, "time", clock)
+    monkeypatch.setattr(vcomms_main, "_send", send)
+    monkeypatch.setattr(wi, "instance_running", lambda: bool(running))
+    assert vcomms_main.main(["--quit"]) == 0 and not running and clock.now < 103.0
+    assert vcomms_main.main(["--quit"]) == 0 and len({c for c, _ in asked}) == 1  # none running
+    # once it has answered it is not asked again while it ends, and one that never ends is not waited for without end
+    running.append(True)
+    asked.clear()
+    monkeypatch.setattr(vcomms_main, "_send", lambda command, timeout_ms=1500: asked.append(command) or True)
+    assert vcomms_main.main(["--quit"]) == 1 and asked == ["quit"]
 
 
 def test_window_icon_handles_keep_all_64_bits(monkeypatch):

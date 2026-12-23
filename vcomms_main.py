@@ -37,15 +37,32 @@ def _send(command: str, timeout_ms: int = 1500) -> bool:
 
 
 def _quit_running(timeout_s: float = 15.0) -> int:
-    if not wi.instance_running():
-        return 0
-    _send("quit")
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if not wi.instance_running():
-            return 0
+    asked = False
+    while wi.instance_running():
+        if time.monotonic() >= deadline:
+            return 1
+        # Asked again until it answers: a copy that is still starting up listens only once its window is there, and the
+        # installer went on (or gave up) with it running
+        asked = asked or _send("quit")
         time.sleep(0.2)
-    return 1
+    return 0
+
+
+def _show_running(timeout_s: float = 30.0) -> bool:
+    """Brings the running copy's window to the front (it may still be starting up). False when no copy runs any more and
+    this one has taken its place: started again right after Exit, V-COMMS met the copy that was still on its way out,
+    asked it for its window for 30 seconds and ended. Nothing opened, and nothing said why."""
+    deadline = time.monotonic() + timeout_s
+    while not _send("show"):
+        if wi.claim_instance():
+            return False
+        if time.monotonic() >= deadline:
+            wi.message_box("V-COMMS is already running, but it does not answer. End V-COMMS in the Task Manager "
+                           "(Ctrl+Shift+Esc), then start it again.")
+            break
+        time.sleep(0.5)
+    return True
 
 
 def main(argv=None) -> int:
@@ -66,12 +83,8 @@ def main(argv=None) -> int:
         if background:  # started at sign-in while a copy already runs: nothing to do
             return 0
         wi.allow_other_to_take_focus()
-        deadline = time.monotonic() + 30.0  # the first copy may still be starting up
-        while time.monotonic() < deadline:
-            if _send("show"):
-                return 0
-            time.sleep(0.5)
-        return 0
+        if _show_running():
+            return 0
 
     import appdata
     import applog
