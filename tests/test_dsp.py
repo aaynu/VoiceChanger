@@ -1866,3 +1866,77 @@ def test_the_gain_ride_leaves_normal_speech_alone_and_never_steps():
         assert abs(y[-1] / level - chain._ride) < 1e-6 and y[-1] <= 0.8 + 1e-5
     gains = np.concatenate([np.ones(1), *gains])
     assert np.abs(np.diff(gains)).max() < 0.8 / 32 + 1e-6 and chain._ride == 1.0
+
+
+@pytest.mark.parametrize("block", [64, 256, 1024])
+@pytest.mark.parametrize("pitches", [(-12.0, 0.3), (-12.0, -5.0), (-12.0, 0.0), (0.0, -12.0), (12.0, -12.0), (-4.2, 4.5)])
+def test_a_new_pitch_never_gives_a_burst(pitches, block):
+    """The formant filter fitted to the pitch being left faded out over the first 5 ms of the new voice. Fitted to a voice
+    an octave down, with next to nothing above 2-4 kHz, it lifted what the new one had there by up to 26 dB: a crack 15 dB
+    louder than the voice when a preset or the slider went from -12 to any other pitch, 8 dB from -4 to +4.5. And the new
+    filter was made from the old voice still in its window, up to 10 dB too loud for another 20 ms."""
+    before, after = pitches
+    voice = spoken(120.0, 0.9)
+    worst = []
+    for at in range(16384, 16384 + 6 * 1024, 1024):  # (six moments of the voice)
+        chain = eng.RealTimeDSPChain(SR)
+        chain._ride_gain = chain._soft_limit = lambda *a: None  # (they would hide how large it is)
+        base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+        chain.update_parameters(eng.VoiceParameters(pitch_semitones=before, **base))
+        out = []
+        for i in range(0, at + 12288, block):
+            if i == at:
+                chain.update_parameters(eng.VoiceParameters(pitch_semitones=after, **base))
+            out.append(chain.process_block(voice[i : i + block]).copy())
+        y = np.abs(np.concatenate(out))
+        worst.append(y[at : at + 2048].max() / max(y[at - 4096 : at].max(), y[at + 4096 :].max()))
+    assert max(worst) < 1.2, np.round(worst, 2)
+
+
+@pytest.mark.parametrize("n", [32, 256, 1024])
+@pytest.mark.parametrize("pitches", [(-7.0, 5.0), (4.0, 7.0), (5.5, 0.0), (0.0, -4.2)])
+def test_the_shifter_gives_both_voices_when_the_pitch_changes(pitches, n):
+    """What the formant engine crossfades: the block at the pitch being left, exactly as if it had stayed, and the voice
+    at the new pitch, going back in one piece without a jump."""
+    before, after = pitches
+    x = spoken(150.0, 0.6)
+    ps, stayed = eng.CubicPeriodLockedPitchShifter(SR), eng.CubicPeriodLockedPitchShifter(SR)
+    at = 40 * 256
+    for i in range(0, at, n):
+        for s in (ps, stayed):
+            s.process_into(x[i : i + n].copy(), before)
+        assert (ps.change() is None) == (i > 0 or not before)
+    new, old = x[at : at + n].copy(), x[at : at + n].copy()
+    stayed.upper_bound, stayed.lower_bound = 1e9, -1e9  # (the voice being left starts no splice)
+    stayed._burst_needs_delay = lambda *a: False
+    ps.process_into(new, after)
+    stayed.process_into(old, before)
+    left, arrived = ps.change()
+    m = min(n, 256)
+    assert len(left) == m and np.array_equal(left, old[:m])
+    if before and after:
+        assert np.array_equal(arrived[-m:], new[:m])
+    d = np.abs(np.diff(arrived.astype(np.float64)))
+    assert d[-m - 1] <= d.max() and d.max() < 1.6 * np.abs(np.diff(x[at - 4096 : at])).max()
+    if not after:
+        assert np.array_equal(arrived, x[at + m - 1024 : at + m])
+    ps.process_into(x[at + n : at + 2 * n].copy(), after)
+    assert ps.change() is None  # once per change
+    ps.process_into(x[at : at + n].copy(), before)
+    ps.record(x[at : at + n])  # the AI voice takes over: nothing left to fade
+    assert ps.change() is None
+
+
+def test_a_pitch_change_allocates_no_sample_buffers():
+    chain = eng.RealTimeDSPChain(SR)
+    x = spoken(150.0, 0.5)[:256]
+    pitches = [eng.VoiceParameters(pitch_semitones=p) for p in (-5.0, 4.0, 0.0)]
+    for p in pitches * 8:
+        chain.update_parameters(p)
+        chain.process_block(x)
+    snaps = [chain._compile_snapshot(p) for p in pitches]
+    with traced_peak() as m:
+        for i in range(30):
+            chain._snapshot = snaps[i % 3]  # another pitch on every block
+            chain.process_block(x)
+    assert m["peak"] < 24 * 1024, m["peak"]  # (pocketfft's workspace for a splice, as for a steady pitch)

@@ -412,13 +412,16 @@ class MainWindow(FluentWindow):
             self.toasts.show(level, title, text, UNSEEN_TOAST_MS if (important or data.get("keep")) and not looked_at else
                              WARNING_TOAST_MS if important else 4000)
         elif important or data.get("keep") or self._unseen:  # (what follows a warning, "Your voice is back", belongs to it)
-            self._unseen.append((level, title, f"{text} ({time.strftime('%H:%M')})".strip()))
+            # (the same one again: the last time it came is what counts, and it takes no place from the others)
+            for earlier in [m for m in self._unseen if m[:3] == (level, title, text)]:
+                self._unseen.remove(earlier)
+            self._unseen.append((level, title, text, time.strftime("%H:%M")))
 
     def _show_unseen(self) -> None:
         """The player is back at the window: the messages that came meanwhile, for as long as any other toast."""
         unseen, self._unseen = list(self._unseen), deque(maxlen=Toasts.MAX_VISIBLE)
-        for level, title, text in unseen:
-            self.toasts.show(level, title, text, WARNING_TOAST_MS)
+        for level, title, text, when in unseen:
+            self.toasts.show(level, title, f"{text} ({when})".strip(), WARNING_TOAST_MS)
         self.toasts.expire_within(WARNING_TOAST_MS)
 
     # ------------------------------------------------------------------ problem reports
@@ -440,6 +443,7 @@ class MainWindow(FluentWindow):
             # AI voice switched itself on (in the middle of a match, perhaps) for a download the player had cancelled
             dialog.rejected.connect(worker.cancel)
             worker.progress.connect(dialog.update_progress)
+            worker.interrupted.connect(dialog.show_interrupted)
 
             def on_finished(success: bool, msg: str) -> None:
                 dialog.close()
@@ -530,7 +534,10 @@ class MainWindow(FluentWindow):
             self.restore_from_tray()
 
     def restore_from_tray(self) -> None:
-        self.showNormal()
+        # Only no longer minimized: showNormal() also shrank a maximized window, each time it came back from the tray,
+        # and at a click on the tray icon or a second start while it was open
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
 
@@ -571,12 +578,13 @@ class MainWindow(FluentWindow):
         self._sync_telemetry()
 
     def closeEvent(self, e) -> None:
+        if not self._quitting:  # (quit_app has, before it hid the window) also when Windows shuts down with it open
+            self.settings.setValue("window/geometry", self.saveGeometry())
         if self._quitting or self._session_ending:
             super().closeEvent(e)
             return
         # closing only hides the window: audio and hotkeys keep running from the tray
         e.ignore()
-        self.settings.setValue("window/geometry", self.saveGeometry())
         self.hide()
         self.tray.showMessage(
             f"{APP_NAME} is still running",

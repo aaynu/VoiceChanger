@@ -129,6 +129,36 @@ def test_close_hides_to_tray_and_restores(window):
     assert window.isVisible()
 
 
+def test_a_maximized_window_comes_back_maximized(window):
+    """showNormal() shrank it each time it came back from the tray, and at a click on the tray icon while it was open."""
+    window.showMaximized()
+    pump(lambda: window.isMaximized())
+    window.restore_from_tray()  # a click on the tray icon, or a second start of V-COMMS
+    assert window.isMaximized()
+    window.close()
+    window.restore_from_tray()
+    assert window.isVisible() and window.isMaximized()
+    window.showMinimized()
+    pump(lambda: window.isMinimized())
+    window.restore_from_tray()
+    pump(timeout=0.05)
+    assert window.isVisible() and not window.isMinimized() and window.isMaximized()
+    window.showNormal()
+    window.close()
+    window.restore_from_tray()
+    assert window.isVisible() and not window.isMaximized()
+
+
+def test_the_place_of_the_window_is_kept_when_windows_shuts_down(window):
+    """It was only written down when the window was closed or V-COMMS was left, not at a shutdown with it open."""
+    window.resize(1003, 707)
+    window.on_session_end()
+    window.close()
+    other = appdata.qsettings()
+    other.sync()
+    assert bytes(window.settings.value("window/geometry")) == bytes(window.saveGeometry())
+
+
 # ------------------------------------------------------------------------------------------------ live page
 @pytest.mark.parametrize("seed", SEEDS)
 def test_preset_tiles_drive_the_engine(window, seed):
@@ -334,6 +364,7 @@ def test_first_run_setup_steps(window, fake_sd, monkeypatch):
         assert pump(lambda: window.liveView.engineButton.isEnabled())  # not while it says "Starting…"
         window.liveView.engineButton.click()
         assert pump(lambda: dialog.testButton.isEnabled())
+        assert dialog.testText.text().startswith("Records 2 seconds")  # no longer "Stop the audio engine"
 
         fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
         fake_sd.playrec_fn = lambda sent: sent * 0.9
@@ -347,7 +378,7 @@ def test_first_run_setup_steps(window, fake_sd, monkeypatch):
         assert pump(lambda: not dialog.testButton.isEnabled())
         dialog._run_test()
         pump(timeout=0.3)
-        assert not dialog.testText.text().startswith("Testing")
+        assert dialog.testText.text().startswith("Passed")  # what the last test found is still there
         window.liveView.engineButton.click()
         assert pump(lambda: window.liveView._state == "stopped")
     finally:
@@ -577,6 +608,7 @@ def test_hubert_download_hands_the_model_to_the_bridge_thread(window, onnx_model
 
     class InstantWorker(QObject):
         progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
         finished = pyqtSignal(bool, str)
 
         def __init__(self, parent=None):
@@ -617,6 +649,7 @@ def test_quitting_mid_download_stops_the_download_first(window, monkeypatch):
 
     class SlowWorker(QThread):
         progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
         finished = pyqtSignal(bool, str)
         hold_s = 0.0  # how long a cancel goes unnoticed (a network read that has not returned yet)
 
@@ -655,6 +688,7 @@ def test_escape_on_the_download_dialog_cancels_the_download(window, monkeypatch)
 
     class SlowWorker(QThread):
         progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
         finished = pyqtSignal(bool, str)
 
         def __init__(self, parent=None):
@@ -761,6 +795,44 @@ def test_a_warning_nobody_could_see_is_there_when_the_player_is_back(window, mon
     assert titles() == ["The AI voice keeps its usual delay"] and balloons == ["Your audio device stopped"]
 
 
+def test_the_same_message_again_does_not_push_the_others_out(window, monkeypatch):
+    """A headset with a loose plug: "stopped" and "is back" every few minutes of a match filled the four places, and the
+    warning from its start was gone when the player looked. A button pressed again stacked copies of its message."""
+    monkeypatch.setattr(window.tray, "showMessage", lambda *a: None)
+    shown = lambda: [(b.title, b.content) for b in window.toasts._bars]  # noqa: E731
+    notify = lambda level, title: window.show_notification({"level": level, "title": title, "text": "x"})  # noqa: E731
+    want = ["Some hotkeys are taken", "Your audio device stopped", "Your voice is back"]
+
+    def a_match():
+        for bar in list(window.toasts._bars):
+            bar.close()
+        notify("warning", want[0])
+        for _ in range(5):
+            notify("error", want[1])
+            notify("success", want[2])
+
+    a_match()  # with the window open
+    assert shown() == [(title, "x") for title in want]
+    ys = [b.y() for b in window.toasts._bars]
+    assert ys == sorted(set(ys)) and ys[0] == window.toasts.TOP  # (no gap where the copies were)
+    window.toasts.show("error", want[1], "another reason", 4000)
+    assert len(shown()) == 4  # not the same message
+
+    clock = iter(["20:01", *["20:%02d" % m for m in range(2, 40)]])
+    import main_window
+
+    monkeypatch.setattr(main_window.time, "strftime", lambda *a: next(clock))
+    window.showMinimized()
+    pump(timeout=0.05)
+    a_match()
+    assert shown() == []
+    window.showNormal()
+    monkeypatch.setattr(window, "isActiveWindow", lambda: True)
+    window._sync_telemetry()
+    assert [t for t, _ in shown()] == want
+    assert [text for _, text in shown()] == ["x (20:01)", "x (20:10)", "x (20:11)"]  # when it came last
+
+
 def test_a_warning_behind_the_game_waits_for_the_player(window, monkeypatch):
     import main_window
 
@@ -771,13 +843,15 @@ def test_a_warning_behind_the_game_waits_for_the_player(window, monkeypatch):
     window.show_notification({"level": "warning", "title": "Your audio device stopped", "text": ""})
     window.show_notification({"level": "info", "title": "Applies at the next start", "text": ""})
     assert balloons == ["Your audio device stopped"]
-    left = [b.expiry.remainingTime() for b in window.toasts._bars]
+    # (interval: such a timer may run 5 % late, and remainingTime says so)
+    shown = lambda: [b.expiry.interval() if b.expiry.isActive() else None for b in window.toasts._bars]
+    left = shown()
     assert left[0] > 60_000 and left[1] <= 4000
     active[0] = window
     window._sync_telemetry()  # the player clicks the window
-    assert all(b.expiry.remainingTime() <= 8000 for b in window.toasts._bars)
+    assert len(shown()) == 2 and all(ms <= 8000 for ms in shown())
     window.show_notification({"level": "warning", "title": "Seen at once", "text": ""})
-    assert len(balloons) == 1 and window.toasts._bars[-1].expiry.remainingTime() <= 8000
+    assert len(balloons) == 1 and shown()[-1] <= 8000
 
 
 def test_the_mouse_wheel_scrolls_the_page_and_leaves_the_sliders_alone(window):

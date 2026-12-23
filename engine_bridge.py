@@ -36,6 +36,7 @@ import engine as eng
 import hotkeys as hk
 import presets as pr
 import reporting
+import winintegration as wi
 
 TELEMETRY_INTERVAL_MS = 33      # ~30 Hz meters and latency readout
 LITE_TELEMETRY_INTERVAL_MS = 100  # Lite mode: 10 Hz is plenty for the numbers and bars, and a third of the painting
@@ -43,6 +44,8 @@ PARAM_FLUSH_INTERVAL_MS = 25    # slider drags are coalesced to at most ~40 snap
 VOICE_SAVE_DELAY_MS = 1000      # slider moves are kept for the next run once they settle, not at every flush
 MONITOR_FADE_OUT_MS = 150      # Hear Myself off: the monitor stream stays open this long, so its fade-out is heard
 AUDIO_WATCHDOG_INTERVAL_MS = 1000  # how often a running engine is checked for a stream that stopped calling back
+HOTKEY_RETRY_INTERVAL_MS = 20_000  # how often a hotkey that another program had is tried again
+MIC_SILENT_AFTER_S = 15.0      # that long without any sound from the microphone since the start: it is muted, or blocked
 AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one every ~5 ms): the device is gone
 # Once the device is gone the engine is started again by itself, on the same devices only (never quietly onto another
 # microphone), as soon as they are back: tried this many seconds apart, then every 30 s until it works or the player
@@ -119,6 +122,9 @@ SEEN_INPUTS_KEY = "engine/inputs"  # all microphones that were there then: any o
 # Whether the player left the AI voice on: the next launch switches it on again once its model has loaded (see
 # _resume_ai_voice). Not restored into the config directly: the AI voice without its model is silence.
 AI_VOICE_KEY = "ai/enabled"
+
+# Microphones that are silent until somebody talks (see _check_mic_sound), as a JSON list
+QUIET_MICS_KEY = "devices/quiet_microphones"
 
 # The devices that have been connected twice (see engine.twin_devices), as a JSON list
 TWINS_KEY = "devices/twins"
@@ -231,7 +237,10 @@ class EngineBridge(QObject):
         self._hk_suspended = False                            # a hotkey is being picked: nothing is registered
         self._hk_baseline: Dict[str, str] = hk.default_bindings()  # what is on disk (or was loaded at start)
         self._hk_watchdog: Optional[QTimer] = None
+        self._hk_retry: Optional[QTimer] = None
         self._audio_watchdog: Optional[QTimer] = None
+        self._mic_silence_told = ""  # the microphone just said to send only silence, until it does send something
+        self._mic_told_at = -1.0  # the start of the engine for which that was said
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
         self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
         self._ai_load: Optional[_AiLoad] = None  # the AI voice model being loaded
@@ -327,6 +336,10 @@ class EngineBridge(QObject):
         self._audio_watchdog.setInterval(AUDIO_WATCHDOG_INTERVAL_MS)
         self._audio_watchdog.timeout.connect(self._check_audio_alive)
         self._audio_watchdog.start()
+        self._hk_retry = QTimer(self)
+        self._hk_retry.setInterval(HOTKEY_RETRY_INTERVAL_MS)
+        self._hk_retry.timeout.connect(self._retry_hotkeys)
+        self._hk_retry.start()
         # RegisterHotKey runs on the listener thread; the answer arrives as _hotkey_result
         self._hotkeys = eng.Win32HotkeyListener(self._hotkey_pressed.emit, hk.to_table(cfg.hotkeys), self._hotkey_result.emit)
         self._hotkeys.start()
@@ -339,7 +352,21 @@ class EngineBridge(QObject):
             QTimer.singleShot(0, self._resume_engine)  # once the window has everything it needs to show it
         if self._ai_voice_kept:
             QTimer.singleShot(0, self._resume_ai_voice)  # after the engine: its preset voice plays while the model loads
-        if self._library.load_error:
+        if eng.sound_system_error:  # the lists on the Devices page are empty: say why
+            applog.get_logger().warning("No sound system: %s", eng.sound_system_error)
+            self._notify("error", "No sound devices", eng.sound_system_error)
+        if self._profile_path.is_file() and not self._profile_autoloaded:
+            # As for the presets and the hotkeys: V-COMMS came up with other devices, hotkeys and another voice than the
+            # profile's, and nothing anywhere said that the file had not been used
+            name = self._profile_path.name
+            applog.get_logger().warning("%s could not be read; the settings last used apply", self._profile_path)
+            self._notify(
+                "warning",
+                "Your startup profile could not be read",
+                f"{name} is damaged or is not a profile, so V-COMMS starts with the settings you used last. To replace it, "
+                "save a profile over it on the Settings page.",
+            )
+        if self._library.load_error or self._library.skipped:
             self._set_damaged_library_aside()
         if self._hk_file_unreadable:
             applog.get_logger().warning("%s could not be read; the hotkeys come from the profile or the defaults", hk.store_path())
@@ -353,7 +380,8 @@ class EngineBridge(QObject):
     def _shutdown(self) -> None:
         if self._pending or (self._voice_timer is not None and self._voice_timer.isActive()):
             self._remember_voice()  # the last slider moves, still waiting for their flush or for the save delay
-        for timer in (self._flush_timer, self._telemetry_timer, self._hk_watchdog, self._audio_watchdog, self._voice_timer):
+        for timer in (self._flush_timer, self._telemetry_timer, self._hk_watchdog, self._audio_watchdog, self._hk_retry,
+                      self._voice_timer):
             if timer is not None:
                 timer.stop()
         if self._hotkeys is not None:
@@ -778,16 +806,12 @@ class EngineBridge(QObject):
     # ======================================================================================================
 
     def _scan_devices(self, refresh: bool = False) -> None:
-        if refresh and not (self.engine and self.engine.is_running) and eng.SOUNDDEVICE_AVAILABLE:
-            # PortAudio only lists devices it saw at start-up; re-initialising it picks up newly plugged ones.
-            try:
-                eng.sd._terminate()
-                eng.sd._initialize()
-            except Exception:
-                try:
-                    eng.sd._initialize()  # never leave PortAudio shut down
-                except Exception:
-                    pass
+        if refresh and not (self.engine and self.engine.is_running):
+            # Failed twice, PortAudio stayed shut down, and asking it for the devices raised: an error message at every
+            # look for a device that dropped out, and Start and Rescan did nothing
+            failed_before = eng.sound_system_error
+            if not eng.restart_sound_system() and eng.sound_system_error != failed_before:
+                applog.get_logger().warning("No sound system: %s", eng.sound_system_error)
         self._inputs, self._outputs = eng.AudioEngineManager.list_audio_devices()
         default_in, default_out = eng.AudioEngineManager.default_devices()  # what Windows' Sound settings name
         twins = eng.twin_devices(self._inputs) | eng.twin_devices(self._outputs)
@@ -840,6 +864,8 @@ class EngineBridge(QObject):
         self._awaited.pop(role, None)
         if role == "monitor":
             self._auto_monitor = ""
+        if role != "monitor":
+            self._warn_of_a_loop()
         if self._recovering:
             self._recover_at = 0.0  # waiting for the old device: try the one just picked at the next check, not in 30 s
         if self.engine and self.engine.is_running:
@@ -866,6 +892,15 @@ class EngineBridge(QObject):
                         self._check_monitor()
                         self._check_ai_model()
 
+    def _warn_of_a_loop(self) -> None:
+        """CABLE Output, the end of the cable the game listens to, picked as the microphone (its name invites it): V-COMMS
+        hears its own output, round and round, and not the player."""
+        mic, out = self._label_for("input"), self._label_for("output")
+        if "CABLE OUTPUT" in mic.upper() and "CABLE INPUT" in out.upper():
+            self._notify("warning", "That is not your microphone",
+                         "CABLE Output is where the game listens. With it as the microphone V-COMMS hears itself, not you: "
+                         "pick the microphone you talk into on the Devices page, and CABLE Output in the game.")
+
     def _back_to_working_device(self, role: str, before: Optional[int]) -> bool:
         """The device just picked does not open (another app holds it on its own, a dock without a screen's speakers): the
         engine goes on with the one that worked a moment ago. It stayed stopped, mid-match perhaps, until the player had
@@ -889,8 +924,12 @@ class EngineBridge(QObject):
     @pyqtSlot(int)
     def set_block_size(self, samples: int) -> None:
         if samples in BLOCK_SIZES or samples in self._offered_block_sizes:
+            changed = samples != self.config.block_size
             self.config.block_size = int(samples)
             self._remember("block_size")
+            if changed and self.engine and self.engine.is_running and samples != self._running_block_size:
+                # as for the stability buffer: the box changed, the delay and the crackling did not, and nothing said why
+                self._notify("info", "Applies at the next start", "Restart the audio engine to use the new buffer size.")
 
     @pyqtSlot()
     def rescan_quietly(self) -> None:
@@ -912,6 +951,9 @@ class EngineBridge(QObject):
         self.devices_changed.emit(self._devices_payload())
         if self._recovering:
             self._recover_at = 0.0  # the player plugged something in: try at the next check
+        if eng.sound_system_error:
+            self._notify("error", "No sound devices", eng.sound_system_error)
+            return
         self._notify(
             "info",
             "Devices rescanned",
@@ -927,8 +969,9 @@ class EngineBridge(QObject):
         if self._path_test_running:
             self._notify("warning", "Test in progress", "Wait for the audio path test to finish.")
             return
-        self._recovering = False  # a Start by hand: no start of its own after it
-        if not self.engine.is_running and any(self._gone(role) for role in DEVICE_ROLES):
+        waiting, self._recovering = self._recovering, False  # a Start by hand: no start of its own after it
+        if not self.engine.is_running and (
+                eng.sound_system_error or any(self._gone(role) for role in DEVICE_ROLES)):
             self._scan_devices(refresh=True)  # it may have been plugged in since: PortAudio does not notice by itself
             self.devices_changed.emit(self._devices_payload())
         self._dead_starts = 0
@@ -942,9 +985,20 @@ class EngineBridge(QObject):
 
         in_idx, out_idx = self._selected["input"], self._selected["output"]
         if in_idx is None or out_idx is None:
-            self._notify("error", "Pick your devices", "Please select valid input and output devices.")
+            # There is nothing to start on, so a wait goes on: Start ended it here, the window still said that V-COMMS
+            # waits for the device, and plugging the headset in started nothing any more
+            self._recovering = waiting
+            if eng.sound_system_error:
+                applog.get_logger().warning("Audio engine could not start: %s", eng.sound_system_error)
+                self._notify("error", "Couldn't start the audio engine", eng.sound_system_error)
+                return
+            what, name = ("microphone", self._gone("input")) if in_idx is None else ("output device", self._gone("output"))
+            then = "V-COMMS starts by itself once it is there." if waiting else "Then press Start again."
+            self._notify("error", f"No {what} found", f"Windows lists no {what}. Connect "
+                         f"{_short_device_name(name) if name else 'one'}, or switch it on in Windows' Sound settings. {then}")
             return
 
+        picked_output = self.config.output_device_name
         self._sync_device_names()
         self._stand_ins = {role: (self._gone(role), self._label_for(role)) for role in ("input", "output") if self._gone(role)}
         self.engine_state_changed.emit({**self._engine_payload(), "state": "starting", "text": "Starting…"})
@@ -954,8 +1008,9 @@ class EngineBridge(QObject):
         self.engine_state_changed.emit(self._engine_payload())
         self._remember_engine(ok)
         if not ok:
-            applog.get_logger().warning("Audio engine could not start: %s", self.engine.last_error or self.engine.status_text)
-            self._notify("error", "Couldn't start the audio engine", self.engine.last_error or self.engine.status_text)
+            error = self.engine.last_error or self.engine.status_text
+            applog.get_logger().warning("Audio engine could not start: %s", error)
+            self._notify("error", "Couldn't start the audio engine", self._mic_blocked() or error)
         else:
             applog.get_logger().info("Audio engine started: %s", self.engine.status_text)
             for role, (missing, used) in self._stand_ins.items():
@@ -967,6 +1022,14 @@ class EngineBridge(QObject):
                     f"V-COMMS is using {_short_device_name(used)} instead of {_short_device_name(missing)}. "
                     "Once it is connected, stop and start the audio engine to go back to it.",
                 )
+            speakers = self._label_for("output")
+            if not picked_output and not eng.is_virtual_cable(speakers):
+                # Without VB-CABLE the output is Windows' first other device: the window said Live, the changed voice
+                # came out of the speakers, and the team heard nothing (or the untouched voice)
+                self._notify("warning", "No virtual cable found",
+                             f"Your changed voice plays on {_short_device_name(speakers)}, where no game can hear it. Get "
+                             "VB-CABLE (free, vb-audio.com), restart your PC, then pick CABLE Input on the Devices page.")
+            self._warn_of_a_loop()
             self._check_monitor()
             self._check_ai_model()
 
@@ -989,6 +1052,8 @@ class EngineBridge(QObject):
             if self._dead_starts and engine is not None and engine.has_called_back:
                 self._dead_starts = 0
                 self._voice_is_back()
+            if engine is not None and engine.is_running:
+                self._check_mic_sound(engine)
             return
         # Twice in a row: the first check after the PC wakes from sleep can come before the stream has resumed
         self._audio_strikes += 1
@@ -1009,6 +1074,41 @@ class EngineBridge(QObject):
             "The microphone or the virtual cable stopped responding (unplugged, or in use by another app). "
             "V-COMMS starts the audio engine again by itself as soon as they are back.",
         )
+
+    def _check_mic_sound(self, engine) -> None:
+        """A microphone that is muted in Windows or with its own button, or that Windows' privacy settings keep from
+        V-COMMS, opens like any other and sends silence: the window said Live, and nobody heard the player. Said once per
+        start, when nothing at all has come since then. Some noise removers (NVIDIA Broadcast) are just as silent until the
+        player talks: one that sounds after all is not told about again."""
+        if self._mic_silence_told and engine._mic_heard:
+            if not self._mic_blocked():
+                quiet = self._quiet_mics() | {self._mic_silence_told}
+                self._settings.setValue(QUIET_MICS_KEY, json.dumps(sorted(quiet)))
+            self._mic_silence_told = ""
+        if engine.mic_silent_for_s() < MIC_SILENT_AFTER_S or engine._stream_opened_at == self._mic_told_at:
+            return
+        self._mic_told_at = engine._stream_opened_at
+        mic, blocked = self._label_for("input"), self._mic_blocked()
+        if not blocked and mic in self._quiet_mics():
+            return
+        self._mic_silence_told = mic
+        applog.get_logger().warning("The microphone has sent only silence since the start%s", " (Windows' privacy)" if blocked else "")
+        self._notify("warning", "Nothing comes from your microphone", blocked or
+                     f"{_short_device_name(mic)} has sent only silence since the start. If you have been talking, it is "
+                     "muted: look at its own mute button, and at its volume in Windows' Sound settings.")
+
+    @staticmethod
+    def _mic_blocked() -> str:
+        """What to do when Windows' privacy settings keep the microphone from V-COMMS, else ""."""
+        what = {"device_off": "Microphone access is turned off for this PC", "all_apps_off": "Microphone access is off",
+                "desktop_apps_off": "\"Let desktop apps access your microphone\" is off"}.get(wi.mic_privacy())
+        return f"{what} in Windows (Settings > Privacy & security > Microphone), so V-COMMS hears nothing. Turn it on." if what else ""
+
+    def _quiet_mics(self) -> set:
+        try:
+            return set(json.loads(_remembered_value(self._settings.value(QUIET_MICS_KEY), str) or "[]"))
+        except (ValueError, TypeError):
+            return set()
 
     def _no_sound_came(self) -> None:
         """The streams opened without an error, and not one block of sound came: the window said Live and the game heard
@@ -1309,9 +1409,7 @@ class EngineBridge(QObject):
             if self.engine and self.engine.is_running:
                 if value:
                     if not self._monitor_unusable():
-                        ok = self.engine.start_monitor(self._selected["monitor"])
-                        if not ok:
-                            self._notify("warning", "Couldn't open monitor", "Check that your headphones are plugged in and ready.")
+                        self._open_monitor()
                 else:
                     # the monitor callback fades the voice out on its next block (~5 ms); closing the stream now would
                     # cut it off mid-word instead, since only blocks already rendered are played out
@@ -1434,9 +1532,17 @@ class EngineBridge(QObject):
         if not self.config.hear_myself or self._monitor_unusable():
             return
         if self.engine and self.engine.is_running and self.engine.monitor_stream is None:
-            ok = self.engine.start_monitor(self._selected["monitor"])
-            if not ok:
-                self._notify("warning", "Couldn't open monitor", "Check that your headphones are plugged in and ready.")
+            self._open_monitor()
+
+    def _open_monitor(self) -> None:
+        """Opens the headphones for Hear Myself, or says which did not open and why. It said "Couldn't open monitor" and
+        to check that they are plugged in, also when another program held them, and nothing was in the log."""
+        if self.engine.start_monitor(self._selected["monitor"]):
+            return
+        name = _short_device_name(self._label_for("monitor")) or "Your headphones"
+        why = self.engine.monitor_error or "Check that they are plugged in and ready."
+        applog.get_logger().warning("Hear Myself could not open the headphones: %s", why)
+        self._notify("warning", "Hear Myself couldn't open your headphones", f"{name}: {why} Your team still hears you.")
 
     def _check_ai_model(self) -> None:
         """The AI voice is on but its model did not load when the engine started. The output is silent on purpose
@@ -1483,8 +1589,12 @@ class EngineBridge(QObject):
             kept = f"A copy was kept as {aside.name}."
         except OSError:
             kept = ""
-        applog.get_logger().warning("Custom presets could not be loaded: %s", self._library.load_error)
-        self._notify("warning", "Custom presets could not be loaded", f"{self._library.load_error}. {kept}".strip())
+        why = self._library.load_error
+        if not why:  # only some of them
+            skipped = self._library.skipped
+            why = f"{skipped} of the presets in {path.name} " + ("is" if skipped == 1 else "are") + " damaged, or over the limit"
+        applog.get_logger().warning("Custom presets could not be loaded: %s", why)
+        self._notify("warning", "Custom presets could not be loaded", f"{why}. {kept}".strip())
 
     @pyqtSlot(str)
     def save_preset(self, name: str) -> None:
@@ -1755,6 +1865,13 @@ class EngineBridge(QObject):
         self._hk_conflicts.clear()
         self._hotkey_commit(persist=True, restored=True)
 
+    @pyqtSlot()
+    def _retry_hotkeys(self) -> None:
+        """A hotkey that another program had when V-COMMS started (often one that starts with Windows too, and lets go of
+        it, or is closed) stayed dead until V-COMMS was restarted, also long after the other program was gone."""
+        if self._hotkeys is not None and not self._hk_suspended and False in self._hk_registered.values():
+            self._hotkeys.retry()
+
     @pyqtSlot(object)
     def _on_hotkey_result(self, result: dict) -> None:
         """The listener thread's answer. Its table is the truth about what is bound now: a change Windows refused
@@ -1772,8 +1889,14 @@ class EngineBridge(QObject):
         for action in hk.ACTIONS:
             if action.hk_id in result["table"]:
                 cfg.hotkeys[action.id] = hk.from_table_entry(result["table"][action.hk_id])
-        registered = result["registered"]
+        registered, before = result["registered"], self._hk_registered
         self._hk_registered = {a.id: registered.get(a.hk_id) for a in hk.ACTIONS}
+        if kind == "retry":
+            for action_id, ok in self._hk_registered.items():
+                if ok and before.get(action_id) is False:
+                    label, combo = self._action_label(action_id), hk.combo_text(cfg.hotkeys.get(action_id, ""))
+                    applog.get_logger().info("Hotkey %s works now: %s is free again", action_id, combo)
+                    self._notify("info", f"{combo} works now", f"The other program let go of it: {label}.")
 
         requested = context.get("requested", {})
         for hk_id in result["reverted"]:
@@ -1844,7 +1967,9 @@ class EngineBridge(QObject):
             return
         in_idx, out_idx = self._selected["input"], self._selected["output"]
         if in_idx is None or out_idx is None:
-            self._notify("error", "Pick your devices", "Please select valid input and output devices.")
+            what = "microphone" if in_idx is None else "output device"
+            self._notify("error", f"No {what} found", eng.sound_system_error or
+                         f"Windows lists no {what}. Connect one, press Rescan devices, then run the test again.")
             return
 
         cfg = self.config
@@ -1896,7 +2021,13 @@ class EngineBridge(QObject):
     def load_profile(self, path: str) -> None:
         hotkeys_before = dict(self.config.hotkeys)
         if not eng.load_profile_into(self.config, Path(path)):
-            self._notify("error", "Couldn't load the profile", f"{Path(path).name} is not a valid V-COMMS profile.")
+            why = f"{Path(path).name} is not a valid V-COMMS profile."
+            try:
+                pr.parse_preset_file(Path(path))
+                why = (f"{Path(path).name} is a single preset. Add it on the Voice page, with Presets, Import preset.")
+            except pr.PresetError:
+                pass
+            self._notify("error", "Couldn't load the profile", why)
             return
         self._pending.clear()
         self._ai_load_next = None

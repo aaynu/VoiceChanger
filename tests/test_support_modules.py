@@ -305,6 +305,11 @@ def test_second_copy_is_detected_from_the_saved_last_error(monkeypatch):
         def GetLastError():
             return 0  # what a later call can see once something else has reset it
 
+        @staticmethod
+        def CloseHandle(handle):
+            closed.append(handle.value)
+
+    closed = []
     saved = {"error": 0}
     opened = []
     monkeypatch.setattr(wi.sys, "platform", "win32")
@@ -312,9 +317,73 @@ def test_second_copy_is_detected_from_the_saved_last_error(monkeypatch):
     monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error=False: opened.append((name, use_last_error)) or FakeKernel32, raising=False)
     monkeypatch.setattr(ctypes, "get_last_error", lambda: saved["error"], raising=False)
     assert wi.claim_instance() is False and opened == [("kernel32", True)]
+    assert closed == [1234] and wi._mutex_handle is None  # its own handle would keep the mutex alive after the other copy
     saved["error"] = 0
     FakeKernel32.CreateMutexW.__new__ = lambda cls, *_a: 99
-    assert wi.claim_instance() is True and wi._mutex_handle == 99
+    assert wi.claim_instance() is True and wi._mutex_handle == 99 and closed == [1234]
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 100.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def test_a_launch_right_after_exit_takes_over_from_the_copy_on_its_way_out(monkeypatch):
+    """The copy that was still ending held the mutex and no longer answered: the new one asked it for its window for 30
+    seconds and ended. Nothing opened."""
+    import val_voice_changer
+    import vcomms_main
+
+    clock, asked, ran, told = _Clock(), [], [], []
+    ends_at, answers = 103.0, False
+    monkeypatch.setattr(vcomms_main, "time", clock)
+    monkeypatch.setattr(vcomms_main, "_send", lambda command, timeout_ms=1500: asked.append(command) or answers)
+    monkeypatch.setattr(wi, "claim_instance", lambda: clock.now >= ends_at)
+    monkeypatch.setattr(wi, "message_box", told.append, raising=False)
+    monkeypatch.setattr(val_voice_changer, "main", lambda argv=None: ran.append(argv) or 0)
+    monkeypatch.setattr(appdata, "use_documents_as_working_dir", lambda: None)
+    monkeypatch.setattr(wi, "repair_autostart", lambda: False, raising=False)
+    assert vcomms_main.main([]) == 0
+    assert ran == [[]] and clock.now < 104.0 and set(asked) == {"show"} and not told
+    # a copy that is there and answers shows its window, and this one ends
+    clock.now, ends_at, answers = 100.0, 1e9, True
+    assert vcomms_main.main([]) == 0 and len(ran) == 1 and clock.now == 100.0
+    # one that never answers (frozen): said, instead of a double click that does nothing
+    answers = False
+    assert vcomms_main.main([]) == 0 and len(ran) == 1 and 129.0 < clock.now < 132.0
+    assert len(told) == 1 and "does not answer" in told[0]
+    assert vcomms_main.main(["--background"]) == 0 and len(told) == 1  # at sign-in: nothing to show, nothing to say
+
+
+def test_quit_reaches_a_copy_that_is_still_starting(monkeypatch):
+    """--quit asked once: a copy that was still loading did not hear it, and the installer ran into its files."""
+    import vcomms_main
+
+    clock, asked, running = _Clock(), [], [True]
+
+    def send(command, timeout_ms=1500):
+        asked.append((command, clock.now))
+        if clock.now < 102.0:
+            return False  # its window is not there yet
+        running.clear()
+        return True
+
+    monkeypatch.setattr(vcomms_main, "time", clock)
+    monkeypatch.setattr(vcomms_main, "_send", send)
+    monkeypatch.setattr(wi, "instance_running", lambda: bool(running))
+    assert vcomms_main.main(["--quit"]) == 0 and not running and clock.now < 103.0
+    assert vcomms_main.main(["--quit"]) == 0 and len({c for c, _ in asked}) == 1  # none running
+    # once it has answered it is not asked again while it ends, and one that never ends is not waited for without end
+    running.append(True)
+    asked.clear()
+    monkeypatch.setattr(vcomms_main, "_send", lambda command, timeout_ms=1500: asked.append(command) or True)
+    assert vcomms_main.main(["--quit"]) == 1 and asked == ["quit"]
 
 
 def test_window_icon_handles_keep_all_64_bits(monkeypatch):
@@ -381,10 +450,68 @@ def test_the_exes_icon_is_only_put_on_the_window_in_the_built_exe(monkeypatch):
     assert vvc.apply_native_window_icons(Window()) is False  # never stops the app from starting
 
 
+class _FakeWinreg:
+    """The registry as winintegration uses it: keys of named values, by path."""
+
+    HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_QUERY_VALUE, REG_SZ = "HKCU", 2, 1, 1
+
+    def __init__(self, keys):
+        self.keys = keys
+
+    @contextmanager
+    def OpenKey(self, hive, path, reserved=0, access=1):  # noqa: N802
+        if path not in self.keys:
+            raise FileNotFoundError(2, "no such key")
+        yield (path, access)
+
+    @contextmanager
+    def CreateKey(self, hive, path):  # noqa: N802
+        self.keys.setdefault(path, {})
+        yield (path, 3)
+
+    def QueryValueEx(self, key, name):  # noqa: N802
+        if name not in self.keys[key[0]]:
+            raise FileNotFoundError(2, "no such value")
+        return self.keys[key[0]][name], 1
+
+    def SetValueEx(self, key, name, reserved, kind, value):  # noqa: N802
+        assert key[1] & self.KEY_SET_VALUE, "the key was opened for reading"
+        self.keys[key[0]][name] = value
+
+    def DeleteValue(self, key, name):  # noqa: N802
+        if name not in self.keys[key[0]]:
+            raise FileNotFoundError(2, "no such value")
+        del self.keys[key[0]][name]
+
+
+def test_start_with_windows_follows_v_comms_to_another_folder(monkeypatch, tmp_path):
+    """The Run entry named the folder V-COMMS used to be in: Settings said On, and nothing started at sign-in."""
+    old, new = tmp_path / "Downloads" / "V-COMMS.exe", tmp_path / "Games" / "V-COMMS.exe"
+    new.parent.mkdir()
+    new.write_bytes(b"")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(new))
+    run = {wi.APP_NAME: f'"{old}" {wi.BACKGROUND_ARG}', "Other": '"C:\\gone.exe"'}
+    disabled = {wi.APP_NAME: b"\x03" + bytes(11)}
+    monkeypatch.setattr(wi, "_winreg", lambda: _FakeWinreg({wi.RUN_KEY: run, wi.STARTUP_APPROVED_KEY: disabled}))
+    assert wi.repair_autostart() is True
+    assert run == {wi.APP_NAME: f'"{new}" {wi.BACKGROUND_ARG}', "Other": '"C:\\gone.exe"'}
+    assert disabled and wi.autostart_enabled() is False  # switched off in Task Manager: it stays off
+    disabled.clear()
+    assert wi.autostart_enabled() is True and wi.repair_autostart() is False
+    old.parent.mkdir()
+    old.write_bytes(b"")
+    run[wi.APP_NAME] = f'"{old}" {wi.BACKGROUND_ARG}'
+    assert wi.repair_autostart() is False and str(old) in run[wi.APP_NAME]  # another copy that is there: the player's choice
+    del run[wi.APP_NAME]
+    assert wi.repair_autostart() is False and wi.APP_NAME not in run  # off stays off
+    assert wi.set_autostart(True) and str(new) in run[wi.APP_NAME] and wi.set_autostart(False) and wi.APP_NAME not in run
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="on Windows these write the real Run key and open Settings")
 def test_windows_helpers_are_safe_elsewhere():
     assert wi.claim_instance() is True and wi.instance_running() is False
-    assert wi.autostart_enabled() is False and wi.set_autostart(True) is False
+    assert wi.autostart_enabled() is False and wi.set_autostart(True) is False and wi.repair_autostart() is False
     assert wi.cable_status() == {"input": "unknown", "output": "unknown"} and wi.mic_privacy() == "unknown"
     assert wi.open_uri("ms-settings:sound") is False
     cmd = wi.launch_command()
@@ -577,10 +704,76 @@ def test_a_hubert_download_that_drops_picks_up_where_it_stopped(isolated_home, q
         assert _DroppingHandler.asked == [None, f"bytes={a}-"]
         worker.dest_path.unlink()
 
-        cuts = sorted(rnd.sample(range(1000, len(good) - 1000), hd.RESUME_TRIES + 1))
-        worker, results, _ = download(cuts + [], mirrors=("/model", "/model"))  # this mirror keeps dropping: the next
+        # this mirror stops delivering: the next one, which has the same file, goes on from there
+        monkeypatch.setattr(hd, "RETRY_WAITS_S", (0.0, 0.02, 0.02))
+        worker, results, _ = download([a, a, a, a], mirrors=("/model", "/model"))
         assert results[0][0] is True and worker.dest_path.read_bytes() == good
-        assert _DroppingHandler.asked.count(None) == 2  # the second mirror started from the top
+        assert _DroppingHandler.asked == [None] + 4 * [f"bytes={a}-"]
+        worker.dest_path.unlink()
+        # ... and with none that delivers it ends, with the network's reason and nothing left behind
+        worker, results, _ = download([a] * 9, mirrors=("/model", "/model"))
+        assert len(results) == 1 and not results[0][0] and hd.NO_MIRROR_MESSAGE in results[0][1]
+        assert len(_DroppingHandler.asked) == 5 and not worker.dest_path.with_suffix(".tmp").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_wifi_gone_for_a_few_seconds_does_not_throw_the_download_away(isolated_home, qapp, monkeypatch):
+    """The tries to go on followed one another at once: all of them failed while the connection came back, and up to 360
+    MB were thrown away. They wait now, longer each time, and count again from the start once it goes on."""
+    import hubert_downloader as hd
+
+    good = os.urandom(600_000)
+    monkeypatch.setattr(hd, "HUBERT_SHA256", hashlib.sha256(good).hexdigest())
+    monkeypatch.setattr(hd, "MIN_MODEL_BYTES", 1000)
+    monkeypatch.setattr(hd, "PROGRESS_BYTES", 50_000, raising=False)
+    clock = _Clock()
+    offline, outages, lost = [], [], []  # when the connection is gone, on that clock; how long each time; the MB it had
+
+    def interrupted(mb):
+        if mb not in lost:
+            offline[:] = [(clock.now, clock.now + outages.pop(0))]
+        lost.append(mb)
+
+    real_open = hd.urllib.request.urlopen
+
+    def urlopen(request, timeout=None):
+        if any(start <= clock.now < end for start, end in offline):
+            raise urllib.error.URLError("[Errno 11001] getaddrinfo failed")
+        return real_open(request, timeout=timeout)
+
+    monkeypatch.setattr(hd.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(hd, "time", clock, raising=False)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DroppingHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(hd, "HUBERT_MIRRORS", [f"http://127.0.0.1:{server.server_address[1]}/model"])
+    _DroppingHandler.body, _DroppingHandler.ranges, _DroppingHandler.asked = good, True, []
+    try:
+        # gone once for 12 s, and twice for longer than all the tries of one time last together with the other's
+        for cuts, gone in (([200_000], [12.0]), ([200_000, 400_000], [40.0, 60.0])):
+            _DroppingHandler.cuts, outages[:] = list(cuts), gone
+            lost.clear(), offline.clear()
+            worker = hd.HuBERTDownloadWorker()
+            results, got, began = [], [], clock.now
+            worker.finished.connect(lambda ok, msg: results.append((ok, msg)))
+            worker.interrupted.connect(interrupted)
+            worker.progress.connect(lambda pct, mb, total: got.append(mb))
+            worker.run()
+            assert results == [(True, "HuBERT ContentVec base model verified and installed successfully.")], results
+            assert worker.dest_path.read_bytes() == good and clock.now - began >= sum(gone)
+            assert abs(lost[0] - 200_000 / 2**20) < 1e-6 and got == sorted(got) and len(set(lost)) == len(cuts)
+            worker.dest_path.unlink()
+        # Cancel does not wait for the next try
+        _DroppingHandler.cuts, outages[:], results = [200_000], [1e9], []
+        lost.clear(), offline.clear()
+        worker = hd.HuBERTDownloadWorker()
+        worker.finished.connect(lambda ok, msg: results.append((ok, msg)))
+        worker.interrupted.connect(interrupted)
+        worker.interrupted.connect(lambda mb: worker.cancel() if len(lost) == 3 else None)
+        began = clock.now
+        worker.run()
+        assert not results and clock.now - began < 5.0 and not worker.dest_path.with_suffix(".tmp").exists()
     finally:
         server.shutdown()
         server.server_close()

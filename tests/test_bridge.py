@@ -257,6 +257,109 @@ def test_hear_myself_on_the_cable_is_refused(bridge):
     bridge.call("toggle_engine")
 
 
+def test_a_start_without_a_virtual_cable_says_that_no_game_hears_it(isolated_home, fake_sd, qapp):
+    """The window said Live while the changed voice came out of the speakers and the team heard nothing."""
+    cables = [d for d in fake_sd.devices if "CABLE" in d["name"]]
+    for device in cables:
+        device["name"] = "Line (Mixer)"
+        device["max_input_channels"] = device["max_output_channels"] = 0
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["title"] == "No virtual cable found")
+        assert "Speakers" in note["text"] and "vb-audio.com" in note["text"]
+        assert b.last("engine_state_changed")["state"] == "running"  # it runs all the same: the player can listen to it
+        for _ in range(2):  # said once: from now on it is what the player has
+            b.call("toggle_engine")
+        pump(timeout=0.2)
+        assert len([n for n in b.notes("warning") if n["title"] == "No virtual cable found"]) == 1
+    finally:
+        b.close()
+
+
+def test_the_games_end_of_the_cable_picked_as_the_microphone_is_told(bridge):
+    """CABLE Output is in the microphone list and its name invites it: V-COMMS heard its own output, not the player."""
+    title = "That is not your microphone"
+    bridge.call("select_device", "input", 0)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    pump(timeout=0.1)
+    assert not [n for n in bridge.notes("warning") if n["title"] in (title, "No virtual cable found")]
+    bridge.call("select_device", "input", 3)
+    assert "pick the microphone you talk into" in bridge.wait("notify", where=lambda n: n["title"] == title)["text"]
+    bridge.call("toggle_engine")
+    bridge.call("select_device", "output", 1)  # the speakers: no loop
+    pump(timeout=0.1)
+    assert len([n for n in bridge.notes("warning") if n["title"] == title]) == 1
+    # a buffer size picked while the engine runs: the box changes, the sound does not
+    bridge.call("set_block_size", 128)
+    assert not bridge.notes("info")
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "running")
+    bridge.call("set_block_size", 512)
+    bridge.wait("notify", where=lambda n: n["title"] == "Applies at the next start" and "buffer size" in n["text"])
+    bridge.call("set_block_size", 512)
+    bridge.call("set_block_size", 128)  # what is running
+    pump(timeout=0.1)
+    assert len(bridge.notes("info")) == 1
+    bridge.call("toggle_engine")
+
+
+def test_a_microphone_that_sends_only_silence_is_told(isolated_home, fake_sd, qapp, watched_by_hand, monkeypatch):
+    """Muted in Windows, with its own button, or kept from V-COMMS by Windows' privacy settings, a microphone opens like
+    any other and sends silence: the window said Live, and nobody heard the player."""
+    import engine_bridge
+    import winintegration as wi
+
+    monkeypatch.setattr(engine_bridge, "MIC_SILENT_AFTER_S", 0.05, raising=False)
+    privacy, title = ["ok"], "Nothing comes from your microphone"
+    monkeypatch.setattr(wi, "mic_privacy", lambda: privacy[0])
+    rng = np.random.default_rng(1)
+
+    def listen(b, level):
+        stream = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        for _ in range(3):
+            stream.run_block((level * rng.standard_normal((256, stream.kwargs["channels"][0]))).astype(np.float32))
+            time.sleep(0.03)
+        stream.run_block(np.zeros((256, stream.kwargs["channels"][0]), np.float32))
+        b.call("_check_audio_alive")
+        pump(timeout=0.1)
+        return [n["text"] for n in b.notes("warning") if n["title"] == title]
+
+    def restart(b):
+        starts = len(b.got["engine_state_changed"])
+        b.call("toggle_engine")
+        b.call("toggle_engine")
+        assert pump(lambda: len(b.got["engine_state_changed"]) >= starts + 3 and b.obj.engine.is_running)
+
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert listen(b, 3e-5) == []  # the noise of a quiet, open microphone (-90 dBFS)
+        restart(b)
+        told = listen(b, 0.0)
+        assert len(told) == 1 and "Microphone (Realtek Audio) has sent only silence" in told[0] and "mute button" in told[0]
+        assert len(listen(b, 0.0)) == 1  # once per start
+        assert len(listen(b, 0.1)) == 1  # it sounds after all: one that is silent until somebody talks
+        restart(b)
+        assert len(listen(b, 0.0)) == 1  # ... and is not told about again
+        privacy[0] = "desktop_apps_off"
+        restart(b)
+        told = listen(b, 0.0)
+        assert len(told) == 2 and "Let desktop apps access your microphone" in told[1]
+        b.call("toggle_engine")
+        fake_sd.fail_open = "Error starting stream: Unanticipated host error [PaErrorCode -9999]: 'UNKNOWN ERROR'"
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["title"] == "Couldn't start the audio engine")
+        assert "Let desktop apps access your microphone" in note["text"]
+    finally:
+        fake_sd.fail_open = ""
+        b.close()
+
+
 def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_sd):
     """Picking the cable or headphones that will not open, while Hear Myself plays, used to go silent with no word."""
     bridge.call("set_flag", "hear_myself", True)
@@ -268,8 +371,15 @@ def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_s
     assert bridge.obj.engine.monitor_stream is None
     fake_sd.fail_open = "Device in use"
     bridge.call("select_device", "monitor", 4)  # headphones that refuse to open
-    bridge.wait("notify", where=lambda n: n["title"] == "Couldn't open monitor")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Hear Myself couldn't open your headphones")
+    assert "Headphones" in note["text"] and "still hears you" in note["text"]
     fake_sd.fail_open = ""
+    fake_sd.busy = {4}  # a music program holds them on its own: say that, not to plug them in
+    bridge.call("set_flag", "hear_myself", False)
+    bridge.call("set_flag", "hear_myself", True)
+    note = bridge.wait("notify", count=2, where=lambda n: n["title"] == "Hear Myself couldn't open your headphones")
+    assert "Another program is using this device" in note["text"]
+    fake_sd.busy = set()
     bridge.call("select_device", "monitor", 4)
     assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
     assert bridge.obj.engine.monitor_stream.kwargs["device"] == 4
@@ -389,6 +499,74 @@ def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home
         b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
     finally:
         b.close()
+
+
+def test_a_launch_without_the_windows_audio_service_says_so_and_recovers(isolated_home, qapp, monkeypatch):
+    """The service stopped or still starting at launch: the window opens, says why there are no devices, and Rescan or
+    Start look again."""
+    from fakes import FakeSoundDevice
+
+    why = "Windows' sound system does not answer. The Windows Audio service is not running. Restart the PC."
+    sd, up = FakeSoundDevice(), []
+
+    def load():
+        if up and not eng.SOUNDDEVICE_AVAILABLE:
+            eng.sd, eng.SOUNDDEVICE_AVAILABLE, eng.sound_system_error = sd, True, ""
+        return eng.SOUNDDEVICE_AVAILABLE
+
+    for name, value in (("sd", None), ("SOUNDDEVICE_AVAILABLE", False), ("sound_system_error", why),
+                        ("load_sound_system", load)):
+        monkeypatch.setattr(eng, name, value)
+    b = Bridge()
+    try:
+        assert b.wait("notify", where=lambda n: n["title"] == "No sound devices")["text"] == why
+        assert b.last("devices_changed")["inputs"] == []
+        b.call("toggle_engine")
+        assert b.wait("notify", where=lambda n: n["title"] == "Couldn't start the audio engine")["text"] == why
+        b.call("rescan_devices")
+        b.wait("notify", count=2, where=lambda n: n["title"] == "No sound devices")
+        assert not b.notes("info")
+        up.append(True)  # the service is back
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert sd.streams[-1].kwargs["device"] == (0, 2)
+        b.call("toggle_engine")
+        assert pump(lambda: b.last("engine_state_changed")["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_a_sound_system_that_does_not_come_back_is_no_error_at_every_look(bridge, fake_sd, watched_by_hand, monkeypatch):
+    """PortAudio is restarted to find a device again. With the Windows Audio service down it stayed shut down, and asking
+    it for the devices raised: "Something went wrong" at every try, and Start and Rescan did nothing."""
+    down = [True]
+
+    def initialize():
+        if down:
+            raise RuntimeError("Error initializing PortAudio: 'AUDCLNT_E_SERVICE_NOT_RUNNING' [WASAPI error]")
+        fake_sd.initialized = True
+
+    def query_devices(device=None, _real=fake_sd.query_devices):
+        assert fake_sd.initialized, "PortAudio not initialized [PaErrorCode -10000]"
+        return _real(device)
+
+    monkeypatch.setattr(fake_sd, "_initialize", initialize)
+    monkeypatch.setattr(fake_sd, "query_devices", query_devices)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    _lose_the_device(bridge, fake_sd)
+    for _ in range(3):
+        bridge.call("_check_audio_alive")
+    assert pump(lambda: bridge.last("devices_changed")["inputs"] == [])
+    assert bridge.last("engine_state_changed")["state"] == "waiting"
+    assert [n["title"] for n in bridge.notes("error")] == ["Your audio device stopped"]
+    bridge.call("rescan_devices")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "No sound devices")
+    assert "Windows Audio service is not running" in note["text"]
+    down.clear()  # the service is back
+    bridge.call("_check_audio_alive")
+    bridge.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+    assert bridge.last("engine_state_changed")["state"] == "running" and len(bridge.last("devices_changed")["inputs"]) > 1
 
 
 def test_the_other_of_two_same_microphones_is_not_taken_for_the_unplugged_one(isolated_home, fake_sd, qapp, watched_by_hand):
@@ -884,6 +1062,44 @@ def test_a_device_picked_while_waiting_is_tried_at_once_and_a_reset_ends_the_wai
         b.close()
 
 
+def test_start_with_no_microphone_at_all_goes_on_waiting_for_it(isolated_home, fake_sd, qapp, watched_by_hand):
+    """The headset was the only microphone. Start while V-COMMS waited for it ended the wait with "Please select valid
+    input and output devices.": the window still said waiting, and plugging the headset in started nothing."""
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        name = b.obj._label_for("input").split(" [")[0]
+        plugged_in = [dict(d) for d in fake_sd.devices]
+        _lose_the_device(b, fake_sd)
+        for device in fake_sd.devices:
+            device["max_input_channels"] = 0
+        b.call("_check_audio_alive")
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["title"] == "No microphone found")
+        assert name in note["text"] and "starts by itself" in note["text"]
+        b.call("run_path_test")
+        note = b.wait("notify", count=2, where=lambda n: n["title"] == "No microphone found")
+        assert "Rescan devices" in note["text"]
+        assert b.last("engine_state_changed")["state"] == "waiting"
+        fake_sd.devices[:] = plugged_in
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert b.last("engine_state_changed")["state"] == "running"
+        # stopped by hand and unplugged again: nothing waits, and the message says to press Start
+        b.call("toggle_engine")
+        for device in fake_sd.devices:
+            device["max_input_channels"] = 0
+        b.call("rescan_devices")
+        b.call("toggle_engine")
+        note = b.wait("notify", count=3, where=lambda n: n["title"] == "No microphone found")
+        assert "press Start again" in note["text"] and b.last("engine_state_changed")["state"] == "stopped"
+        assert not b.obj._recovering
+    finally:
+        b.close()
+
+
 def test_a_start_by_hand_while_waiting_for_the_device_ends_the_wait(isolated_home, fake_sd, qapp, watched_by_hand):
     b = Bridge()
     try:
@@ -1021,6 +1237,11 @@ def test_profile_save_and_load(bridge, isolated_home):
     path.write_text("{ broken")
     bridge.call("load_profile", str(path))
     bridge.wait("notify", where=lambda n: n["title"] == "Couldn't load the profile")
+    exported = isolated_home / "Mine.json"  # the other file V-COMMS writes: say what it is and where it goes
+    exported.write_text(pr.export_text("Mine", eng.VoiceParameters()), encoding="utf-8")
+    bridge.call("load_profile", str(exported))
+    note = bridge.wait("notify", count=2, where=lambda n: n["title"] == "Couldn't load the profile")
+    assert "is a single preset" in note["text"] and "Voice page" in note["text"]
 
 
 def test_a_profile_that_turns_hear_myself_on_opens_the_headphones(bridge, isolated_home):
@@ -1076,6 +1297,45 @@ def test_reset_closes_the_hear_myself_headphones(bridge):
     assert pump(lambda: monitor.closed and bridge.obj.engine.monitor_stream is None)
     assert bridge.obj.engine.is_running  # the main streams keep going
     bridge.call("toggle_engine")
+
+
+def test_presets_that_cannot_be_read_are_told_and_kept_in_a_copy(isolated_home, fake_sd, qapp):
+    """Single damaged entries of the library were left out without a word, and erased at the next save."""
+    path = appdata.profile_path().with_name(pr.LIBRARY_FILENAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = [{"name": "Good", "params": {"pitch_semitones": 2}}, {"name": "Broken", "params": {"pitch_semitones": "x"}}]
+    text = json.dumps({"format": pr.LIBRARY_FORMAT, "version": 1, "presets": entries})
+    path.write_text(text, encoding="utf-8")
+    b = Bridge()
+    try:
+        note = b.wait("notify", where=lambda n: n["title"] == "Custom presets could not be loaded")
+        assert note["text"].startswith("1 of the presets in custom_presets.json is damaged") and ".bad" in note["text"]
+        assert b.obj._library.names() == ["Good"]
+        b.call("save_preset", "New")
+        assert pump(lambda: b.obj._library.names() == ["Good", "New"])
+        assert "Broken" not in path.read_text(encoding="utf-8")
+        assert path.with_name(path.name + ".bad").read_text(encoding="utf-8") == text
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("content", ["{ cut off", "{}", None])
+def test_a_startup_profile_that_cannot_be_read_is_told(isolated_home, fake_sd, qapp, content):
+    """V-COMMS started with other devices, hotkeys and another voice than the profile's, without a word."""
+    path = appdata.profile_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    b = Bridge()
+    try:
+        b.wait("ready")
+        pump(timeout=0.2)
+        titles = [n["title"] for n in b.notes("warning")]
+        assert titles == (["Your startup profile could not be read"] if content is not None else [])
+        assert b.last("profile_changed")["autoloaded"] is False
+        assert content is None or path.read_text(encoding="utf-8") == content  # left as it is, for the player to look at
+    finally:
+        b.close()
 
 
 def test_startup_profile_is_autoloaded(isolated_home, fake_sd, qapp):
@@ -1736,6 +1996,30 @@ def slow_models(monkeypatch):
     models = SlowModels(monkeypatch)
     yield models
     models.go.set()
+
+
+def test_a_hotkey_in_use_by_another_program_is_tried_again(bridge, monkeypatch):
+    table = hk.to_table(bridge.obj.config.hotkeys)
+    mute, tries = eng.Win32HotkeyListener.HK_MUTE, []
+    monkeypatch.setattr(bridge.obj._hotkeys, "retry", lambda: tries.append(1), raising=False)
+
+    def answer(kind, free):
+        bridge.obj._hotkey_result.emit({"token": None, "kind": kind, "suspended": False, "table": table, "errors": {mute: 1409},
+                                        "registered": {i: i != mute or free for i, c in table.items() if c},
+                                        "reverted": [], "error": ""})
+
+    bridge.call("_retry_hotkeys")
+    answer("startup", free=False)
+    bridge.wait("notify", where=lambda n: n["title"] == "Some hotkeys are unavailable")
+    assert not tries
+    bridge.call("_retry_hotkeys")
+    assert pump(lambda: len(tries) == 1)
+    answer("retry", free=True)
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Ctrl + Alt + F10 works now")
+    assert note["level"] == "info" and len(bridge.notes("info")) == 1
+    bridge.call("_retry_hotkeys")  # all of them work: nothing to try
+    pump(timeout=0.1)
+    assert len(tries) == 1
 
 
 def test_the_mute_hotkey_works_while_an_ai_voice_model_loads(bridge, onnx_models, slow_models):

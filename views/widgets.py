@@ -402,10 +402,12 @@ class Toasts:
             "error": InfoBarIcon.ERROR,
             "warning": InfoBarIcon.WARNING,
         }.get(level, InfoBarIcon.INFORMATION)
+        # The same message again takes the place of the one on screen. A headset with a loose plug, or a button pressed
+        # again, used to fill all four places with one message and push out the others, unread
+        for bar in [b for b in self._bars if (b.icon, b.title, b.content) == (icon, title, text)]:
+            self._drop(bar)
         while len(self._bars) >= self.MAX_VISIBLE:
-            oldest = self._bars[0]
-            oldest.close()
-            self._forget(oldest)  # does nothing when closing it already removed it
+            self._drop(self._bars[0])
         bar = PlainInfoBar(icon, title, text, Qt.Orientation.Horizontal, True, -1, InfoBarPosition.NONE, self._window)
         bar.setGraphicsEffect(None)  # InfoBar keeps an opacity effect attached, which forces offscreen rendering
         bar.closedSignal.connect(lambda b=bar: self._forget(b))
@@ -432,6 +434,10 @@ class Toasts:
         for bar in self._bars:
             bar.move(max(self._window.width() - bar.width() - self.MARGIN, 0), y)
             y += bar.height() + GAP_SM
+
+    def _drop(self, bar: InfoBar) -> None:
+        bar.close()
+        self._forget(bar)  # does nothing when closing it already removed it
 
     def _forget(self, bar: InfoBar) -> None:
         if bar in self._bars:
