@@ -1151,6 +1151,25 @@ def test_reset_closes_the_hear_myself_headphones(bridge):
     bridge.call("toggle_engine")
 
 
+@pytest.mark.parametrize("content", ["{ cut off", "{}", None])
+def test_a_startup_profile_that_cannot_be_read_is_told(isolated_home, fake_sd, qapp, content):
+    """V-COMMS started with other devices, hotkeys and another voice than the profile's, without a word."""
+    path = appdata.profile_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    b = Bridge()
+    try:
+        b.wait("ready")
+        pump(timeout=0.2)
+        titles = [n["title"] for n in b.notes("warning")]
+        assert titles == (["Your startup profile could not be read"] if content is not None else [])
+        assert b.last("profile_changed")["autoloaded"] is False
+        assert content is None or path.read_text(encoding="utf-8") == content  # left as it is, for the player to look at
+    finally:
+        b.close()
+
+
 def test_startup_profile_is_autoloaded(isolated_home, fake_sd, qapp):
     cfg = eng.AppConfig(active_preset="Female Husky (Low)", current_params=eng.preset_parameters("Female Husky (Low)"))
     appdata.roaming_dir().mkdir(parents=True, exist_ok=True)

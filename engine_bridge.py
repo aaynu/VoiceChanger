@@ -342,6 +342,17 @@ class EngineBridge(QObject):
         if eng.sound_system_error:  # the lists on the Devices page are empty: say why
             applog.get_logger().warning("No sound system: %s", eng.sound_system_error)
             self._notify("error", "No sound devices", eng.sound_system_error)
+        if self._profile_path.is_file() and not self._profile_autoloaded:
+            # As for the presets and the hotkeys: V-COMMS came up with other devices, hotkeys and another voice than the
+            # profile's, and nothing anywhere said that the file had not been used
+            name = self._profile_path.name
+            applog.get_logger().warning("%s could not be read; the settings last used apply", self._profile_path)
+            self._notify(
+                "warning",
+                "Your startup profile could not be read",
+                f"{name} is damaged or is not a profile, so V-COMMS starts with the settings you used last. To replace it, "
+                "save a profile over it on the Settings page.",
+            )
         if self._library.load_error:
             self._set_damaged_library_aside()
         if self._hk_file_unreadable:
