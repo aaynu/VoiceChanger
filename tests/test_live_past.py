@@ -115,7 +115,7 @@ def test_the_voice_follows_the_pitch_model(voices, monkeypatch, quick):
     s.set_quick(quick)
     assert s.load_model(str(voices / "voice.onnx"))[0]
     try:
-        assert s._pitch_model is not None and logs["loads"] == 3 and s.TOTAL_FRAMES_100HZ == 200
+        assert s._pitch_model is not None and logs["loads"] == 4 and s.TOTAL_FRAMES_100HZ == 200
         s.set_pitch(12.0)
         out = say(s)
         assert s.error_count == 0, s.last_error
@@ -216,6 +216,73 @@ def test_a_tail_too_short_for_a_chunk_is_not_trusted(voices, monkeypatch):
     s.unload()
 
 
+def test_a_tail_longer_than_what_it_hears_is_all_of_it(voices, monkeypatch):
+    """A slow graphics card (and the CPU) gives a voice 260 ms: one made to play the last 400 of what it hears plays all of
+    it then, and was read as if it had left the past out."""
+    build_rvc(voices / "tail.onnx", tail=40)
+    s, _logs = gpu_streamer(monkeypatch)
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "_slow_gpu", True)
+    assert s.load_model(str(voices / "tail.onnx"))[0]
+    try:
+        assert s.TOTAL_FRAMES_100HZ == 26 and s._tail_frames == 0
+        out = say(s, f0=150.0)
+        assert s.error_count == 0 and abs(streamed_freq(out, 60000) - 150.0) < 8.0, s.last_error
+    finally:
+        s.unload()
+
+
+def test_the_voice_is_opened_for_the_one_length_it_hears(voices, monkeypatch):
+    """On an RTX 5060 a session that had heard one length took three to five times as long for every other: each length is
+    tried in a session of its own, made for it, and the voice plays in one that has heard nothing else."""
+    s, _logs = gpu_streamer(monkeypatch)
+    opened, heard = s._open_session, []
+
+    def open_session(path, fixed=None):
+        session = opened(path, fixed)
+        if path.endswith("voice.onnx"):
+            run, lengths = session.run, []
+            heard.append((fixed, lengths))
+
+            def timed(names, feed):
+                lengths.append(feed["phone"].shape[1])
+                time.sleep(lengths[-1] * 0.00013)
+                return run(names, feed)
+
+            session.run = timed
+        return session
+
+    s._open_session = open_session
+    assert s.load_model(str(voices / "voice.onnx"))[0]
+    try:
+        say(s, 0.8)
+        assert [fixed for fixed, _lengths in heard] == [None, {"T": 200}, {"T": 100}]
+        assert [sorted(set(lengths)) for _fixed, lengths in heard] == [[], [200], [100]]
+    finally:
+        s.unload()
+
+
+def test_a_voice_that_cannot_take_a_fixed_length_still_plays(voices, monkeypatch):
+    s, _logs = gpu_streamer(monkeypatch)
+    opened = s._open_session
+
+    def open_session(path, fixed=None):
+        session = opened(path, fixed)
+        if fixed and "T" in fixed:
+            def broken(_names, _feed):
+                raise RuntimeError("shapes")
+
+            session.run = broken
+        return session
+
+    s._open_session = open_session
+    assert s.load_model(str(voices / "voice.onnx"))[0]
+    try:
+        out = say(s)
+        assert s.TOTAL_FRAMES_100HZ == 200 and s.error_count == 0 and abs(streamed_freq(out, 60000) - 300.0) < 8.0
+    finally:
+        s.unload()
+
+
 def test_an_export_of_one_length_keeps_the_usual_past(voices, monkeypatch):
     build_rvc(voices / "fixed.onnx", frames=26)
     s, logs = gpu_streamer(monkeypatch)
@@ -270,7 +337,7 @@ def test_switching_the_quicker_voice_needs_no_new_shapes(voices, monkeypatch):
             assert s.hop_samples == (3840 if quick else 7680) and s.error_count == 0, s.last_error
             assert {f["source"].shape[-1] for f in logs["hubert"] if "source" in f} == {32080}
             assert {f["phone"].shape for f in logs["voice"]} == {(1, 200, 768)}
-        assert logs["loads"] == 3
+        assert logs["loads"] == 4
     finally:
         s.unload()
 

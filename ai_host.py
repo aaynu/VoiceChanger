@@ -178,6 +178,10 @@ class RemoteSession:
     def run(self, output_names, feed: dict) -> list:
         return self._host.call("run", self._key, output_names, feed, timeout=self.timeout)
 
+    def close(self) -> None:
+        """Frees the model's memory. Only while a newer one is loaded: DirectML crashes when the newest is let go."""
+        self._host.call("close", self._key, timeout=RUN_TIMEOUT_S)
+
 
 def _command() -> Tuple[List[str], Dict[str, str]]:
     """The command line that starts the other side (without the pipe's handle), and its environment."""
@@ -408,6 +412,9 @@ def serve(conn, rt) -> None:
                     "outputs": describe_nodes(session.get_outputs()),
                     "providers": list(session.get_providers()),
                 }
+            elif kind == "close":
+                sessions.pop(args[0], None)
+                answer = None
             elif kind == "loaded":
                 if not cpu_threads:  # (on the CPU the weights are read for every conversion)
                     release_memory()

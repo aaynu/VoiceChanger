@@ -2738,8 +2738,11 @@ class ONNXVoiceStreamer:
                 on_gpu = self.session.get_providers()[0] != "CPUExecutionProvider"
                 self._long_past = on_gpu and not ONNXVoiceStreamer._slow_gpu
                 self._tail_frames = self._frames_played()
-                self._long_frames = self._longest_past() if self._long_past else 0
+                inputs = None  # (these keep a session of this process alive)
+                self._long_frames = self._open_for_the_past(model_path) if on_gpu else 0
                 self._size_chunks()
+                if self._tail_frames >= self.TOTAL_FRAMES_100HZ:
+                    self._tail_frames = 0  # it hears no more than it plays
                 past = len(self._ctx_16k)
                 self.hubert_session = self._open_session(
                     hubert_path, {self.HUBERT_LENGTH_NAME: past + self.CHUNK_SAMPLES_16K + self.HUBERT_EXTRA_16K}
@@ -2766,7 +2769,7 @@ class ONNXVoiceStreamer:
                     if test_ms > self.SLOW_CONVERT_MS and self._long_past:
                         # (loaded again from scratch: DirectML crashes when the newer of two sessions is let go)
                         ONNXVoiceStreamer._slow_gpu = True
-                        inputs = h_inps = None  # (these keep a session of this process alive)
+                        h_inps = None  # (these keep a session of this process alive)
                         return self.load_model(model_path)
                     self._convert_peak_ms = 0.0
                     self._update_preroll(test_ms)
@@ -2815,27 +2818,57 @@ class ONNXVoiceStreamer:
         enough = type(self).CHUNK_FRAMES_100HZ + 2 + 8
         return int(frames) if name.startswith(self.TAIL_OUTPUT) and frames.isdigit() and int(frames) >= enough else 0
 
-    def _longest_past(self) -> int:
-        """The most of LONG_FRAMES the voice model converts quickly enough, or 0. Before the other models are loaded: the
-        lengths they are compiled for depend on it."""
-        for frames in self.LONG_FRAMES:
-            feats = np.zeros((1, frames, 768), dtype=np.float32)
-            f0 = np.full((1, frames), 200.0, dtype=np.float32)
+    def _open_for_the_past(self, model_path: str) -> int:
+        """Opens the voice model again, for the one length it is going to hear: the most of LONG_FRAMES it converts quickly
+        enough, else TOTAL_FRAMES_100HZ. Returns which of LONG_FRAMES that is, or 0. DirectML makes one GPU program of a
+        model of known sizes. Left open, a voice took 24 ms for 2 s against 12.8, and once a session had heard one length
+        every other one took it three to five times as long, so each length is timed in a session of its own. Before the
+        other models are loaded: the lengths they are compiled for depend on it."""
+        free, one_length = [], False
+        for node, (_name, kind, _dtype, _channels) in zip(self.session.get_inputs(), self._rvc_inputs):
+            axis = {"feats": 1, "coarse": 1, "f0": 1, "noise": 2}.get(kind, 9)
+            size = (list(getattr(node, "shape", None) or []) + [None] * 10)[axis]
+            if isinstance(size, str) and size:
+                free.append(size)
+            one_length = one_length or (kind == "feats" and isinstance(size, int))
+        node = None  # (it keeps a session of this process alive)
+        if one_length:
+            return 0
+        ms_per_frame = 0.0
+        for frames in self.LONG_FRAMES if self._long_past else ():
+            if frames * ms_per_frame > self.LONG_CONVERT_MS:
+                continue  # (less of it saves at most its share of the time)
+            ms = self._open_for(model_path, frames, free)
+            if ms <= self.LONG_CONVERT_MS:
+                return frames
+            ms_per_frame = ms / frames
+        self._open_for(model_path, type(self).TOTAL_FRAMES_100HZ, free)
+        return 0
+
+    def _open_for(self, model_path: str, frames: int, free: List[str]) -> float:
+        """Opens the voice model for ``frames`` frames (``free``: what it calls their number); returns the ms they take."""
+        feats = np.zeros((1, frames, 768), dtype=np.float32)
+        f0 = np.full((1, frames), 200.0, dtype=np.float32)
+        for fixed in ([dict.fromkeys(free, frames)] if free else []) + [None]:
+            before = self.session
+            self.session = self._open_session(model_path, fixed)
+            if isinstance(before, ai_host.RemoteSession):
+                before.close()
+            before = None  # (the older of the two: DirectML crashes when the newer one is let go)
             best = float("inf")
             try:
                 for _ in range(4):  # (the first compiles the kernels)
                     t = time.perf_counter()
                     self.session.run(None, self._rvc_feed(feats, self._coarse_bins(f0), f0))
                     best = min(best, (time.perf_counter() - t) * 1000.0)
+                return best
             except ai_host.HostGone:
                 raise
             except Exception:
-                break  # an export that takes one length only
+                continue  # an export that does not take its length being fixed, or not this one
             finally:
                 self._rnd_cache = None
-            if best <= self.LONG_CONVERT_MS:
-                return frames
-        return 0
+        return float("inf")
 
     def _open_pitch_model(self, model_path: str) -> None:
         """RMVPE, when it is on this PC and works. A voice without it still plays, with YIN's pitch."""

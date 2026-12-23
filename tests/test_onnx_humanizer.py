@@ -215,8 +215,8 @@ def gpu_streamer(monkeypatch, delay=0.0):
 
     def open_session(path, fixed=None):
         logs["loads"] += 1
-        if fixed is None:
-            return OnGPU(real_open(path), logs["voice"], delay)
+        if not fixed or "T" in fixed:  # (what the stand-in voices call their length)
+            return OnGPU(real_open(path, fixed), logs["voice"], delay)
         return OnGPU(real_open(path, fixed), logs["hubert"])
 
     s._open_session = open_session
@@ -269,9 +269,10 @@ def test_a_slow_gpu_gets_the_short_past(onnx_models, monkeypatch):
     try:
         ok, message = s.load_model(str(onnx_models["rvc_okada"]))
         assert ok and "RVC" in message and s.active
-        assert len(s._ctx_16k) == s.CTX_SAMPLES_16K and logs["loads"] == 4
+        assert len(s._ctx_16k) == s.CTX_SAMPLES_16K
         assert logs["hubert"][-1]["source"].shape[-1] == s.CTX_SAMPLES_16K + s.CHUNK_SAMPLES_16K + 80
-        assert s.load_model(str(onnx_models["rvc_okada"]))[0] and logs["loads"] == 6
+        loads = logs["loads"]
+        assert s.load_model(str(onnx_models["rvc_okada"]))[0] and logs["loads"] == loads + 3
     finally:
         s.unload()
 
@@ -289,6 +290,6 @@ def test_one_slow_moment_is_not_a_slow_gpu(onnx_models, monkeypatch):
     s._convert = convert
     try:
         assert s.load_model(str(onnx_models["rvc_okada"]))[0]
-        assert len(s._ctx_16k) == s.HUBERT_PAST_16K and logs["loads"] == 2
+        assert len(s._ctx_16k) == s.HUBERT_PAST_16K and logs["loads"] == 3
     finally:
         s.unload()
