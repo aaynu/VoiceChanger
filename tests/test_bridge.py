@@ -268,8 +268,15 @@ def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_s
     assert bridge.obj.engine.monitor_stream is None
     fake_sd.fail_open = "Device in use"
     bridge.call("select_device", "monitor", 4)  # headphones that refuse to open
-    bridge.wait("notify", where=lambda n: n["title"] == "Couldn't open monitor")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Hear Myself couldn't open your headphones")
+    assert "Headphones" in note["text"] and "still hears you" in note["text"]
     fake_sd.fail_open = ""
+    fake_sd.busy = {4}  # a music program holds them on its own: say that, not to plug them in
+    bridge.call("set_flag", "hear_myself", False)
+    bridge.call("set_flag", "hear_myself", True)
+    note = bridge.wait("notify", count=2, where=lambda n: n["title"] == "Hear Myself couldn't open your headphones")
+    assert "Another program is using this device" in note["text"]
+    fake_sd.busy = set()
     bridge.call("select_device", "monitor", 4)
     assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
     assert bridge.obj.engine.monitor_stream.kwargs["device"] == 4

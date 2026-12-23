@@ -1333,9 +1333,7 @@ class EngineBridge(QObject):
             if self.engine and self.engine.is_running:
                 if value:
                     if not self._monitor_unusable():
-                        ok = self.engine.start_monitor(self._selected["monitor"])
-                        if not ok:
-                            self._notify("warning", "Couldn't open monitor", "Check that your headphones are plugged in and ready.")
+                        self._open_monitor()
                 else:
                     # the monitor callback fades the voice out on its next block (~5 ms); closing the stream now would
                     # cut it off mid-word instead, since only blocks already rendered are played out
@@ -1458,9 +1456,17 @@ class EngineBridge(QObject):
         if not self.config.hear_myself or self._monitor_unusable():
             return
         if self.engine and self.engine.is_running and self.engine.monitor_stream is None:
-            ok = self.engine.start_monitor(self._selected["monitor"])
-            if not ok:
-                self._notify("warning", "Couldn't open monitor", "Check that your headphones are plugged in and ready.")
+            self._open_monitor()
+
+    def _open_monitor(self) -> None:
+        """Opens the headphones for Hear Myself, or says which did not open and why. It said "Couldn't open monitor" and
+        to check that they are plugged in, also when another program held them, and nothing was in the log."""
+        if self.engine.start_monitor(self._selected["monitor"]):
+            return
+        name = _short_device_name(self._label_for("monitor")) or "Your headphones"
+        why = self.engine.monitor_error or "Check that they are plugged in and ready."
+        applog.get_logger().warning("Hear Myself could not open the headphones: %s", why)
+        self._notify("warning", "Hear Myself couldn't open your headphones", f"{name}: {why} Your team still hears you.")
 
     def _check_ai_model(self) -> None:
         """The AI voice is on but its model did not load when the engine started. The output is silent on purpose

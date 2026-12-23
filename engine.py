@@ -3691,6 +3691,7 @@ class AudioEngineManager:
         self._last_cb_t0: float = 0.0
         self._stream_opened_at: float = 0.0  # time.perf_counter() when the running streams were opened
         self._monitor_opened_at: float = 0.0
+        self.monitor_error: str = ""  # why the headphones of Hear Myself did not open the last time
         self._last_mon_t0: float = 0.0  # when the Hear Myself callback last ran (0: not since the stream opened)
         self.stall_threshold_s: float = 0.040   # re-derived from the stream's own output buffer when it starts
         # totals since the engine was last started (for problem reports); three plain numbers, written by the callback
@@ -4194,6 +4195,7 @@ class AudioEngineManager:
 
     def start_monitor(self, mon_idx: Optional[int]) -> bool:
         self.stop_monitor()
+        self.monitor_error = ""
         if mon_idx is None or mon_idx == self._current_out_idx or not self.is_running:
             return False
         try:
@@ -4225,7 +4227,8 @@ class AudioEngineManager:
             )
             self.monitor_stream.start()
             return True
-        except Exception:
+        except Exception as exc:
+            self.monitor_error = describe_audio_error(exc)
             self.stop_monitor()  # (opened but not started: closed again, it would hold the headphones)
             return False
 
