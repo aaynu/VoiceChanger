@@ -1746,6 +1746,14 @@ class ONNXVoiceStreamer:
         # what is counted in chunks lasts as long as before
         "HANGOVER_CHUNKS": 4, "BROKEN_AFTER": 10, "PEAK_DECAY": 0.99, "MEAN_F0_KEEP": 0.938, "MEAN_LEVEL_KEEP": 0.949,
     }
+    # The usual voice on a graphics card that is quick enough: 80 ms at a time too, and the models hear 40 ms of what comes
+    # after it before they convert it, for half of the delay the quicker chunks save. A sound is told by what follows it
+    # as well.
+    AHEAD_SAMPLES = 0
+    AHEAD_SIZES = {
+        **QUICK_SIZES, "AHEAD_SAMPLES": 1920,
+        "CTX_SAMPLES_48K": 5760, "CTX_SAMPLES_16K": 1920, "CTX_FRAMES_100HZ": 12, "HUBERT_PAST_16K": 10880,
+    }
     QUICK_CONVERT_MS = 40.0  # half of its hop: a PC that needs longer for a chunk keeps the usual sizes
 
     _slow_gpu = False  # found by the first model loaded (see SLOW_CONVERT_MS), and true for the next ones too
@@ -1807,6 +1815,7 @@ class ONNXVoiceStreamer:
 
         # Streaming context state (worker-thread owned)
         self._ctx_16k = np.zeros(self.CTX_SAMPLES_16K, dtype=np.float32)  # the past HuBERT hears (sized by load_model)
+        self._before_48k = np.zeros(480, dtype=np.float32)  # the sound right before the next chunk (see _to_16k)
         self._rnd_cache: Optional[np.ndarray] = None
 
         # Bio-acoustic & prosody trackers
@@ -1860,17 +1869,16 @@ class ONNXVoiceStreamer:
 
     def _size_chunks(self) -> None:
         """Takes up the sizes the voice is converted in from now on. The worker's (or done while there is none)."""
-        quick = self.quick and self.quick_fits and self.is_rvc
-        for name, value in self.QUICK_SIZES.items():
-            if quick:
+        for name in self.AHEAD_SIZES:
+            self.__dict__.pop(name, None)  # (the class has the usual ones)
+        if self.quick_fits and self.is_rvc and (self.quick or self._long_past):
+            for name, value in (self.QUICK_SIZES if self.quick else self.AHEAD_SIZES).items():
                 setattr(self, name, value)
-            else:
-                self.__dict__.pop(name, None)  # (the class has the usual ones)
         self.__dict__.pop("TOTAL_FRAMES_100HZ", None)
         if self._long_frames > self.TOTAL_FRAMES_100HZ:
-            # the same length with both sizes of chunk, so neither model needs loading again when that is switched
+            # the same length with every size of chunk, so neither model needs loading again when that is switched
             self.TOTAL_FRAMES_100HZ = self._long_frames
-            self.CTX_FRAMES_100HZ = self._long_frames - self.CHUNK_FRAMES_100HZ
+            self.CTX_FRAMES_100HZ = self._long_frames - self.CHUNK_FRAMES_100HZ - self.AHEAD_SAMPLES // 480
             self.CTX_SAMPLES_16K = self.CTX_FRAMES_100HZ * 160
             self.CTX_SAMPLES_48K = self.CTX_FRAMES_100HZ * 480
             self.HUBERT_PAST_16K = max(self.HUBERT_PAST_16K, self.CTX_SAMPLES_16K)
@@ -1884,6 +1892,7 @@ class ONNXVoiceStreamer:
     def _reset_stream_state(self) -> None:
         self._ctx_16k.fill(0.0)
         self._heard_f0.fill(0.0)
+        self._before_48k.fill(0.0)
         self._rnd_cache = None
         self._speech_hangover = 0
         self._ou_jitter_state = 0.0
@@ -1916,6 +1925,15 @@ class ONNXVoiceStreamer:
             args=(stop,), daemon=True, name="vcomms-rvc-worker",
         )
         self._worker_thread.start()
+
+    def _to_16k(self, chunk: np.ndarray) -> np.ndarray:
+        """The stream's next chunk at 16 kHz (polyphase, anti-aliased), the very samples one resampling of the whole
+        stream would give. Resampled on its own, each chunk began with a click 26 dB under the voice, and the models heard
+        2 s of the past with one every 80 ms."""
+        before, hop = self._before_48k, self.HOP_SAMPLES
+        audio_16k = signal.resample_poly(np.concatenate([before, chunk]), 1, 3, padtype="line")[len(before) // 3 :]
+        before[:] = chunk[hop - len(before) : hop]
+        return audio_16k.astype(np.float32)
 
     def _remember_past(self, audio_16k: np.ndarray) -> None:
         """Keeps the sound right before the NEXT chunk (which starts one hop later) as its context."""
@@ -1950,8 +1968,10 @@ class ONNXVoiceStreamer:
     def _track_pitch(self, audio_16k: np.ndarray, loud: bool = True) -> Tuple[np.ndarray, np.ndarray]:
         """The chunk's pitch, shifted: Hz and coarse bins, as from _extract_f0. The track so far stays in _heard_f0 for
         the generator, which hears it again with the next chunks. RMVPE hears the past with the chunk and answers for
-        both; a chunk that is not ``loud`` is a pause whatever its pitch, and gets no GPU time."""
-        n = self.CHUNK_FRAMES_100HZ
+        both; a chunk that is not ``loud`` is a pause whatever its pitch, and gets no GPU time. ``audio_16k`` is the chunk
+        and the AHEAD_SAMPLES after it, whose pitch stays in _heard_f0 too."""
+        ahead = self.AHEAD_SAMPLES // 480
+        n = self.CHUNK_FRAMES_100HZ + ahead
         if not self._remembers_pitch:
             return self._extract_f0(audio_16k, target_len=n, semitones=self.current_pitch_semitones)
         heard, hop = self._heard_f0, self.HOP_SAMPLES_16K // 160
@@ -1963,12 +1983,12 @@ class ONNXVoiceStreamer:
             heard[-len(f0) :] = f0
         else:
             heard[-n:] = 0.0
-        return self._shifted(heard[-n:])
+        return self._shifted(heard[-n : len(heard) - ahead])
 
     @property
     def _remembers_pitch(self) -> bool:
         """The past's pitch comes from _heard_f0. (With YIN and 80 ms of past it is measured again for every chunk.)"""
-        return self._pitch_model is not None or self._long_frames > 0
+        return self._pitch_model is not None or self._long_frames > 0 or self.AHEAD_SAMPLES > 0
 
     def _shifted(self, f0: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Pitch in Hz moved by the pitch slider, and its coarse bins, both [1, frames]."""
@@ -2074,7 +2094,7 @@ class ONNXVoiceStreamer:
         total_chunk = self.CHUNK_SAMPLES
         idx0 = self.CTX_SAMPLES_48K
         if self._tail_frames:  # the voice left out most of the past
-            idx0 = max(0, len(synth_full) - total_chunk)
+            idx0 = max(0, len(synth_full) - self.AHEAD_SAMPLES - total_chunk)
         if len(synth_full) < idx0 + total_chunk:
             if len(synth_full) >= total_chunk:
                 return synth_full[-total_chunk:].copy()
@@ -2221,10 +2241,14 @@ class ONNXVoiceStreamer:
 
         return synth
 
+    def _hop_chunk_heard(self) -> Tuple[int, int, int]:
+        """Samples the worker moves on by, converts and plays, and reads (with those after them, see AHEAD_SIZES)."""
+        return self.HOP_SAMPLES, self.CHUNK_SAMPLES, self.CHUNK_SAMPLES + self.AHEAD_SAMPLES
+
     def _rvc_worker_loop(self, stop: Optional[threading.Event] = None) -> None:
         stop = stop or self._stop_event
         overlap = self.OVERLAP_SAMPLES
-        hop, total_chunk = self.HOP_SAMPLES, self.CHUNK_SAMPLES
+        hop, total_chunk, heard = self._hop_chunk_heard()
         prev_tail: Optional[np.ndarray] = None
         seen_generation = self._feed_generation
 
@@ -2241,7 +2265,7 @@ class ONNXVoiceStreamer:
                 # must not be converted and played now. (Or the quicker voice was switched on or off.)
                 seen_generation = generation
                 self._size_chunks()
-                hop, total_chunk = self.HOP_SAMPLES, self.CHUNK_SAMPLES
+                hop, total_chunk, heard = self._hop_chunk_heard()
                 self._in_ring.skip_to(self._resume_write_pos)
                 prev_tail = None
                 self._reset_stream_state()
@@ -2250,7 +2274,7 @@ class ONNXVoiceStreamer:
             if avail < 0:
                 self._in_ring.discard_unread()  # cursors raced a reset (see read_into): start from the newest input
                 continue
-            if avail < total_chunk:
+            if avail < heard:
                 time.sleep(self.POLL_S)
                 continue
 
@@ -2264,18 +2288,18 @@ class ONNXVoiceStreamer:
                     self.quick_fits = False
                     self._skipped_at = ()
                     self._size_chunks()
-                    hop, total_chunk = self.HOP_SAMPLES, self.CHUNK_SAMPLES
+                    hop, total_chunk, heard = self._hop_chunk_heard()
                 self._in_ring.skip_to_latest(self.BACKLOG_KEPT)
                 prev_tail = None
                 self._reset_stream_state()
 
             try:
                 # Read total_chunk and advance by hop so consecutive chunks share 20ms overlap
-                chunk = self._in_ring.peek_chunk(total_chunk)
+                chunk = self._in_ring.peek_chunk(heard)
                 self._in_ring.advance_read(hop)
 
-                # Polyphase anti-aliased 48k -> 16k decimation
-                audio_16k = signal.resample_poly(chunk, 1, 3, padtype="line").astype(np.float32)
+                audio_16k = self._to_16k(chunk)
+                chunk = chunk[:total_chunk]  # (what comes after it is for the models only)
 
                 # Extract Pitch & Energy for Unvoiced-Consonant-Aware Voice Activity Gate
                 chunk_rms = float(np.sqrt(np.mean(chunk * chunk) + 1e-12))
@@ -2532,15 +2556,16 @@ class ONNXVoiceStreamer:
         Both hear some of the past before it (no added latency): 2 s on a fast GPU (see LONG_FRAMES), else the generator
         80 ms and HuBERT, on any GPU, 640 ms. The
         result is joined to the previous chunk by phase-locked WSOLA splicing. (The quicker voice: 100 ms chunks, and
-        80 ms more of the past for both.)
+        80 ms more of the past for both.) ``audio_16k`` goes on for AHEAD_SAMPLES after the chunk, which the models hear
+        and nobody else does; ``pitch`` and ``nsff0`` are the chunk's own.
         """
-        total_chunk = self.CHUNK_SAMPLES
+        total_chunk, ahead = self.CHUNK_SAMPLES, self.AHEAD_SAMPLES // 480
         if audio_16k is None:
             audio_16k = signal.resample_poly(chunk, 1, 3, padtype="line").astype(np.float32)
 
-        use_ctx = len(audio_16k) == self.CHUNK_SAMPLES_16K
+        use_ctx = len(audio_16k) == self.CHUNK_SAMPLES_16K + 160 * ahead
         heard_16k = np.concatenate([self._ctx_16k, audio_16k]) if use_ctx else audio_16k
-        full_16k = heard_16k[-(self.CTX_SAMPLES_16K + self.CHUNK_SAMPLES_16K) :]  # what the generator gets
+        full_16k = heard_16k[-160 * self.TOTAL_FRAMES_100HZ :]  # what the generator gets
         if use_ctx:
             if self._remembers_pitch and (nsff0 is None or pitch is None):
                 nsff0, pitch = self._track_pitch(audio_16k)
@@ -2567,8 +2592,9 @@ class ONNXVoiceStreamer:
                 )
             elif self._remembers_pitch:
                 ctx_f0, ctx_pitch = self._shifted(self._heard_f0[: self.CTX_FRAMES_100HZ])
-                nsff0_full = np.concatenate([ctx_f0, nsff0], axis=1)
-                pitch_full = np.concatenate([ctx_pitch, pitch], axis=1)
+                next_f0, next_pitch = self._shifted(self._heard_f0[len(self._heard_f0) - ahead :])
+                nsff0_full = np.concatenate([ctx_f0, nsff0, next_f0], axis=1)
+                pitch_full = np.concatenate([ctx_pitch, pitch, next_pitch], axis=1)
             else:
                 ctx_f0, ctx_pitch = self._extract_f0(
                     full_16k[: self.CTX_SAMPLES_16K + 320],
@@ -2930,7 +2956,7 @@ class ONNXVoiceStreamer:
         if not self.active:
             return 0.0
         chunk = self.CHUNK_SAMPLES if self.is_rvc else self.DIRECT_HOP
-        return (chunk + self._out_ring.preroll) * 1000.0 / self.sr + self.convert_ms
+        return (chunk + self.AHEAD_SAMPLES + self._out_ring.preroll) * 1000.0 / self.sr + self.convert_ms
 
     def restart_stream(self) -> str:
         """The loaded model goes on in a new audio stream (the engine restarted): the rings and the stream state start

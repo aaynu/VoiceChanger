@@ -227,8 +227,11 @@ def gpu_streamer(monkeypatch, delay=0.0):
 def test_hubert_hears_the_sound_right_before_each_chunk(onnx_models, monkeypatch, gpu, quick):
     """80 ms of the past was all HuBERT got to tell sounds apart by. On a GPU it is 640 ms, for 1 ms more per chunk; the
     generator hears 2 s, and HuBERT with it, when it converts that quickly enough. What it hears is the stream itself, no gap or
-    repeat, over quiet stretches (which are not converted) too. The quicker voice converts half as much at a time, and
-    both models get as much sound as ever: it can be switched while they stay loaded."""
+    repeat, over quiet stretches (which are not converted) too. The quicker voice converts half as much at a time, the
+    usual one on a GPU too but hears 40 ms after it, and both models get as much sound as ever: it can be switched while
+    they stay loaded."""
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "QUICK_CONVERT_MS", 1e9)
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "SLOW_CONVERT_MS", 1e9)
     s, logs = gpu_streamer(monkeypatch)
     if quick:
         s.set_quick(True)
@@ -238,23 +241,25 @@ def test_hubert_hears_the_sound_right_before_each_chunk(onnx_models, monkeypatch
     try:
         s._stop_worker()
         s._reset_stream_state()
-        past = (29120 if gpu else 1280) + (1280 if quick else 0)
-        assert len(s._ctx_16k) == past and s.hop_samples == (3840 if quick else 7680)
+        reads = s._hop_chunk_heard()[2]
+        assert (s.hop_samples, reads) == ((3840, 4800) if quick else (3840, 6720) if gpu else (7680, 8640))
+        past = (32000 if gpu else 4160) - reads // 3
+        assert len(s._ctx_16k) == past
         rng = np.random.default_rng(7)
         hops = 14
-        audio = (0.1 * rng.standard_normal(s.HOP_SAMPLES * hops + s.CHUNK_SAMPLES)).astype(np.float32)
+        audio = (0.1 * rng.standard_normal(s.HOP_SAMPLES * hops + reads)).astype(np.float32)
         heard = np.concatenate([np.zeros(past, np.float32), audio[::3]])
         for log in (logs["hubert"], logs["voice"]):
             log.clear()
         for k in range(hops):
-            chunk = audio[k * s.HOP_SAMPLES : k * s.HOP_SAMPLES + s.CHUNK_SAMPLES]
+            chunk = audio[k * s.HOP_SAMPLES : k * s.HOP_SAMPLES + reads]
             if k in (4, 5, 9):  # the gate is shut: remembered, not converted
                 s._remember_past(chunk[::3])
                 continue
             s._convert(chunk, audio_16k=chunk[::3])  # (the stream's own samples, so they can be followed)
             fed = logs["hubert"][-1]["source"].ravel()
             at = k * s.HOP_SAMPLES_16K
-            assert np.array_equal(fed[:-80], heard[at : at + past + s.CHUNK_SAMPLES_16K]), k
+            assert np.array_equal(fed[:-80], heard[at : at + past + reads // 3]), k
             assert len(fed) == (32000 if gpu else 4160) + 80
             assert next(v for v in logs["voice"][-1].values() if v.ndim == 3).shape == (1, 200 if gpu else 26, 768)
     finally:

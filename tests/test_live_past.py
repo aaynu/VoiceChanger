@@ -38,8 +38,9 @@ def sure_of(hz, frames=pitch_model.MEL_FRAMES):
 
 
 @pytest.fixture
-def voices(onnx_models, tmp_path):
-    """A folder with HuBERT, the pitch model and a voice, and how to add more voices to it."""
+def voices(onnx_models, tmp_path, monkeypatch):
+    """A folder with HuBERT, the pitch model and a voice. The stand-ins run on whatever CPU this is: quick enough."""
+    monkeypatch.setattr(eng.ONNXVoiceStreamer, "QUICK_CONVERT_MS", 1e9)
     shutil.copy(onnx_models["hubert"], tmp_path / "vec-768-layer-12.onnx")
     build_pitch(tmp_path / "rmvpe.onnx", 300.0)
     build_rvc(tmp_path / "voice.onnx")
@@ -56,7 +57,7 @@ def say(streamer, seconds=2.4, f0=140.0, seed=0, pace=0.0):
         streamer.process_into(block)
         out = np.concatenate([out, block])
         deadline = time.monotonic() + 5
-        while streamer._in_ring.available_read() >= streamer.CHUNK_SAMPLES and time.monotonic() < deadline:
+        while streamer._in_ring.available_read() >= streamer._hop_chunk_heard()[2] and time.monotonic() < deadline:
             time.sleep(0.001)
         time.sleep(pace)
     return out
@@ -97,6 +98,28 @@ def test_each_frame_is_where_its_sound_is():
     assert 57 <= int(np.argmax(track > 0)) <= 61 and track[62:].all()
     short = model.track(sound[start:])  # what is missing before it is silence
     assert np.array_equal(short > 0, track > 0)
+
+
+@pytest.mark.parametrize("hop, new", [(1280, 2240), (1280, 1600), (2560, 2880)])
+def test_the_picture_of_a_stream_is_made_only_where_it_is_new(monkeypatch, hop, new):
+    """The same picture as from scratch, from a fraction of the frames. The sound the last chunk already heard comes back
+    slightly different (each chunk is resampled on its own), and pauses are not tracked."""
+    seen, made, whole = [], [], pitch_model.log_mel
+    model = pitch_model.PitchModel(Salience(lambda mel: seen.append(mel) or sure_of(200.0)))
+    monkeypatch.setattr(pitch_model, "log_mel", lambda x: made.append(len(x)) or whole(x))
+    rng = np.random.default_rng(1)
+    x = 0.1 * rng.standard_normal(16000 * 5).astype(np.float32)
+    for k in range(20):
+        end = 16000 + k * hop
+        if k in (7, 8):
+            continue  # a pause
+        sound = x[end - pitch_model.SAMPLES : end].copy()
+        sound[-(new - hop) :] += 1e-4  # (what the next chunk hears again)
+        model.track(sound)
+        assert np.allclose(seen[-1][:, 4:], whole(sound)[:, 4:], atol=1e-4), k
+        assert seen[-1].shape == (128, pitch_model.MEL_FRAMES)
+    long = [n for n in made if n == pitch_model.SAMPLES]
+    assert len(long) == 2 and max(n for n in made if n not in long) <= new + 10 * pitch_model.HOP
 
 
 def test_what_is_not_a_pitch_model_is_refused():
@@ -155,8 +178,8 @@ def test_the_generator_gets_the_pitch_of_all_it_hears(voices, monkeypatch, quick
         s._size_chunks()
         s._reset_stream_state()
         s.set_pitch(12.0)
-        hop, chunk = s.HOP_SAMPLES_16K, s.CHUNK_SAMPLES_16K
-        assert len(s._heard_f0) == 200 and s.CTX_FRAMES_100HZ == 200 - s.CHUNK_FRAMES_100HZ
+        hop, chunk = s.HOP_SAMPLES_16K, s.CHUNK_SAMPLES_16K + s.AHEAD_SAMPLES // 3  # (what it hears of the new)
+        assert len(s._heard_f0) == 200 and s.CTX_FRAMES_100HZ == (190 if quick else 186)
         rising = 120.0 * 2.0 ** (np.arange(16000 * 4) / 16000.0 / 4.0)  # an octave in 4 s
         x = (0.3 * np.sin(2 * np.pi * np.cumsum(rising) / 16000.0)).astype(np.float32)
         if rmvpe:  # a perfect tracker of this very sound
@@ -197,7 +220,7 @@ def test_a_voice_that_plays_only_its_end_sounds_the_same(voices, monkeypatch):
             s._reset_stream_state()
             x, tail, out = voice16(150.0, np.random.default_rng(3), n=2560 * 9), None, []
             for k in range(8):
-                a = x[k * 2560 : k * 2560 + 2880]
+                a = x[k * s.HOP_SAMPLES_16K :][: s.CHUNK_SAMPLES_16K + s.AHEAD_SAMPLES // 3]
                 y = s._convert(np.repeat(a, 3), audio_16k=a, prev_tail=tail)
                 assert y.shape == (s.CHUNK_SAMPLES,)
                 tail = y[s.HOP_SAMPLES :].copy()
@@ -214,6 +237,54 @@ def test_a_tail_too_short_for_a_chunk_is_not_trusted(voices, monkeypatch):
     ok, _message = s.load_model(str(voices / "short.onnx"))
     assert s._tail_frames == 0 and (not ok or s.active)
     s.unload()
+
+
+def test_the_chunks_join_without_a_click():
+    """What the models remember of the stream is the stream at 16 kHz, also where one chunk ends and the next begins."""
+    from scipy import signal
+
+    s = eng.ONNXVoiceStreamer(48000)
+    x = np.repeat(voice16(140.0, np.random.default_rng(2), n=16000), 3).astype(np.float32)
+    x += 0.05 * np.random.default_rng(3).standard_normal(len(x)).astype(np.float32)
+    whole = signal.resample_poly(x, 1, 3)
+    hop = s.HOP_SAMPLES
+    for at in range(0, len(x) - s.CHUNK_SAMPLES, hop):
+        got = s._to_16k(x[at : at + s.CHUNK_SAMPLES])
+        assert got.shape == (s.CHUNK_SAMPLES_16K,) and got.dtype == np.float32
+        if at:
+            assert np.allclose(got[: hop // 3], whole[at // 3 : (at + hop) // 3], atol=1e-5)
+
+
+@pytest.mark.parametrize("tail", [0, 40])
+def test_the_usual_voice_hears_what_comes_next(voices, monkeypatch, tail):
+    """The models get 40 ms after the chunk; what is played is the chunk, and it comes out 40 ms later than from the
+    quicker voice, 40 ms sooner than with 160 ms at a time."""
+    build_rvc(voices / "voice.onnx", tail=tail)
+    s, _logs = gpu_streamer(monkeypatch)
+    assert s.load_model(str(voices / "voice.onnx"))[0]
+    try:
+        s._stop_worker()
+        x, played, delay = voice16(150.0, np.random.default_rng(5), n=16000 * 3), {}, {}
+        s._pitch_model = pitch_model.PitchModel(Salience(lambda mel: sure_of(150.0)))
+        for quick in (False, True):
+            s.quick = quick
+            s._size_chunks()
+            s._reset_stream_state()
+            s.convert_ms, s._out_ring.preroll = 20.0, 2880
+            delay[quick] = s.delay_ms()
+            hop, heard = s.HOP_SAMPLES_16K, s.CHUNK_SAMPLES_16K + s.AHEAD_SAMPLES // 3
+            for start in range(0, 30 * hop, hop):
+                a = x[start : start + heard]
+                f0, coarse = s._track_pitch(a)
+                assert f0.shape == (1, s.CHUNK_FRAMES_100HZ)
+                y = s._convert(np.repeat(a, 3), audio_16k=a, pitch=coarse, nsff0=f0)
+                assert y.shape == (s.CHUNK_SAMPLES,)
+            played[quick] = y
+        assert delay[False] - delay[True] == pytest.approx(40.0) and delay[True] == pytest.approx(180.0)
+        size = lambda y: np.sqrt(np.mean(y * y))
+        assert size(played[False]) == pytest.approx(size(played[True]), rel=0.2) and size(played[True]) > 0.05
+    finally:
+        s.unload()
 
 
 def test_a_tail_longer_than_what_it_hears_is_all_of_it(voices, monkeypatch):
@@ -320,7 +391,7 @@ def test_the_past_is_as_long_as_the_graphics_card_has_time_for(voices, monkeypat
         assert s.load_model(str(voices / "voice.onnx"))[0]
         try:
             assert s.TOTAL_FRAMES_100HZ == frames, ms_per_frame
-            assert len(s._ctx_16k) + s.CHUNK_SAMPLES_16K == max(13120, frames * 160)
+            assert len(s._ctx_16k) + s.CHUNK_SAMPLES_16K + s.AHEAD_SAMPLES // 3 == max(13120, frames * 160)
         finally:
             s.unload()
 
@@ -334,7 +405,7 @@ def test_switching_the_quicker_voice_needs_no_new_shapes(voices, monkeypatch):
             logs["hubert"].clear()
             logs["voice"].clear()
             say(s, 1.2)
-            assert s.hop_samples == (3840 if quick else 7680) and s.error_count == 0, s.last_error
+            assert s.hop_samples == 3840 and s.AHEAD_SAMPLES == (0 if quick else 1920) and s.error_count == 0, s.last_error
             assert {f["source"].shape[-1] for f in logs["hubert"] if "source" in f} == {32080}
             assert {f["phone"].shape for f in logs["voice"]} == {(1, 200, 768)}
         assert logs["loads"] == 4

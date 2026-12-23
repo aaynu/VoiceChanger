@@ -28,6 +28,7 @@ MIN_SALIENCE = 0.03  # below this a frame is unvoiced (RVC's own threshold)
 MEL_FRAMES = 96
 FRAMES = MEL_FRAMES - 1
 SAMPLES = FRAMES * HOP
+EDGE = 4  # a frame reaches 32 ms to both sides
 
 _CENTS = np.pad(20.0 * np.arange(N_CLASSES) + 1997.3794084376191, (4, 4))
 _WINDOW = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
@@ -78,6 +79,8 @@ class PitchModel:
             raise ValueError(f"not a pitch model: it has {len(inputs)} inputs")
         self._run: Callable = session.run
         self._input = inputs[0].name
+        self._sound = np.empty(0, dtype=np.float32)  # what it heard last, and the picture of that
+        self._mel = np.empty((N_MELS, 0), dtype=np.float32)
 
     def track(self, audio_16k: np.ndarray) -> np.ndarray:
         """The pitch in Hz (0: unvoiced) of the newest FRAMES frames of 10 ms; what is missing before a shorter sound
@@ -85,9 +88,33 @@ class PitchModel:
         x = np.asarray(audio_16k, dtype=np.float32)[-SAMPLES:]
         if len(x) < SAMPLES:
             x = np.concatenate([np.zeros(SAMPLES - len(x), dtype=np.float32), x])
-        out = np.asarray(self._run(None, {self._input: log_mel(x)[None]})[0], dtype=np.float32)
+        out = np.asarray(self._run(None, {self._input: self._picture(x)[None]})[0], dtype=np.float32)
         if out.shape != (1, MEL_FRAMES, N_CLASSES):
             raise ValueError(f"not a pitch model: it returned {out.shape}")
         if not np.isfinite(out).all():
             raise ValueError("the pitch model returned NaN or Inf")
         return salience_to_hz(out[0, :FRAMES])
+
+    def _picture(self, x: np.ndarray) -> np.ndarray:
+        """log_mel(x). Of a stream only the frames that hold new sound are made, a fifth of them: this runs on the few
+        small cores the app keeps to, and with those full of another program's work all 96 took 27 ms, longer than the
+        three models together on the graphics card."""
+        kept = 0
+        for moved in (8, 16):  # the hops of the AI voice, in frames
+            same = _alike(self._sound[moved * HOP :], x) // HOP
+            if same > kept + EDGE:
+                kept, by = same - EDGE, moved
+        if kept:
+            newest = log_mel(x[(kept - EDGE) * HOP :])[:, EDGE:] if kept > EDGE else log_mel(x)[:, kept:]
+            mel = np.concatenate([self._mel[:, by : by + kept], newest], axis=1)
+        else:
+            mel = log_mel(x)
+        self._sound, self._mel = x.copy(), mel
+        return mel
+
+
+def _alike(a: np.ndarray, b: np.ndarray) -> int:
+    """How many samples the two begin with in common."""
+    n = min(len(a), len(b))
+    differ = a[:n] != b[:n]
+    return int(np.argmax(differ)) if differ.any() else n
