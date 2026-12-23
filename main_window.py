@@ -412,13 +412,16 @@ class MainWindow(FluentWindow):
             self.toasts.show(level, title, text, UNSEEN_TOAST_MS if (important or data.get("keep")) and not looked_at else
                              WARNING_TOAST_MS if important else 4000)
         elif important or data.get("keep") or self._unseen:  # (what follows a warning, "Your voice is back", belongs to it)
-            self._unseen.append((level, title, f"{text} ({time.strftime('%H:%M')})".strip()))
+            # (the same one again: the last time it came is what counts, and it takes no place from the others)
+            for earlier in [m for m in self._unseen if m[:3] == (level, title, text)]:
+                self._unseen.remove(earlier)
+            self._unseen.append((level, title, text, time.strftime("%H:%M")))
 
     def _show_unseen(self) -> None:
         """The player is back at the window: the messages that came meanwhile, for as long as any other toast."""
         unseen, self._unseen = list(self._unseen), deque(maxlen=Toasts.MAX_VISIBLE)
-        for level, title, text in unseen:
-            self.toasts.show(level, title, text, WARNING_TOAST_MS)
+        for level, title, text, when in unseen:
+            self.toasts.show(level, title, f"{text} ({when})".strip(), WARNING_TOAST_MS)
         self.toasts.expire_within(WARNING_TOAST_MS)
 
     # ------------------------------------------------------------------ problem reports

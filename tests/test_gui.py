@@ -795,6 +795,44 @@ def test_a_warning_nobody_could_see_is_there_when_the_player_is_back(window, mon
     assert titles() == ["The AI voice keeps its usual delay"] and balloons == ["Your audio device stopped"]
 
 
+def test_the_same_message_again_does_not_push_the_others_out(window, monkeypatch):
+    """A headset with a loose plug: "stopped" and "is back" every few minutes of a match filled the four places, and the
+    warning from its start was gone when the player looked. A button pressed again stacked copies of its message."""
+    monkeypatch.setattr(window.tray, "showMessage", lambda *a: None)
+    shown = lambda: [(b.title, b.content) for b in window.toasts._bars]  # noqa: E731
+    notify = lambda level, title: window.show_notification({"level": level, "title": title, "text": "x"})  # noqa: E731
+    want = ["Some hotkeys are taken", "Your audio device stopped", "Your voice is back"]
+
+    def a_match():
+        for bar in list(window.toasts._bars):
+            bar.close()
+        notify("warning", want[0])
+        for _ in range(5):
+            notify("error", want[1])
+            notify("success", want[2])
+
+    a_match()  # with the window open
+    assert shown() == [(title, "x") for title in want]
+    ys = [b.y() for b in window.toasts._bars]
+    assert ys == sorted(set(ys)) and ys[0] == window.toasts.TOP  # (no gap where the copies were)
+    window.toasts.show("error", want[1], "another reason", 4000)
+    assert len(shown()) == 4  # not the same message
+
+    clock = iter(["20:01", *["20:%02d" % m for m in range(2, 40)]])
+    import main_window
+
+    monkeypatch.setattr(main_window.time, "strftime", lambda *a: next(clock))
+    window.showMinimized()
+    pump(timeout=0.05)
+    a_match()
+    assert shown() == []
+    window.showNormal()
+    monkeypatch.setattr(window, "isActiveWindow", lambda: True)
+    window._sync_telemetry()
+    assert [t for t, _ in shown()] == want
+    assert [text for _, text in shown()] == ["x (20:01)", "x (20:10)", "x (20:11)"]  # when it came last
+
+
 def test_a_warning_behind_the_game_waits_for_the_player(window, monkeypatch):
     import main_window
 
