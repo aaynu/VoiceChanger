@@ -339,6 +339,9 @@ class EngineBridge(QObject):
             QTimer.singleShot(0, self._resume_engine)  # once the window has everything it needs to show it
         if self._ai_voice_kept:
             QTimer.singleShot(0, self._resume_ai_voice)  # after the engine: its preset voice plays while the model loads
+        if not eng.SOUNDDEVICE_AVAILABLE:  # the lists on the Devices page are empty: say why
+            applog.get_logger().warning("No sound system: %s", eng.sound_system_error)
+            self._notify("error", "No sound devices", eng.sound_system_error)
         if self._library.load_error:
             self._set_damaged_library_aside()
         if self._hk_file_unreadable:
@@ -778,7 +781,9 @@ class EngineBridge(QObject):
     # ======================================================================================================
 
     def _scan_devices(self, refresh: bool = False) -> None:
-        if refresh and not (self.engine and self.engine.is_running) and eng.SOUNDDEVICE_AVAILABLE:
+        if refresh and not eng.SOUNDDEVICE_AVAILABLE:
+            eng.load_sound_system()  # it did not start with V-COMMS (its first list of the devices is a fresh one)
+        elif refresh and not (self.engine and self.engine.is_running):
             # PortAudio only lists devices it saw at start-up; re-initialising it picks up newly plugged ones.
             try:
                 eng.sd._terminate()
@@ -912,6 +917,9 @@ class EngineBridge(QObject):
         self.devices_changed.emit(self._devices_payload())
         if self._recovering:
             self._recover_at = 0.0  # the player plugged something in: try at the next check
+        if not eng.SOUNDDEVICE_AVAILABLE:
+            self._notify("error", "No sound devices", eng.sound_system_error)
+            return
         self._notify(
             "info",
             "Devices rescanned",
@@ -928,7 +936,8 @@ class EngineBridge(QObject):
             self._notify("warning", "Test in progress", "Wait for the audio path test to finish.")
             return
         self._recovering = False  # a Start by hand: no start of its own after it
-        if not self.engine.is_running and any(self._gone(role) for role in DEVICE_ROLES):
+        if not self.engine.is_running and (
+                not eng.SOUNDDEVICE_AVAILABLE or any(self._gone(role) for role in DEVICE_ROLES)):
             self._scan_devices(refresh=True)  # it may have been plugged in since: PortAudio does not notice by itself
             self.devices_changed.emit(self._devices_payload())
         self._dead_starts = 0
@@ -942,7 +951,11 @@ class EngineBridge(QObject):
 
         in_idx, out_idx = self._selected["input"], self._selected["output"]
         if in_idx is None or out_idx is None:
-            self._notify("error", "Pick your devices", "Please select valid input and output devices.")
+            if not eng.SOUNDDEVICE_AVAILABLE:
+                applog.get_logger().warning("Audio engine could not start: %s", eng.sound_system_error)
+                self._notify("error", "Couldn't start the audio engine", eng.sound_system_error)
+            else:
+                self._notify("error", "Pick your devices", "Please select valid input and output devices.")
             return
 
         self._sync_device_names()

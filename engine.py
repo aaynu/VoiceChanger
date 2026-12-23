@@ -53,12 +53,30 @@ from scipy import signal
 from scipy.ndimage import maximum_filter1d
 from scipy.signal._signaltools import _sosfilt
 
-try:
-    import sounddevice as sd
-    SOUNDDEVICE_AVAILABLE = True
-except (ImportError, OSError):  # OSError: the module is there but the PortAudio library is not
-    sd = None
-    SOUNDDEVICE_AVAILABLE = False
+sd = None  # the sounddevice module, once PortAudio has started (see load_sound_system)
+SOUNDDEVICE_AVAILABLE = False
+sound_system_error = ""  # why it has not, in words
+
+
+def load_sound_system() -> bool:
+    """Loads sounddevice, which starts PortAudio, unless that has worked before. Importing it raises PortAudio's own
+    error when Windows' audio service does not answer (stopped, disabled by a "tweak", or restarting while a driver is
+    installed). Only a missing library was expected here: V-COMMS ended at launch without a window or a word, and with
+    Start with Windows nobody saw why the game heard nothing. Tried again on Rescan, on Start and while waiting for a
+    device."""
+    global sd, SOUNDDEVICE_AVAILABLE, sound_system_error
+    if SOUNDDEVICE_AVAILABLE:
+        return True
+    try:
+        import sounddevice
+    except ImportError:
+        sound_system_error = "sounddevice library not installed."
+    except Exception as exc:  # OSError: the PortAudio library is missing; PortAudioError: it did not start
+        sound_system_error = f"Windows' sound system does not answer. {describe_audio_error(exc)}"
+    else:
+        sd, SOUNDDEVICE_AVAILABLE, sound_system_error = sounddevice, True, ""
+    return SOUNDDEVICE_AVAILABLE
+
 
 def _probe_fft_out() -> bool:
     """NumPy 2.0+ FFTs write into a caller's array (``out=``); 1.26 (still allowed by requirements.txt) cannot."""
@@ -4032,8 +4050,8 @@ class AudioEngineManager:
         self.last_error = ""
         self.failed_device = ""
         if not SOUNDDEVICE_AVAILABLE:
-            self.last_error = "sounddevice library not installed."
-            self._set_status("ERROR: sounddevice library not installed.")
+            self.last_error = sound_system_error or "sounddevice library not installed."
+            self._set_status(f"ERROR: {self.last_error}")
             return False
 
         # The AI voice's model, when the one loaded is the one the AI voice uses, is kept for the new streams: loading it
@@ -4310,6 +4328,9 @@ def describe_audio_error(exc) -> str:
     return f"{hint} ({raw})" if hint else raw
 
 
+load_sound_system()
+
+
 def wasapi_shared_settings(dev_idx: int):
     """WasapiSettings(shared, auto_convert) for a WASAPI device, None for any other host API."""
     if not hasattr(sd, "WasapiSettings"):
@@ -4349,7 +4370,7 @@ def run_audio_path_test(
     Must not run while the audio engine holds the devices.
     """
     if not SOUNDDEVICE_AVAILABLE:
-        return False, ["[FAIL] sounddevice library not installed."]
+        return False, [f"[FAIL] {sound_system_error or 'sounddevice library not installed.'}"]
 
     lines: List[str] = []
     passed = True

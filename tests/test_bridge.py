@@ -391,6 +391,41 @@ def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home
         b.close()
 
 
+def test_a_launch_without_the_windows_audio_service_says_so_and_recovers(isolated_home, qapp, monkeypatch):
+    """The service stopped or still starting at launch: the window opens, says why there are no devices, and Rescan or
+    Start look again."""
+    from fakes import FakeSoundDevice
+
+    why = "Windows' sound system does not answer. The Windows Audio service is not running. Restart the PC."
+    sd, up = FakeSoundDevice(), []
+
+    def load():
+        if up and not eng.SOUNDDEVICE_AVAILABLE:
+            eng.sd, eng.SOUNDDEVICE_AVAILABLE, eng.sound_system_error = sd, True, ""
+        return eng.SOUNDDEVICE_AVAILABLE
+
+    for name, value in (("sd", None), ("SOUNDDEVICE_AVAILABLE", False), ("sound_system_error", why),
+                        ("load_sound_system", load)):
+        monkeypatch.setattr(eng, name, value)
+    b = Bridge()
+    try:
+        assert b.wait("notify", where=lambda n: n["title"] == "No sound devices")["text"] == why
+        assert b.last("devices_changed")["inputs"] == []
+        b.call("toggle_engine")
+        assert b.wait("notify", where=lambda n: n["title"] == "Couldn't start the audio engine")["text"] == why
+        b.call("rescan_devices")
+        b.wait("notify", count=2, where=lambda n: n["title"] == "No sound devices")
+        assert not b.notes("info")
+        up.append(True)  # the service is back
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert sd.streams[-1].kwargs["device"] == (0, 2)
+        b.call("toggle_engine")
+        assert pump(lambda: b.last("engine_state_changed")["state"] == "stopped")
+    finally:
+        b.close()
+
+
 def test_the_other_of_two_same_microphones_is_not_taken_for_the_unplugged_one(isolated_home, fake_sd, qapp, watched_by_hand):
     """Two USB sound chips with the same name, a webcam and the headset: with the headset unplugged, its name without the
     number is the webcam's, and the voice went out on that one, for good."""

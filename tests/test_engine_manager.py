@@ -86,6 +86,51 @@ def test_pick_device_targets(seed):
     assert eng.pick_device_targets(eng.AppConfig(), ins[:1], outs[:1]) == (0, 0, 0)
 
 
+def _sounddevice_that_does_not_start(tmp_path, monkeypatch, error):
+    """A sounddevice module whose import raises, like the real one's when Pa_Initialize fails."""
+    import sys
+
+    folder = tmp_path / "broken"
+    folder.mkdir()
+    (folder / "sounddevice.py").write_text(
+        f"class PortAudioError(Exception):\n    pass\nraise {error}\n", encoding="utf-8")
+    monkeypatch.delitem(sys.modules, "sounddevice", raising=False)
+    monkeypatch.syspath_prepend(str(folder))
+    return folder
+
+
+SERVICE_DOWN = ('PortAudioError("Error initializing PortAudio: Unanticipated host error [PaErrorCode -9999]: '
+                "'AUDCLNT_E_SERVICE_NOT_RUNNING' [WASAPI error -2004287472]\")")
+
+
+def test_v_comms_loads_while_the_windows_audio_service_is_down(tmp_path, monkeypatch):
+    """Importing sounddevice starts PortAudio, and raises PortAudio's own error when that fails: V-COMMS ended at launch
+    without a window. It loads, says why there are no devices, and finds them once the service is back."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    folder = _sounddevice_that_does_not_start(tmp_path, monkeypatch, SERVICE_DOWN)
+    code = ("import engine as e; assert not e.SOUNDDEVICE_AVAILABLE; "
+            "assert e.AudioEngineManager.list_audio_devices() == ([], []); print(e.sound_system_error)")
+    run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+                         cwd=Path(eng.__file__).parent, env={**os.environ, "PYTHONPATH": str(folder)})
+    assert run.returncode == 0, run.stderr[-600:]
+    assert "The Windows Audio service is not running" in run.stdout and "AUDCLNT_E_SERVICE_NOT_RUNNING" in run.stdout
+
+    monkeypatch.setattr(eng, "sd", None)
+    monkeypatch.setattr(eng, "SOUNDDEVICE_AVAILABLE", False)
+    monkeypatch.setattr(eng, "sound_system_error", "")
+    assert eng.load_sound_system() is False
+    engine = eng.AudioEngineManager(eng.AppConfig())
+    assert engine.start_engine(0, 1, None) is False and "Windows Audio service" in engine.last_error
+    passed, lines = eng.run_audio_path_test(0, 1, eng.VoiceParameters())
+    assert not passed and "Windows Audio service" in lines[0]
+    (folder / "sounddevice.py").write_text("WORKS = True\n", encoding="utf-8")  # the service is back
+    __import__("importlib").invalidate_caches()
+    assert eng.load_sound_system() is True and eng.sd.WORKS and eng.sound_system_error == ""
+
+
 def test_audio_errors_are_explained_in_plain_words(fake_sd):
     """"Couldn't start the audio engine" showed PortAudio's own text, which says neither why nor what to do."""
     busy = "Error opening Stream: Device unavailable [PaErrorCode -9985]"
