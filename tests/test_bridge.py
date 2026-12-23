@@ -257,6 +257,55 @@ def test_hear_myself_on_the_cable_is_refused(bridge):
     bridge.call("toggle_engine")
 
 
+def test_a_start_without_a_virtual_cable_says_that_no_game_hears_it(isolated_home, fake_sd, qapp):
+    """The window said Live while the changed voice came out of the speakers and the team heard nothing."""
+    cables = [d for d in fake_sd.devices if "CABLE" in d["name"]]
+    for device in cables:
+        device["name"] = "Line (Mixer)"
+        device["max_input_channels"] = device["max_output_channels"] = 0
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["title"] == "No virtual cable found")
+        assert "Speakers" in note["text"] and "vb-audio.com" in note["text"]
+        assert b.last("engine_state_changed")["state"] == "running"  # it runs all the same: the player can listen to it
+        for _ in range(2):  # said once: from now on it is what the player has
+            b.call("toggle_engine")
+        pump(timeout=0.2)
+        assert len([n for n in b.notes("warning") if n["title"] == "No virtual cable found"]) == 1
+    finally:
+        b.close()
+
+
+def test_the_games_end_of_the_cable_picked_as_the_microphone_is_told(bridge):
+    """CABLE Output is in the microphone list and its name invites it: V-COMMS heard its own output, not the player."""
+    title = "That is not your microphone"
+    bridge.call("select_device", "input", 0)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    pump(timeout=0.1)
+    assert not [n for n in bridge.notes("warning") if n["title"] in (title, "No virtual cable found")]
+    bridge.call("select_device", "input", 3)
+    assert "pick the microphone you talk into" in bridge.wait("notify", where=lambda n: n["title"] == title)["text"]
+    bridge.call("toggle_engine")
+    bridge.call("select_device", "output", 1)  # the speakers: no loop
+    pump(timeout=0.1)
+    assert len([n for n in bridge.notes("warning") if n["title"] == title]) == 1
+    # a buffer size picked while the engine runs: the box changes, the sound does not
+    bridge.call("set_block_size", 128)
+    assert not bridge.notes("info")
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "running")
+    bridge.call("set_block_size", 512)
+    bridge.wait("notify", where=lambda n: n["title"] == "Applies at the next start" and "buffer size" in n["text"])
+    bridge.call("set_block_size", 512)
+    bridge.call("set_block_size", 128)  # what is running
+    pump(timeout=0.1)
+    assert len(bridge.notes("info")) == 1
+    bridge.call("toggle_engine")
+
+
 def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_sd):
     """Picking the cable or headphones that will not open, while Hear Myself plays, used to go silent with no word."""
     bridge.call("set_flag", "hear_myself", True)

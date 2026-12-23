@@ -5004,6 +5004,11 @@ def save_profile(config: AppConfig, path: Path) -> None:
         raise
 
 
+def is_virtual_cable(label: str) -> bool:
+    """Whether a playback device is a way into another program's microphone (VB-CABLE, VoiceMeeter and the like)."""
+    return any(word in label.upper() for word in ("CABLE", "VOICEMEETER", "VIRTUAL"))
+
+
 def _find_device(saved: str, entries: List[Tuple[int, str]], twins: Collection[str] = ()) -> Optional[int]:
     """Position of a saved device: its exact label first, then the first label that contains it; None when it is gone.
     (Containment alone would take "USB Headset" for a saved "Headset".)

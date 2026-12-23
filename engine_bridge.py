@@ -850,6 +850,8 @@ class EngineBridge(QObject):
         self._awaited.pop(role, None)
         if role == "monitor":
             self._auto_monitor = ""
+        if role != "monitor":
+            self._warn_of_a_loop()
         if self._recovering:
             self._recover_at = 0.0  # waiting for the old device: try the one just picked at the next check, not in 30 s
         if self.engine and self.engine.is_running:
@@ -876,6 +878,15 @@ class EngineBridge(QObject):
                         self._check_monitor()
                         self._check_ai_model()
 
+    def _warn_of_a_loop(self) -> None:
+        """CABLE Output, the end of the cable the game listens to, picked as the microphone (its name invites it): V-COMMS
+        hears its own output, round and round, and not the player."""
+        mic, out = self._label_for("input"), self._label_for("output")
+        if "CABLE OUTPUT" in mic.upper() and "CABLE INPUT" in out.upper():
+            self._notify("warning", "That is not your microphone",
+                         "CABLE Output is where the game listens. With it as the microphone V-COMMS hears itself, not you: "
+                         "pick the microphone you talk into on the Devices page, and CABLE Output in the game.")
+
     def _back_to_working_device(self, role: str, before: Optional[int]) -> bool:
         """The device just picked does not open (another app holds it on its own, a dock without a screen's speakers): the
         engine goes on with the one that worked a moment ago. It stayed stopped, mid-match perhaps, until the player had
@@ -899,8 +910,12 @@ class EngineBridge(QObject):
     @pyqtSlot(int)
     def set_block_size(self, samples: int) -> None:
         if samples in BLOCK_SIZES or samples in self._offered_block_sizes:
+            changed = samples != self.config.block_size
             self.config.block_size = int(samples)
             self._remember("block_size")
+            if changed and self.engine and self.engine.is_running and samples != self._running_block_size:
+                # as for the stability buffer: the box changed, the delay and the crackling did not, and nothing said why
+                self._notify("info", "Applies at the next start", "Restart the audio engine to use the new buffer size.")
 
     @pyqtSlot()
     def rescan_quietly(self) -> None:
@@ -969,6 +984,7 @@ class EngineBridge(QObject):
                          f"{_short_device_name(name) if name else 'one'}, or switch it on in Windows' Sound settings. {then}")
             return
 
+        picked_output = self.config.output_device_name
         self._sync_device_names()
         self._stand_ins = {role: (self._gone(role), self._label_for(role)) for role in ("input", "output") if self._gone(role)}
         self.engine_state_changed.emit({**self._engine_payload(), "state": "starting", "text": "Starting…"})
@@ -991,6 +1007,14 @@ class EngineBridge(QObject):
                     f"V-COMMS is using {_short_device_name(used)} instead of {_short_device_name(missing)}. "
                     "Once it is connected, stop and start the audio engine to go back to it.",
                 )
+            speakers = self._label_for("output")
+            if not picked_output and not eng.is_virtual_cable(speakers):
+                # Without VB-CABLE the output is Windows' first other device: the window said Live, the changed voice
+                # came out of the speakers, and the team heard nothing (or the untouched voice)
+                self._notify("warning", "No virtual cable found",
+                             f"Your changed voice plays on {_short_device_name(speakers)}, where no game can hear it. Get "
+                             "VB-CABLE (free, vb-audio.com), restart your PC, then pick CABLE Input on the Devices page.")
+            self._warn_of_a_loop()
             self._check_monitor()
             self._check_ai_model()
 
