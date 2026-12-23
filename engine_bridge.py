@@ -940,7 +940,7 @@ class EngineBridge(QObject):
         if self._path_test_running:
             self._notify("warning", "Test in progress", "Wait for the audio path test to finish.")
             return
-        self._recovering = False  # a Start by hand: no start of its own after it
+        waiting, self._recovering = self._recovering, False  # a Start by hand: no start of its own after it
         if not self.engine.is_running and (
                 eng.sound_system_error or any(self._gone(role) for role in DEVICE_ROLES)):
             self._scan_devices(refresh=True)  # it may have been plugged in since: PortAudio does not notice by itself
@@ -956,11 +956,17 @@ class EngineBridge(QObject):
 
         in_idx, out_idx = self._selected["input"], self._selected["output"]
         if in_idx is None or out_idx is None:
+            # There is nothing to start on, so a wait goes on: Start ended it here, the window still said that V-COMMS
+            # waits for the device, and plugging the headset in started nothing any more
+            self._recovering = waiting
             if eng.sound_system_error:
                 applog.get_logger().warning("Audio engine could not start: %s", eng.sound_system_error)
                 self._notify("error", "Couldn't start the audio engine", eng.sound_system_error)
-            else:
-                self._notify("error", "Pick your devices", "Please select valid input and output devices.")
+                return
+            what, name = ("microphone", self._gone("input")) if in_idx is None else ("output device", self._gone("output"))
+            then = "V-COMMS starts by itself once it is there." if waiting else "Then press Start again."
+            self._notify("error", f"No {what} found", f"Windows lists no {what}. Connect "
+                         f"{_short_device_name(name) if name else 'one'}, or switch it on in Windows' Sound settings. {then}")
             return
 
         self._sync_device_names()
@@ -1862,7 +1868,9 @@ class EngineBridge(QObject):
             return
         in_idx, out_idx = self._selected["input"], self._selected["output"]
         if in_idx is None or out_idx is None:
-            self._notify("error", "Pick your devices", "Please select valid input and output devices.")
+            what = "microphone" if in_idx is None else "output device"
+            self._notify("error", f"No {what} found", eng.sound_system_error or
+                         f"Windows lists no {what}. Connect one, press Rescan devices, then run the test again.")
             return
 
         cfg = self.config

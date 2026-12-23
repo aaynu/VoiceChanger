@@ -952,6 +952,44 @@ def test_a_device_picked_while_waiting_is_tried_at_once_and_a_reset_ends_the_wai
         b.close()
 
 
+def test_start_with_no_microphone_at_all_goes_on_waiting_for_it(isolated_home, fake_sd, qapp, watched_by_hand):
+    """The headset was the only microphone. Start while V-COMMS waited for it ended the wait with "Please select valid
+    input and output devices.": the window still said waiting, and plugging the headset in started nothing."""
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        name = b.obj._label_for("input").split(" [")[0]
+        plugged_in = [dict(d) for d in fake_sd.devices]
+        _lose_the_device(b, fake_sd)
+        for device in fake_sd.devices:
+            device["max_input_channels"] = 0
+        b.call("_check_audio_alive")
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["title"] == "No microphone found")
+        assert name in note["text"] and "starts by itself" in note["text"]
+        b.call("run_path_test")
+        note = b.wait("notify", count=2, where=lambda n: n["title"] == "No microphone found")
+        assert "Rescan devices" in note["text"]
+        assert b.last("engine_state_changed")["state"] == "waiting"
+        fake_sd.devices[:] = plugged_in
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert b.last("engine_state_changed")["state"] == "running"
+        # stopped by hand and unplugged again: nothing waits, and the message says to press Start
+        b.call("toggle_engine")
+        for device in fake_sd.devices:
+            device["max_input_channels"] = 0
+        b.call("rescan_devices")
+        b.call("toggle_engine")
+        note = b.wait("notify", count=3, where=lambda n: n["title"] == "No microphone found")
+        assert "press Start again" in note["text"] and b.last("engine_state_changed")["state"] == "stopped"
+        assert not b.obj._recovering
+    finally:
+        b.close()
+
+
 def test_a_start_by_hand_while_waiting_for_the_device_ends_the_wait(isolated_home, fake_sd, qapp, watched_by_hand):
     b = Bridge()
     try:
