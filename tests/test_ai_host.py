@@ -217,6 +217,27 @@ def test_a_call_that_never_returns_ends_the_process(onnx_models):
         host.close()
 
 
+def test_an_answer_that_comes_too_late_is_not_taken_for_the_next_ones(monkeypatch):
+    """The process answered in the moment between the end of the wait and its kill: the answer stayed in the pipe, and
+    the next call got it as its own."""
+    host = ai_host.AIHost()
+    try:
+        kill, late = host._proc.kill, []
+
+        def kill_after_the_answer():
+            late.append(host._conn.poll(20.0))
+            kill()
+
+        monkeypatch.setattr(host._proc, "kill", kill_after_the_answer)
+        with pytest.raises(ai_host.HostGone, match="did not answer"):
+            host.call("hello", timeout=0.0)
+        assert late == [True]
+        with pytest.raises(ai_host.HostGone, match="ended"):
+            host.call("loaded", timeout=5.0)
+    finally:
+        host.close()
+
+
 def test_a_frozen_process_is_ended_though_it_never_takes_the_request():
     """Only the wait for the answer had a time limit. A chunk of speech is bigger than the pipe's buffer, so handing it
     to a process that is stuck waited without end, and the AI voice stayed silent without ever being loaded again."""
