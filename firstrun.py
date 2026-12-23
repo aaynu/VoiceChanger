@@ -62,6 +62,7 @@ class FirstRunDialog(FastMessageBox):
         self._window = window
         self._devices = window.devicesView
         self._test_running = False
+        self._test_result = ""  # what the last test in this window found
         self._engine_running = bool(getattr(window, "_engine_live", False))
 
         self.viewLayout.addWidget(SubtitleLabel("Set up V-COMMS"))
@@ -239,9 +240,15 @@ class FirstRunDialog(FastMessageBox):
     def _update_test_enabled(self) -> None:
         running = self._engine_running
         self.testButton.setEnabled(not self._test_running and not running)
-        if running and not self._test_running:
+        if self._test_running:
+            return
+        # Each time anew: "Stop the audio engine" stayed also once it had been stopped (from the tray, which works while
+        # this window is open), next to a button that could be pressed; and an engine started later wiped the result
+        if self._test_result:
+            self.testText.setText(self._test_result)
+        elif running:
             self.testText.setText("Stop the audio engine to run the test (it needs the microphone and the cable to itself).")
-        elif not self._test_running and not self.testText.text():
+        else:
             self.testText.setText("Records 2 seconds from your mic, runs it through the voice effects and plays a tone through the cable.")
 
     def _run_test(self) -> None:
@@ -252,24 +259,28 @@ class FirstRunDialog(FastMessageBox):
     def _test_state(self, data: dict) -> None:
         self._test_running = bool(data.get("running"))
         if self._test_running:
+            self._test_result = ""
             self.testText.setText("Testing: say something into your microphone...")
             self._set_icon(self.testIcon, "info")
         self._update_test_enabled()
 
     def _test_finished(self, data: dict) -> None:
         if data.get("passed") and not data.get("cable_checked"):
-            self.testText.setText("Your microphone and the effects work, but the output device is not VB-CABLE, so VALORANT "
-                                  "would not hear you. Pick CABLE Input as the output on the Devices page, then test again.")
-            self._set_icon(self.testIcon, "warn")
+            self._show_test_result("Your microphone and the effects work, but the output device is not VB-CABLE, so VALORANT "
+                                   "would not hear you. Pick CABLE Input as the output on the Devices page, then test again.",
+                                   "warn")
             return
         if data.get("passed"):
-            self.testText.setText("Passed: your voice reaches CABLE Output, which is what VALORANT listens to.")
-            self._set_icon(self.testIcon, "ok")
+            self._show_test_result("Passed: your voice reaches CABLE Output, which is what VALORANT listens to.", "ok")
             return
         failed = next((s for s in data.get("steps", []) if s.get("status") == "fail"), None)
         why = f"{failed['stage']}: {failed['text']}" if failed and failed.get("stage") else (failed or {}).get("text", "")
-        self.testText.setText(f"Failed. {why} More detail is on the Devices page.".strip())
-        self._set_icon(self.testIcon, "error")
+        self._show_test_result(f"Failed. {why} More detail is on the Devices page.".strip(), "error")
+
+    def _show_test_result(self, text: str, state: str) -> None:
+        self._test_result = text
+        self.testText.setText(text)
+        self._set_icon(self.testIcon, state)
 
     def _disconnect(self, *_args) -> None:
         bridge = self._window.bridge

@@ -334,6 +334,7 @@ def test_first_run_setup_steps(window, fake_sd, monkeypatch):
         assert pump(lambda: window.liveView.engineButton.isEnabled())  # not while it says "Starting…"
         window.liveView.engineButton.click()
         assert pump(lambda: dialog.testButton.isEnabled())
+        assert dialog.testText.text().startswith("Records 2 seconds")  # no longer "Stop the audio engine"
 
         fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
         fake_sd.playrec_fn = lambda sent: sent * 0.9
@@ -347,7 +348,7 @@ def test_first_run_setup_steps(window, fake_sd, monkeypatch):
         assert pump(lambda: not dialog.testButton.isEnabled())
         dialog._run_test()
         pump(timeout=0.3)
-        assert not dialog.testText.text().startswith("Testing")
+        assert dialog.testText.text().startswith("Passed")  # what the last test found is still there
         window.liveView.engineButton.click()
         assert pump(lambda: window.liveView._state == "stopped")
     finally:
