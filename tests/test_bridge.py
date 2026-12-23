@@ -426,6 +426,39 @@ def test_a_launch_without_the_windows_audio_service_says_so_and_recovers(isolate
         b.close()
 
 
+def test_a_sound_system_that_does_not_come_back_is_no_error_at_every_look(bridge, fake_sd, watched_by_hand, monkeypatch):
+    """PortAudio is restarted to find a device again. With the Windows Audio service down it stayed shut down, and asking
+    it for the devices raised: "Something went wrong" at every try, and Start and Rescan did nothing."""
+    down = [True]
+
+    def initialize():
+        if down:
+            raise RuntimeError("Error initializing PortAudio: 'AUDCLNT_E_SERVICE_NOT_RUNNING' [WASAPI error]")
+        fake_sd.initialized = True
+
+    def query_devices(device=None, _real=fake_sd.query_devices):
+        assert fake_sd.initialized, "PortAudio not initialized [PaErrorCode -10000]"
+        return _real(device)
+
+    monkeypatch.setattr(fake_sd, "_initialize", initialize)
+    monkeypatch.setattr(fake_sd, "query_devices", query_devices)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    _lose_the_device(bridge, fake_sd)
+    for _ in range(3):
+        bridge.call("_check_audio_alive")
+    assert pump(lambda: bridge.last("devices_changed")["inputs"] == [])
+    assert bridge.last("engine_state_changed")["state"] == "waiting"
+    assert [n["title"] for n in bridge.notes("error")] == ["Your audio device stopped"]
+    bridge.call("rescan_devices")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "No sound devices")
+    assert "Windows Audio service is not running" in note["text"]
+    down.clear()  # the service is back
+    bridge.call("_check_audio_alive")
+    bridge.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+    assert bridge.last("engine_state_changed")["state"] == "running" and len(bridge.last("devices_changed")["inputs"]) > 1
+
+
 def test_the_other_of_two_same_microphones_is_not_taken_for_the_unplugged_one(isolated_home, fake_sd, qapp, watched_by_hand):
     """Two USB sound chips with the same name, a webcam and the headset: with the headset unplugged, its name without the
     number is the webcam's, and the voice went out on that one, for good."""

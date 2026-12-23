@@ -72,6 +72,7 @@ def fake_sd(monkeypatch):
     sd = FakeSoundDevice()
     monkeypatch.setattr(engine, "sd", sd)
     monkeypatch.setattr(engine, "SOUNDDEVICE_AVAILABLE", True)
+    monkeypatch.setattr(engine, "sound_system_error", "")
     return sd
 
 

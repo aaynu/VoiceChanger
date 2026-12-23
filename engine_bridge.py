@@ -339,7 +339,7 @@ class EngineBridge(QObject):
             QTimer.singleShot(0, self._resume_engine)  # once the window has everything it needs to show it
         if self._ai_voice_kept:
             QTimer.singleShot(0, self._resume_ai_voice)  # after the engine: its preset voice plays while the model loads
-        if not eng.SOUNDDEVICE_AVAILABLE:  # the lists on the Devices page are empty: say why
+        if eng.sound_system_error:  # the lists on the Devices page are empty: say why
             applog.get_logger().warning("No sound system: %s", eng.sound_system_error)
             self._notify("error", "No sound devices", eng.sound_system_error)
         if self._library.load_error:
@@ -781,18 +781,12 @@ class EngineBridge(QObject):
     # ======================================================================================================
 
     def _scan_devices(self, refresh: bool = False) -> None:
-        if refresh and not eng.SOUNDDEVICE_AVAILABLE:
-            eng.load_sound_system()  # it did not start with V-COMMS (its first list of the devices is a fresh one)
-        elif refresh and not (self.engine and self.engine.is_running):
-            # PortAudio only lists devices it saw at start-up; re-initialising it picks up newly plugged ones.
-            try:
-                eng.sd._terminate()
-                eng.sd._initialize()
-            except Exception:
-                try:
-                    eng.sd._initialize()  # never leave PortAudio shut down
-                except Exception:
-                    pass
+        if refresh and not (self.engine and self.engine.is_running):
+            # Failed twice, PortAudio stayed shut down, and asking it for the devices raised: an error message at every
+            # look for a device that dropped out, and Start and Rescan did nothing
+            failed_before = eng.sound_system_error
+            if not eng.restart_sound_system() and eng.sound_system_error != failed_before:
+                applog.get_logger().warning("No sound system: %s", eng.sound_system_error)
         self._inputs, self._outputs = eng.AudioEngineManager.list_audio_devices()
         default_in, default_out = eng.AudioEngineManager.default_devices()  # what Windows' Sound settings name
         twins = eng.twin_devices(self._inputs) | eng.twin_devices(self._outputs)
@@ -917,7 +911,7 @@ class EngineBridge(QObject):
         self.devices_changed.emit(self._devices_payload())
         if self._recovering:
             self._recover_at = 0.0  # the player plugged something in: try at the next check
-        if not eng.SOUNDDEVICE_AVAILABLE:
+        if eng.sound_system_error:
             self._notify("error", "No sound devices", eng.sound_system_error)
             return
         self._notify(
@@ -937,7 +931,7 @@ class EngineBridge(QObject):
             return
         self._recovering = False  # a Start by hand: no start of its own after it
         if not self.engine.is_running and (
-                not eng.SOUNDDEVICE_AVAILABLE or any(self._gone(role) for role in DEVICE_ROLES)):
+                eng.sound_system_error or any(self._gone(role) for role in DEVICE_ROLES)):
             self._scan_devices(refresh=True)  # it may have been plugged in since: PortAudio does not notice by itself
             self.devices_changed.emit(self._devices_payload())
         self._dead_starts = 0
@@ -951,7 +945,7 @@ class EngineBridge(QObject):
 
         in_idx, out_idx = self._selected["input"], self._selected["output"]
         if in_idx is None or out_idx is None:
-            if not eng.SOUNDDEVICE_AVAILABLE:
+            if eng.sound_system_error:
                 applog.get_logger().warning("Audio engine could not start: %s", eng.sound_system_error)
                 self._notify("error", "Couldn't start the audio engine", eng.sound_system_error)
             else:

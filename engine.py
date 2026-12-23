@@ -78,6 +78,29 @@ def load_sound_system() -> bool:
     return SOUNDDEVICE_AVAILABLE
 
 
+def restart_sound_system() -> bool:
+    """Shuts PortAudio down and starts it again: it only lists the devices it saw when it started. Not while a stream is
+    open. When it does not start (the Windows Audio service restarting, a driver being installed), sound_system_error
+    says why, there are no devices, and the next call tries again."""
+    global sound_system_error
+    if not SOUNDDEVICE_AVAILABLE:
+        return load_sound_system()
+    try:
+        sd._terminate()
+    except Exception:
+        pass  # it was not running: the last restart failed
+    for last in (False, True):
+        try:
+            sd._initialize()
+        except Exception as exc:
+            if last:
+                sound_system_error = f"Windows' sound system does not answer. {describe_audio_error(exc)}"
+        else:
+            sound_system_error = ""
+            break
+    return not sound_system_error
+
+
 def _probe_fft_out() -> bool:
     """NumPy 2.0+ FFTs write into a caller's array (``out=``); 1.26 (still allowed by requirements.txt) cannot."""
     try:
@@ -3768,7 +3791,7 @@ class AudioEngineManager:
 
     @staticmethod
     def list_audio_devices() -> Tuple[List[Tuple[int, str]], List[Tuple[int, str]]]:
-        if not SOUNDDEVICE_AVAILABLE:
+        if not SOUNDDEVICE_AVAILABLE or sound_system_error:
             return [], []
         devices = sd.query_devices()
         hostapis = sd.query_hostapis()
