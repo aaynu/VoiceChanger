@@ -695,6 +695,7 @@ class CubicPeriodLockedPitchShifter:
     )
     XFADE_LEN = 256
     REF_LEN = 256
+    CHANGE_HISTORY = 1024  # how much of the voice change() gives at the new pitch (the formant engine's window)
     MIN_JUMP = 260    # ~185 Hz fundamental period @ 48 kHz
     MAX_JUMP = 1028   # ~46 Hz fundamental period @ 48 kHz
     SPAN = (MAX_JUMP - MIN_JUMP) + REF_LEN  # 1024 samples
@@ -767,8 +768,11 @@ class CubicPeriodLockedPitchShifter:
         self._engaged = False          # the last piece was shifted
         self._last_semitones = 0.0     # what it was shifted by (the fade-out keeps it)
         self._steps1 = np.arange(1, self.MAX_PIECE + 1, dtype=np.float32)
-        self._direct = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._engage_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        # the first piece at another pitch, for what follows the shifter (see change())
+        self._left = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        self._left_n = 0               # its length: 0 while the pitch stays
+        self._arrived = np.zeros(self.CHANGE_HISTORY, dtype=np.float32)
 
     def _next_bound_jitter(self) -> float:
         self._jitter_state = (self._jitter_state * 1664525 + 1013904223) & 0xFFFFFFFF
@@ -957,17 +961,25 @@ class CubicPeriodLockedPitchShifter:
 
     def process_into(self, x: np.ndarray, semitones: float) -> None:
         n = len(x)
+        self._left_n = 0
         if n <= self.MAX_PIECE:
             self._process_piece(x, semitones)
             return
         for start in range(0, n, self.MAX_PIECE):
             self._process_piece(x[start : start + self.MAX_PIECE], semitones)
 
+    def change(self) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """None while the pitch stays. When it changed with the block just processed: the block's first piece as it would
+        have been at the pitch being left, and the last CHANGE_HISTORY samples up to that piece's end as if the new pitch
+        had been on all along. The formant engine is fitted to the pitch, so it needs both to go from one to the other."""
+        return (self._left[: self._left_n], self._arrived) if self._left_n else None
+
     def record(self, x: np.ndarray) -> None:
         """Keeps the delay line current without touching ``x`` (while the AI voice, not the shifter, uses the input).
         Disengaged, so the preset path coming back fades the shift in."""
         self._write(x)
         self._engaged = False
+        self._left_n = 0
 
     def _process_piece(self, x: np.ndarray, semitones: float) -> None:
         n = len(x)
@@ -975,30 +987,55 @@ class CubicPeriodLockedPitchShifter:
         self._write(x)
 
         active = abs(semitones) >= 0.05
-        if active == self._engaged:
-            if active:
-                self._shift_piece(x, w, semitones)
-                self._last_semitones = semitones
+        if not active and not self._engaged:
             return
-        # Engaging or disengaging (to or from a pitch-0 preset such as Radio): the shifted voice is delayed by ~20 ms,
-        # so cutting between it and the direct voice at a block edge jumped to another point of the waveform, 13x the
-        # voice's largest sample-to-sample move. Crossfade the two across this piece instead.
-        direct = self._direct[:n]
-        np.copyto(direct, x)
-        self._shift_piece(x, w, semitones if active else self._last_semitones)
-        ramp = self._engage_ramp[:n]  # the shifted voice's weight: 1/n .. 1 coming in, 1 - 1/n .. 0 going out
-        np.multiply(self._steps1[:n], 1.0 / n, out=ramp)
-        if not active:
-            np.subtract(1.0, ramp, out=ramp)
-        np.subtract(x, direct, out=x)
-        np.multiply(x, ramp, out=x)
-        np.add(x, direct, out=x)
+        if active and self._engaged and semitones == self._last_semitones:
+            self._shift_piece(x, w, semitones)
+            return
+
+        # another pitch than the last piece's: that one runs on for this piece, next to the new one (see change())
+        left, arrived = self._left[:n], self._arrived
+        self._left_n = n
+        if self._engaged:
+            delay_a, delay_b, xfade_pos = self.delay_a, self.delay_b, self.xfade_pos
+            self._shift_piece(left, w, self._last_semitones, splice=False)
+            self.delay_a, self.delay_b, self.xfade_pos = delay_a, delay_b, xfade_pos  # the new one starts there too
+        else:
+            np.copyto(left, x)
+        before = self.CHANGE_HISTORY - n
+        if active:
+            self._read_back(w, semitones, arrived[:before])
+            self._shift_piece(x, w, semitones)
+        else:
+            self._read_slice(w - before, before, arrived)
+        np.copyto(arrived[before:], x)
+        if active != self._engaged:
+            # Engaging or disengaging (to or from a pitch-0 preset such as Radio): the shifted voice is delayed by
+            # ~20 ms, so cutting between it and the direct voice at a block edge jumped to another point of the waveform,
+            # 13x the voice's largest sample-to-sample move. Crossfade the two across this piece instead.
+            ramp = self._engage_ramp[:n]  # the new voice's weight, 1/n .. 1
+            np.multiply(self._steps1[:n], 1.0 / n, out=ramp)
+            np.subtract(x, left, out=x)
+            np.multiply(x, ramp, out=x)
+            np.add(x, left, out=x)
         self._engaged = active
         if active:
             self._last_semitones = semitones
 
-    def _shift_piece(self, x: np.ndarray, w: int, semitones: float) -> None:
-        """Writes the shifted voice for the piece just recorded at ``w`` into ``x``."""
+    def _read_back(self, w: int, semitones: float, out: np.ndarray) -> None:
+        """The voice just before the piece recorded at ``w``, as a head running at this shift all along would have read it
+        to be where the heads are now. No splice in it, and no allocation."""
+        m = len(out)
+        rate = 1.0 - 2.0 ** (semitones / 12.0)
+        delay = self.delay_b if self.XFADE_LEN > self.xfade_pos > self.XFADE_LEN // 2 else self.delay_a
+        for start in range(0, m, self.MAX_PIECE):
+            part = out[start : min(start + self.MAX_PIECE, m)]
+            n = len(part)
+            self._interp_cubic_head(w + start - m, n, delay + rate * (start - m), rate, self._da[:n], self._ra[:n], part)
+
+    def _shift_piece(self, x: np.ndarray, w: int, semitones: float, splice: bool = True) -> None:
+        """Writes the shifted voice for the piece just recorded at ``w`` into ``x``. ``splice`` False: no new splice is
+        started (one piece can always do without: the bounds leave room for more than that)."""
         n = len(x)
         # The shift is the slider's, exactly. The voice coming in is a human one: its intonation, stress and aperiodic
         # micro-variation are carried through by the shift, which only scales them. Two additions on top used to make
@@ -1009,7 +1046,7 @@ class CubicPeriodLockedPitchShifter:
         pitch_ratio = 2.0 ** (semitones / 12.0)
         rate = 1.0 - pitch_ratio
 
-        if self.xfade_pos >= self.XFADE_LEN:
+        if splice and self.xfade_pos >= self.XFADE_LEN:
             # Splice on where head A will be once a crossfade started now has finished, not where it is now: it moves
             # by rate * n per piece (150 samples at +8 semitones), so testing the current delay let it run past the
             # bound and into the hard delay limits, which clamped it, a jump of up to ~20 samples (a phase break heard
@@ -1183,8 +1220,10 @@ class PsychoacousticFormantAndGlottalEngine:
         self._pair_spec = np.zeros((2, self.BINS), dtype=np.complex64)
         self._h_min = self._pair[1, : self.FIR_TAPS]  # the filter's taps, made in place
         self._h_spec_now = np.ones(self.BINS, dtype=np.complex64)  # the filter the last piece ended on (ones: none)
-        self._conv_prod = np.zeros((2, self.BINS), dtype=np.complex64)  # (old filter, new - old) x the frame
+        self._conv_prod = np.zeros((2, self.BINS), dtype=np.complex64)  # through the old filter, and new - old
         self._conv = np.zeros((2, self.N_FFT), dtype=np.float32)
+        self._left_frame = np.zeros(self.N_FFT, dtype=np.float32)  # the frame of the voice at the pitch being left
+        self._left_spec = np.zeros(self.BINS, dtype=np.complex64)
         self._fir_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._fir_ramp_n = 0  # the piece length _fir_ramp was made for
 
@@ -1227,13 +1266,23 @@ class PsychoacousticFormantAndGlottalEngine:
         """Each bin <- the largest within ``radius`` bins (fewer at the edges): one C call instead of 2 x radius."""
         return maximum_filter1d(log_mag, 2 * radius + 1, output=self._peak_scratch, mode="nearest")
 
-    def process_into(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float) -> None:
+    def process_into(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float,
+                     change: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> None:
+        """In place. ``change``: what the pitch shifter's change() gave for this block.
+
+        At a new pitch the filter fitted to the last one used to fade out over the new voice's first 5 ms. A voice shifted
+        down by an octave has next to nothing above 2-4 kHz, so its filter lifts what is there by up to 26 dB: on a voice
+        that does have it that was a burst 15 dB louder than the voice, a loud crack for the whole team at a switch from
+        a deep preset to a higher one (8 dB from -4 to +4.5 semitones). The new filter in turn was made from the old
+        voice in the window, up to 10 dB too loud for the next 20 ms. Now each voice goes through its own filter, the
+        new one's window holds the voice at the new pitch, and the two results are crossfaded."""
         n = len(x)
         if n <= self.MAX_PIECE:
-            self._process_piece(x, pitch_semitones, formant_semitones)
+            self._process_piece(x, pitch_semitones, formant_semitones, change)
             return
         for start in range(0, n, self.MAX_PIECE):
-            self._process_piece(x[start : start + self.MAX_PIECE], pitch_semitones, formant_semitones)
+            self._process_piece(x[start : start + self.MAX_PIECE], pitch_semitones, formant_semitones, change)
+            change = None
 
     def record(self, x: np.ndarray) -> None:
         """Keeps the analysis window current without touching ``x`` (while the AI voice uses the input). The preset
@@ -1248,14 +1297,21 @@ class PsychoacousticFormantAndGlottalEngine:
         self._chest_gain_applied = 0.0
         self.chest_zi.fill(0.0)
 
-    def _process_piece(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float) -> None:
-        frame = self.mirror.push_and_get_view(x)
-        a_frame = self.analysis.push_and_get_view(x)
+    def _process_piece(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float,
+                       change: Optional[Tuple[np.ndarray, np.ndarray]]) -> None:
+        moved = change is not None
+        voice = x
+        if moved:
+            left, voice = change
+            np.copyto(self._left_frame, self.mirror.push_and_get_view(left))
+            np.copyto(x, voice[-len(x) :])
+        frame = self.mirror.push_and_get_view(voice)
+        a_frame = self.analysis.push_and_get_view(voice)
         if abs(pitch_semitones) < 0.05 and abs(formant_semitones) < 0.05:
-            if self._tract_on:
+            if self._tract_on or moved:
                 # switched off (both sliders at 0): one more piece fades the filter and the chest resonance out,
                 # instead of cutting to the plain voice mid-waveform; the next setting grows from a flat envelope
-                self._filter_piece(x, frame, False)
+                self._filter_piece(x, frame, False, moved)
                 self._apply_chest(x, 0.0)
                 self._tract_on = False
                 self._held = False
@@ -1265,7 +1321,7 @@ class PsychoacousticFormantAndGlottalEngine:
 
         n = len(x)
         np.multiply(a_frame, self.win, out=self._windowed)
-        retarget = pitch_semitones != self._last_pitch or formant_semitones != self._last_formant
+        retarget = moved or pitch_semitones != self._last_pitch or formant_semitones != self._last_formant
         if self._tract_on and not retarget and float(np.dot(x, x)) < self.QUIET_MS * n:
             # No voice in this piece (a pause, the gate closed): the envelope of the window's fading tail, then of
             # silence or the room's hiss, is not the speaker's, and following it walked the correction back to flat
@@ -1362,15 +1418,16 @@ class PsychoacousticFormantAndGlottalEngine:
         h_raw = _irfft_into(H_min, self._h_full)[: self.FIR_TAPS]
         np.multiply(h_raw, self.win_tap, out=self._h_min)
 
-        self._filter_piece(x, frame, True)
+        self._filter_piece(x, frame, True, moved)
         self._tract_on = True
         self._apply_chest(x, pitch_semitones)
 
-    def _filter_piece(self, x: np.ndarray, frame: np.ndarray, filtered: bool) -> None:
+    def _filter_piece(self, x: np.ndarray, frame: np.ndarray, filtered: bool, moved: bool = False) -> None:
         """x <- this piece through the vocal-tract filter, crossfading from the filter the last piece ended on to the
         taps in ``_h_min`` (``filtered`` False: to no filter, the plain voice). The filter changes every piece as it
         follows the voice, and running each new one on the state the previous one left was a transient at every piece
-        edge (worst at a preset switch). Two batched 512-point FFT calls into preallocated buffers, no allocation."""
+        edge (worst at a preset switch). Two batched 512-point FFT calls into preallocated buffers, no allocation.
+        ``moved``: the pitch changed, and the old filter gets the voice at the old pitch, in ``_left_frame``."""
         n = len(x)
         tail = self.N_FFT - n  # the piece's outputs in the circular convolution (no wrap: tail >= FIR_TAPS - 1)
         spec = self._pair_spec
@@ -1383,9 +1440,9 @@ class PsychoacousticFormantAndGlottalEngine:
             new.fill(1.0)
         old = self._h_spec_now
         prod = self._conv_prod
-        np.multiply(seg, old, out=prod[0])
-        np.subtract(new, old, out=old)  # (old now holds new - old)
-        np.multiply(seg, old, out=prod[1])
+        np.multiply(_rfft_into(self._left_frame, self._left_spec) if moved else seg, old, out=prod[0])
+        np.multiply(seg, new, out=prod[1])
+        np.subtract(prod[1], prod[0], out=prod[1])
         conv = _irfft_into(prod, self._conv)
         y_old, y_diff = conv[0, tail:], conv[1, tail:]
         ramp = self._fir_ramp[:n]
@@ -3484,7 +3541,8 @@ class RealTimeDSPChain:
             self.human_shifter.process_into(x, p.pitch_semitones)
 
             # 4b. Minimum-Phase Cepstral Formant, Piriform Anchor & Glottal OQ Engine
-            self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)  # same: keeps its window current
+            # (also called at 0: keeps its window current)
+            self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones, self.human_shifter.change())
 
             # Restore crisp natural sibilants and plosive attacks. Only the band above 4.2 kHz is restored, for onsets
             # too: the onset guard used to crossfade up to 40% of the whole unshifted input in at every syllable start
