@@ -155,7 +155,7 @@ class SettingsView(PageBase):
         self.aiCard.add_row(
             FluentIcon.SPEED_HIGH,
             "Quicker AI voice",
-            "RVC voices come out 40 to 80 ms sooner, but less clear, for more work on the graphics card.",
+            "RVC voices come out 40 to 80 ms sooner, but less natural, for more work on the graphics card.",
             self.quickAiSwitch,
         )
         self.content.addWidget(self.aiCard)

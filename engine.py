@@ -1681,8 +1681,9 @@ class ONNXVoiceStreamer:
     # the one made from the whole recording. 3.9 ms per chunk against 2.9 on an RTX 5060. On the CPU it would triple.
     HUBERT_PAST_16K = 10240  # 640 ms @ 16kHz
     # The generator on a fast GPU hears 2 s too (HuBERT with it), not 260 ms: the past it was trained with is seconds long.
-    # Measured on a real voice through this path with RMVPE's pitch: with 260 ms a speech recogniser got 51% of the words
-    # wrong, with 2 s 28% (14% when the whole recording is converted at once). No delay either: it is sound already heard.
+    # Measured on a real recording, words a speech recogniser got wrong: 43% with 260 ms and YIN's pitch, 27% with 2 s and
+    # RMVPE's (mean of four runs, 24 to 32: the generator's noise alone moves one that much, so compare averages). No
+    # delay either: it is sound already heard.
     # The first of these many frames of 10 ms that a voice model converts in LONG_CONVERT_MS is used (some decode all of
     # it every time), else TOTAL_FRAMES_100HZ.
     LONG_FRAMES = (200, 100, 50)
@@ -1747,8 +1748,8 @@ class ONNXVoiceStreamer:
         "HANGOVER_CHUNKS": 4, "BROKEN_AFTER": 10, "PEAK_DECAY": 0.99, "MEAN_F0_KEEP": 0.938, "MEAN_LEVEL_KEEP": 0.949,
     }
     # The usual voice on a graphics card that is quick enough: 80 ms at a time too, and the models hear 40 ms of what comes
-    # after it before they convert it, for half of the delay the quicker chunks save. A sound is told by what follows it
-    # as well.
+    # after it before they convert it, for half of the delay the quicker chunks save. It sounds more
+    # natural for it (a model that predicts listeners' ratings: 2.7 against 2.1); the words are as clear either way.
     AHEAD_SAMPLES = 0
     AHEAD_SIZES = {
         **QUICK_SIZES, "AHEAD_SAMPLES": 1920,
