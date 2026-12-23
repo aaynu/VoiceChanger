@@ -531,7 +531,10 @@ class MainWindow(FluentWindow):
             self.restore_from_tray()
 
     def restore_from_tray(self) -> None:
-        self.showNormal()
+        # Only no longer minimized: showNormal() also shrank a maximized window, each time it came back from the tray,
+        # and at a click on the tray icon or a second start while it was open
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
 
@@ -572,12 +575,13 @@ class MainWindow(FluentWindow):
         self._sync_telemetry()
 
     def closeEvent(self, e) -> None:
+        if not self._quitting:  # (quit_app has, before it hid the window) also when Windows shuts down with it open
+            self.settings.setValue("window/geometry", self.saveGeometry())
         if self._quitting or self._session_ending:
             super().closeEvent(e)
             return
         # closing only hides the window: audio and hotkeys keep running from the tray
         e.ignore()
-        self.settings.setValue("window/geometry", self.saveGeometry())
         self.hide()
         self.tray.showMessage(
             f"{APP_NAME} is still running",

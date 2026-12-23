@@ -129,6 +129,36 @@ def test_close_hides_to_tray_and_restores(window):
     assert window.isVisible()
 
 
+def test_a_maximized_window_comes_back_maximized(window):
+    """showNormal() shrank it each time it came back from the tray, and at a click on the tray icon while it was open."""
+    window.showMaximized()
+    pump(lambda: window.isMaximized())
+    window.restore_from_tray()  # a click on the tray icon, or a second start of V-COMMS
+    assert window.isMaximized()
+    window.close()
+    window.restore_from_tray()
+    assert window.isVisible() and window.isMaximized()
+    window.showMinimized()
+    pump(lambda: window.isMinimized())
+    window.restore_from_tray()
+    pump(timeout=0.05)
+    assert window.isVisible() and not window.isMinimized() and window.isMaximized()
+    window.showNormal()
+    window.close()
+    window.restore_from_tray()
+    assert window.isVisible() and not window.isMaximized()
+
+
+def test_the_place_of_the_window_is_kept_when_windows_shuts_down(window):
+    """It was only written down when the window was closed or V-COMMS was left, not at a shutdown with it open."""
+    window.resize(1003, 707)
+    window.on_session_end()
+    window.close()
+    other = appdata.qsettings()
+    other.sync()
+    assert bytes(window.settings.value("window/geometry")) == bytes(window.saveGeometry())
+
+
 # ------------------------------------------------------------------------------------------------ live page
 @pytest.mark.parametrize("seed", SEEDS)
 def test_preset_tiles_drive_the_engine(window, seed):
