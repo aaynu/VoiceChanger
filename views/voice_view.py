@@ -58,10 +58,14 @@ ROWS_PER_TICK = 2       # a preset change moves the sliders two at a time, 4 ms 
 ROW_TICK_MS = 4         # ... so no single stretch of Python painting is long enough to hold up the audio thread
 
 
+FIT_TIP = ("Talk for a few seconds: the pitch is set to where this voice sounds natural, from your own, "
+           "and the noise gate between your words and your room")
+
+
 class VoiceView(PageBase):
     paramChanged = pyqtSignal(str, float)   # voice parameter name, new value
     resetRequested = pyqtSignal()           # re-apply the active preset
-    fitRequested = pyqtSignal()             # fit the pitch to the player's own voice (again: stop listening)
+    fitRequested = pyqtSignal()             # fit the pitch and the gate to the player's voice and room (again: stop)
     presetRequested = pyqtSignal(str)       # switch to this built-in preset
     presetSaveRequested = pyqtSignal(str)   # save the current settings under this name
     presetImportRequested = pyqtSignal(str)     # path of a preset file
@@ -97,7 +101,7 @@ class VoiceView(PageBase):
         self.resetButton.setToolTip("Every slider back to the preset's own, the noise gate and the fitted pitch too")
         self.resetButton.clicked.connect(self.resetRequested)
         self.fitButton = PushButton(FluentIcon.MICROPHONE, "Fit to my voice")
-        self.fitButton.setToolTip("Talk for a few seconds: the pitch is set to where this voice sounds natural, from your own")
+        self.fitButton.setToolTip(FIT_TIP)
         self.fitButton.clicked.connect(self.fitRequested)
         self.actions.addWidget(self.fitButton)
         self.actions.addWidget(self.presetsButton)
@@ -183,7 +187,7 @@ class VoiceView(PageBase):
         listening = data["running"]
         self.fitButton.setText(f"Listening… {data['heard'] * 100:.0f}%" if listening else "Fit to my voice")
         self.fitButton.setToolTip("Talk as you do in a match. Click to stop." if listening else
-                                  "Talk for a few seconds: the pitch is set to where this voice sounds natural, from your own")
+                                  FIT_TIP)
 
     def apply_params(self, params: dict) -> None:
         self.update_when_shown("params", lambda: self._queue_rows(params))

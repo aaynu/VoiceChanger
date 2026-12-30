@@ -303,8 +303,8 @@ class EngineBridge(QObject):
         self._own_gate: Optional[float] = None  # the noise gate set by hand, for every built-in preset (dBFS)
         self._own_pitch: Optional[float] = None  # what the player talks at (Hz), see fit_voice
         self._fit_timer: Optional[QTimer] = None
-        self._fit_heard: List[float] = []
-        self._fit_until = 0.0
+        self._fit_heard: List[Tuple[float, float, float]] = []  # (level, level at the gate, pitch or 0) of each look
+        self._fit_until, self._fit_floor, self._fit_skip = 0.0, 1.0, 0
         self._voice_timer: Optional[QTimer] = None
 
     # ======================================================================================================
@@ -1235,8 +1235,8 @@ class EngineBridge(QObject):
                                     100.0 * self._gate_through / looks)
         self._notify("warning", "Your microphone is very quiet",
                      "If you have been talking, your team heard little of it: the noise gate takes your voice for background "
-                     f"noise. Raise the volume of {_short_device_name(mic)} in Windows' Sound settings, or lower the noise "
-                     "gate on the Voice page.")
+                     f"noise. Raise the volume of {_short_device_name(mic)} in Windows' Sound settings, or press Fit to my "
+                     "voice on the Voice page, which lowers the noise gate.")
 
     @staticmethod
     def _mic_blocked() -> str:
@@ -1486,29 +1486,22 @@ class EngineBridge(QObject):
 
     @pyqtSlot()
     def fit_voice(self) -> None:
-        """Fit to my voice: listens to the player talk for a few seconds and shifts them to where the voice they picked
-        sounds natural (see eng.fitted_pitch), now and whenever they pick one of the built-in voices. Pressed again while
-        it listens, it stops."""
+        """Fit to my voice: listens to the player talk for a few seconds, shifts them to where the voice they picked sounds
+        natural (see eng.fitted_pitch) and sets the noise gate between their words and their room (see eng.fitted_gate),
+        now and whenever they pick one of the built-in voices. Pressed again while it listens, it stops."""
         if self._fit_timer.isActive():
             self._end_fit()
-            return
-        cfg = self.config
-        name = cfg.active_preset.partition(" (")[0]
-        if cfg.enable_onnx:
-            why = ("Switch the AI voice off first", "The AI voice has a pitch of its own. This fits the preset voices.")
-        elif eng.fitted_pitch(cfg.current_params, 120.0) is None:
-            why = ("This voice needs no fitting", f"{name} does not aim at a pitch. Pick one of the female voices or Deep Shadow first.")
         elif not self.engine.is_running:
-            why = ("Start the audio engine first", "V-COMMS listens to you talk for a few seconds, then sets the pitch.")
-        elif cfg.mic_muted:
-            why = ("Your microphone is muted", "Unmute it, then press Fit to my voice again and talk for a few seconds.")
+            self._notify("info", "Start the audio engine first",
+                         "V-COMMS listens to you talk for a few seconds, then sets the pitch and the noise gate.")
+        elif self.config.mic_muted:
+            self._notify("info", "Your microphone is muted",
+                         "Unmute it, then press Fit to my voice again and talk for a few seconds.")
         else:
-            self._fit_heard = []
+            self._fit_heard, self._fit_floor, self._fit_skip = [], 1.0, 2  # (the last sound may still be the unmuting's)
             self._fit_until = time.monotonic() + FIT_WAIT_S
             self._fit_timer.start()
             self.fit_state.emit({"running": True, "heard": 0.0})
-            return
-        self._notify("info", *why)
 
     def _end_fit(self) -> None:
         self._fit_timer.stop()
@@ -1517,37 +1510,59 @@ class EngineBridge(QObject):
     @pyqtSlot()
     def _listen_for_pitch(self) -> None:
         engine = self.engine
-        if engine is None or not engine.is_running or self.config.enable_onnx:
+        if engine is None or not engine.is_running:
             self._end_fit()
             return
-        _level, hz, is_open = engine.voice_at_the_gate(0.0)
-        if hz and is_open and not self.config.mic_muted:
-            self._fit_heard.append(hz)
-            self.fit_state.emit({"running": True, "heard": len(self._fit_heard) / FIT_LOOKS})
-        if len(self._fit_heard) >= FIT_LOOKS:
+        if self.config.mic_muted:
+            self._fit_skip = 2  # (the effects heard silence while muted: that is not what the room sounds like)
+        elif self._fit_skip:
+            self._fit_skip -= 1
+        else:
+            level, hz, _open = engine.voice_at_the_gate(2.0 * self._fit_floor)  # (hum repeats like a voice, but stays level)
+            self._fit_floor = max(min(level, 1.01 * self._fit_floor), 1e-5)
+            self._fit_heard.append((level, engine.dsp.level_at_gate, hz))
+        said = sum(1 for _level, _at_gate, hz in self._fit_heard if hz)
+        if said >= FIT_LOOKS:
             self._end_fit()
-            self._use_own_pitch(sorted(self._fit_heard)[len(self._fit_heard) // 2])
+            self._use_what_was_heard()
         elif time.monotonic() > self._fit_until:
             self._end_fit()
             self._notify("warning", "Didn't hear enough of you",
                          "Press Fit to my voice and talk for a few seconds, the way you talk in a match.")
+        elif said:
+            self.fit_state.emit({"running": True, "heard": said / FIT_LOOKS})
 
-    def _use_own_pitch(self, hz: float) -> None:
-        cfg = self.config
-        fitted = eng.fitted_pitch(cfg.current_params, hz)
-        if fitted is None:  # (another voice was picked meanwhile)
-            self._notify("info", "This voice needs no fitting", "Pick one of the female voices or Deep Shadow, then try again.")
-            return
-        self._own_pitch = hz
-        self.set_param("pitch_semitones", fitted)
+    def _use_what_was_heard(self) -> None:
         self._flush_params()
-        self._remember_voice()
-        self.params_changed.emit(self._params_payload())
-        applog.get_logger().info("The pitch was fitted to the player's voice: %+.1f semitones", fitted)
-        self._notify("success", "Fitted to your voice",
-                     f"You talk at about {hz:.0f} Hz. {cfg.active_preset.partition(' (')[0]} now plays you at about "
-                     f"{hz * 2.0 ** (fitted / 12.0):.0f} Hz ({fitted:+.1f} semitones). The other voices follow when you pick "
-                     "them. Reset to preset undoes it.")
+        cfg = self.config
+        name = cfg.active_preset.partition(" (")[0]
+        voiced = sorted(hz for _level, _at_gate, hz in self._fit_heard if hz)
+        hz = voiced[len(voiced) // 2]
+        pitch = None if cfg.enable_onnx else eng.fitted_pitch(cfg.current_params, hz)  # (the AI voice has its own pitch)
+        gate, clear = eng.fitted_gate(cfg.current_params, self._fit_heard)
+        before, told = cfg.current_params.gate_threshold_db, []
+        if pitch is not None:
+            self._own_pitch = hz
+            self.set_param("pitch_semitones", pitch)
+            told.append(f"You talk at about {hz:.0f} Hz: {name} now plays you at about {hz * 2.0 ** (pitch / 12.0):.0f} Hz "
+                        f"({pitch:+.1f} semitones).")
+        if gate != before:
+            self.set_param("gate_threshold_db", gate)
+            told.append(f"The noise gate went from {before:.0f} to {gate:.0f} dB, " +
+                        ("over the noise of your room." if gate > before else "so that all of your words get through."))
+        else:
+            told.append(f"The noise gate ({gate:.0f} dB) fits your voice and your room as it is.")
+        if not clear:
+            told.append("There is a lot of noise in your room, and some of it still gets through: move the microphone closer "
+                        "to your mouth.")
+        if pitch is not None or gate != before:
+            self._flush_params()
+            self._remember_voice()
+            self.params_changed.emit(self._params_payload())
+            told.append("The other built-in voices follow when you pick them. Reset to preset undoes it.")
+        applog.get_logger().info("Fit to my voice: pitch %s, noise gate %.0f dB (was %.0f)%s", pitch, gate, before,
+                                 "" if clear else ", noisy")
+        self._notify("success" if clear else "warning", "Fitted to your voice", " ".join(told))
 
     @pyqtSlot(str, float)
     def set_param(self, name: str, value: float) -> None:

@@ -587,6 +587,114 @@ def test_the_voices_are_fitted_to_the_players_own_pitch(isolated_home, fake_sd, 
         b.close()
 
 
+def room_noise(kind, seconds, db, rng, sr=48000):
+    """The noise of a room at this level: hiss, a PC's fan, or mains hum."""
+    n = int(seconds * sr)
+    if kind == "hum":
+        x = sum(np.sin(2 * np.pi * 50 * k * np.arange(n) / sr + k) / k ** 0.7 for k in range(1, 9))
+    else:
+        x = rng.standard_normal(n + 4096)
+        if kind == "fan":
+            spectrum = np.fft.rfft(x)
+            x = np.fft.irfft(spectrum / np.maximum(np.arange(len(spectrum)) * sr / len(x), 60.0), len(x))
+        x = x[2048 : 2048 + n]
+    return (x * 10 ** (db / 20) / np.sqrt(np.mean(x**2))).astype(np.float32)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_the_noise_gate_is_fitted_to_the_players_voice_and_room(isolated_home, fake_sd, qapp, fit_by_hand, seed):
+    """Every voice's gate opens at -52 or -54 dB. The noise of a room over that went out between the words, through the
+    pitch shifter; and of a quiet microphone's words a part did not get through."""
+    rng = np.random.default_rng(seed)
+    voice_db, preset = float(rng.uniform(-50.0, -22.0)), list(eng.TACTICAL_PRESETS)[seed % 8]
+    kind, room_db = ("hiss", "fan", "hum")[seed % 3], voice_db - float(rng.uniform(26.0, 45.0))
+    said, room = talking(9.0, voice_db, rng), room_noise(kind, 9.0, room_db, rng)
+    b = Bridge()
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        b.call("apply_preset", preset)
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        fit_by_hand(b, said + room)
+        told = b.wait("notify", where=lambda n: n["title"] == "Fitted to your voice")
+        params, before = b.obj.config.current_params, eng.TACTICAL_PRESETS[preset].gate_threshold_db
+
+        def gets_through(sound):
+            dsp = eng.RealTimeDSPChain(48000)
+            dsp.update_parameters(params)
+            blocks = sound[: len(sound) // 256 * 256].reshape(-1, 256)
+            opened = [dsp.process_block(block) is not None and dsp._gate_open for block in blocks]
+            return np.array(opened), np.sqrt(np.mean(blocks**2, axis=1))
+
+        opened, level = gets_through(said + room)
+        words = np.sqrt(np.mean(said[: len(opened) * 256].reshape(-1, 256) ** 2, axis=1))
+        words = words > 10 ** ((voice_db - 14.0) / 20)
+        assert words.sum() > 300 and opened[words].mean() > 0.97, (preset, voice_db, kind, room_db, params.gate_threshold_db)
+        assert gets_through(room)[0][8:].mean() < 0.05, (preset, voice_db, kind, room_db, params.gate_threshold_db)
+        gate = params.gate_threshold_db
+        if gate == before:
+            assert "fits your voice and your room as it is" in told["text"] and b.obj._own_gate is None
+        else:
+            assert f"The noise gate went from {before:.0f} to {gate:.0f} dB, {'over' if gate > before else 'so that'}" in told["text"]
+            assert b.last("params_changed")["gate_threshold_db"] == gate == b.obj._own_gate
+            other = list(eng.TACTICAL_PRESETS)[(seed + 3) % 8]
+            b.call("apply_preset", other)  # the player's room, whichever voice they pick
+            assert pump(lambda: b.obj.config.active_preset == other) and b.obj.config.current_params.gate_threshold_db == gate
+            b.call("reset_to_preset")
+            assert pump(lambda: b.obj._own_gate is None)
+    finally:
+        b.close()
+
+
+def test_a_fit_in_too_much_noise_says_so(isolated_home, fake_sd, qapp, fit_by_hand):
+    rng = np.random.default_rng(5)
+    b = Bridge()
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        sound = talking(12.0, -25.0, rng) + room_noise("fan", 12.0, -36.0, rng)
+        fit_by_hand(b, sound[: 48000 * 2])
+        b.call("set_flag", "mic_muted", True)  # muted for a moment meanwhile: that silence is not the room's
+        assert pump(lambda: b.obj.config.mic_muted)
+        fit_by_hand(b, sound[48000 * 2 : 48000 * 3])
+        b.call("set_flag", "mic_muted", False)
+        assert pump(lambda: not b.obj.config.mic_muted)
+        fit_by_hand(b, sound[48000 * 3 :])
+        told = b.wait("notify", where=lambda n: n["title"] == "Fitted to your voice")
+        assert told["level"] == "warning" and "a lot of noise in your room" in told["text"]
+        assert -45.0 <= b.obj.config.current_params.gate_threshold_db <= -32.0
+    finally:
+        b.close()
+
+
+def test_with_the_ai_voice_on_only_the_gate_is_fitted(isolated_home, fake_sd, qapp, fit_by_hand, onnx_models):
+    rng = np.random.default_rng(6)
+    b = Bridge()
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        b.call("apply_preset", "Female Natural (Clear)")
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        b.call("load_onnx_model", str(onnx_models["direct"]))
+        b.wait("onnx_changed", where=lambda v: v["enabled"], timeout=20)
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        fit_by_hand(b, talking(9.0, -25.0, rng) + room_noise("fan", 9.0, -52.0, rng))
+        told = b.wait("notify", where=lambda n: n["title"] == "Fitted to your voice")["text"]
+        assert told.startswith("The noise gate went from -54 to -4") and "Hz" not in told
+        assert b.obj.config.current_params.pitch_semitones == 5.5 and b.obj._own_pitch is None
+    finally:
+        b.close()
+
+
 def test_fit_to_my_voice_says_what_it_needs(isolated_home, fake_sd, qapp, fit_by_hand, monkeypatch):
     import engine_bridge
 
@@ -595,9 +703,6 @@ def test_fit_to_my_voice_says_what_it_needs(isolated_home, fake_sd, qapp, fit_by
     silence = np.zeros(48000, np.float32)
     try:
         b.wait("ready")
-        b.call("apply_preset", "Cybernetic Agent (KAY/O)")
-        b.call("fit_voice")
-        assert "KAY" not in b.wait("notify", where=lambda n: n["title"] == "This voice needs no fitting")["text"].split("Pick")[1]
         b.call("apply_preset", "Deep Shadow (Omen)")
         b.call("fit_voice")
         b.wait("notify", where=lambda n: n["title"] == "Start the audio engine first")

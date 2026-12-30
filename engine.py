@@ -35,7 +35,7 @@ import time
 import tracemalloc
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Callable, Collection, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import Callable, Collection, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import ai_host
 import applog
@@ -3100,6 +3100,7 @@ class RealTimeDSPChain:
         self.gate_env: float = 0.0
         self._gate_open = False
         self._gate_hold_s = 0.0  # time left before an open gate may close
+        self.level_at_gate = 0.0  # what it was judged by: the last block's rms, after the band filter
         self._gate_attack_len = max(1, int(0.001 * sample_rate))  # samples the gain takes to rise when it opens
         self.slow_rms: float = 0.01
         self._applied_out_gain: float = 1.0    # output gain the last block ended on
@@ -3445,7 +3446,7 @@ class RealTimeDSPChain:
         x = x_2d[0]
 
         # 2. Noise gate with hysteresis and a 30 ms hold (see GATE_HYSTERESIS); the exponential release keeps word tails
-        block_rms = math.sqrt(float(np.dot(x, x)) / n + 1e-12)
+        self.level_at_gate = block_rms = math.sqrt(float(np.dot(x, x)) / n + 1e-12)
         if block_rms >= snap.thresh_lin:
             self._gate_open = True
             self._gate_hold_s = self.GATE_HOLD_S
@@ -5125,6 +5126,27 @@ def fitted_pitch(params: VoiceParameters, voice_hz: float) -> Optional[float]:
     else:
         return None
     return round(min(max(12.0 * math.log2(float(target) / voice_hz), least), most), 1)
+
+
+def fitted_gate(params: VoiceParameters, heard: Sequence[Tuple[float, float, float]]) -> Tuple[float, bool]:
+    """The noise gate threshold (dBFS) that lets this player's words through and keeps their room out, and whether it can
+    do both. ``heard``: looks at a few seconds of talking, pauses included: the level, the level at the gate, and the pitch
+    (0 where there was no voice). Speech goes through whole up to 16 to 18 dB under the level of its vowels (at 12 dB, 1 to
+    3% of it is cut), and the room's noise no longer opens the gate from 6 dB over its own level. The noise is what the
+    quietest looks heard, by the louder ones of their blocks (mains hum swings by 20 dB from one to the next) but not by the
+    loudest (a word may start right there). A threshold with room on both sides stays; otherwise it goes to the middle."""
+    db = lambda level: 20.0 * math.log10(max(float(level), 1e-6))
+    looks = sorted(heard)
+    levels = [at_gate for _level, at_gate, _hz in looks]
+    noise = max(db(np.percentile(levels[: max(3, len(looks) * 15 // 100)], 85)) - 3.0, db(np.percentile(levels, 10)))
+    said = np.array([at_gate for _level, at_gate, hz in looks if hz])
+    voice = db(np.median(said[said >= 0.25 * np.percentile(said, 95)]))
+    left = db(speech_left_by(params.hpf_cutoff_hz, params.lpf_cutoff_hz))
+    if noise + 6.0 <= params.gate_threshold_db + left <= voice - 16.0:
+        return params.gate_threshold_db, True
+    lo, hi = PARAM_RANGES["gate_threshold_db"]
+    gate = float(min(max(round(0.5 * ((noise + 8.0) + (voice - 18.0)) - left), lo), hi))
+    return gate, gate + left >= noise + 5.0
 
 
 def prewarm_filter_designs(sample_rate: int = 48000, extra: Iterable[VoiceParameters] = ()) -> None:
