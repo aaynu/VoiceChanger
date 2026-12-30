@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import random
 import sys
 import threading
 import time
@@ -10,7 +11,7 @@ import types
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QRect, Qt, pyqtSignal, qInstallMessageHandler
+from PyQt6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QRect, Q_ARG, Qt, pyqtSignal, qInstallMessageHandler
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QGraphicsOpacityEffect
 
@@ -302,6 +303,38 @@ def test_sliders(window, seed):
     assert pump(lambda: row.slider.value() == int(round(preset_value * row.scale)))
 
 
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_slider_moved_right_after_a_preset_change_stays_where_it_was_put(window, seed):
+    """The preset's values had not reached the window yet when the slider was moved: they put it back, and the voice went
+    on with the value the player gave it, until the slider was touched again."""
+    rnd = random.Random(seed)
+    voice, bridge = window.voiceView, window.bridge
+
+    def differ():
+        return [name for name, row in voice.rows.items() if row.differs(getattr(bridge.config.current_params, name))]
+
+    assert pump(lambda: not voice._row_queue and not differ())
+    for _ in range(6):
+        QMetaObject.invokeMethod(bridge, "apply_preset", Qt.ConnectionType.BlockingQueuedConnection,
+                                 Q_ARG(str, rnd.choice(list(eng.TACTICAL_PRESETS))))  # its values now wait for the window
+        moved = rnd.sample(list(voice.rows), rnd.randint(1, 3))
+        for name in moved:
+            slider = voice.rows[name].slider
+            slider.setValue(rnd.choice([v for v in (slider.minimum(), slider.maximum()) if v != slider.value()]))
+        put = {name: voice.rows[name].slider.value() for name in moved}
+        if rnd.random() < 0.5:
+            pump(timeout=0.03)
+            assert {name: voice.rows[name].slider.value() for name in moved} == put
+    QMetaObject.invokeMethod(bridge, "_look_at_gate", Qt.ConnectionType.BlockingQueuedConnection)  # (it has every move)
+    assert pump(lambda: not bridge._pending and not voice._row_queue)
+    pump(timeout=0.05)
+    assert differ() == [] and {name: voice.rows[name].slider.value() for name in moved} == put
+    voice.resetButton.click()  # an update that was written after the last move puts every slider where it says
+    preset = eng.TACTICAL_PRESETS[bridge.config.active_preset]
+    assert pump(lambda: not any(row.differs(getattr(preset, name)) for name, row in voice.rows.items()))
+    assert differ() == []
+
+
 # ------------------------------------------------------------------------------------------------ devices page
 @pytest.mark.parametrize("seed", SEEDS)
 def test_device_boxes(window, seed):
@@ -352,6 +385,23 @@ def test_a_pick_while_the_devices_are_read_again_is_the_one_shown_and_used(windo
     assert bridge._label_for(role) == names == combo.full_text() == combo.currentText()
     assert combo.currentData() == bridge._selected[role]
     assert dv.blockCombo.currentData() == size
+
+
+def test_the_volume_moved_right_after_a_switch_stays_where_it_was_put(window):
+    """Hear Myself switched on, and its volume moved while the headphones were still being opened: the slider went back,
+    and the headphones played at the new volume."""
+    dv, bridge = window.devicesView, window.bridge
+    assert pump(lambda: dv.gainSlider.value() == round(bridge.config.monitor_volume * 100))
+    for flag, volume in (("hear_myself", 30), ("mic_muted", 91), ("hear_myself", 5)):
+        QMetaObject.invokeMethod(bridge, "set_flag", Qt.ConnectionType.BlockingQueuedConnection,
+                                 Q_ARG(str, flag), Q_ARG(bool, not getattr(bridge.config, flag)))  # its answer now waits
+        dv.gainSlider.setValue(volume)
+        assert pump(lambda: round(bridge.config.monitor_volume * 100) == volume)
+        pump(timeout=0.05)
+        assert dv.gainSlider.value() == volume and dv.gainLabel.text() == f"{volume}%"
+    assert dv.hearSwitch.isChecked() is bridge.config.hear_myself is False
+    QMetaObject.invokeMethod(bridge, "reset_all", Qt.ConnectionType.BlockingQueuedConnection, Q_ARG(bool, False))
+    assert pump(lambda: dv.gainSlider.value() == round(eng.AppConfig().monitor_volume * 100))  # written after the last move
 
 
 def test_an_open_list_of_devices_closes_when_the_devices_change(window):

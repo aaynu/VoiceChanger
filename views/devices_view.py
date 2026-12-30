@@ -60,6 +60,7 @@ class DevicesView(PageBase):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__("devicesView", "Devices", "Route your microphone through V-COMMS into the virtual cable.", parent)
         self._applying = False
+        self._volume_moves = 0  # moves of the volume slider sent to the bridge so far
         self._engine_running = False
         self._test_running = False
 
@@ -200,6 +201,7 @@ class DevicesView(PageBase):
     def _gain_changed(self, value: int) -> None:
         self.gainLabel.setText(f"{value}%")
         if not self._applying:
+            self._volume_moves += 1
             self.monitorVolumeChanged.emit(value / 100.0)
 
     # ------------------------------------------------------------------ slots (bridge -> view)
@@ -231,6 +233,8 @@ class DevicesView(PageBase):
     def apply_flags(self, flags: dict) -> None:
         def apply() -> None:
             set_switch(self.hearSwitch, bool(flags["hear_myself"]))
+            if flags.get("volume_moves", self._volume_moves) < self._volume_moves:
+                return  # the volume was moved after the bridge wrote this: that move is still on its way there
             self._applying = True
             try:
                 self.gainSlider.setValue(int(round(flags["monitor_volume"] * 100)))

@@ -77,6 +77,8 @@ class VoiceView(PageBase):
         self._custom_names: List[str] = []
         self._reserved: List[str] = []
         self._row_queue: List[tuple] = []
+        self._moves = 0                         # slider moves sent to the bridge so far ...
+        self._last_move: Dict[str, int] = {}    # ... and the number of each slider's last one
         self._row_timer = QTimer(self)
         self._row_timer.setSingleShot(True)
         self._row_timer.setInterval(ROW_TICK_MS)
@@ -193,7 +195,11 @@ class VoiceView(PageBase):
         self.update_when_shown("params", lambda: self._queue_rows(params))
 
     def _queue_rows(self, params: dict) -> None:
-        self._row_queue = [(n, float(params[n])) for n in ROW_ORDER if n in params and self.rows[n].differs(float(params[n]))]
+        # A slider moved right after Reset to preset (or a preset hotkey) went back to the preset's value, and the voice
+        # used the player's: the bridge had written the update before it got the move
+        heard = getattr(params, "moves", self._moves)
+        self._row_queue = [(n, float(params[n])) for n in ROW_ORDER if n in params
+                           and self._last_move.get(n, 0) <= heard and self.rows[n].differs(float(params[n]))]
         self._drain_rows()
 
     def _drain_rows(self) -> None:
@@ -207,4 +213,6 @@ class VoiceView(PageBase):
 
     def _on_row_changed(self, name: str, value: float) -> None:
         self._row_queue = [(n, v) for n, v in self._row_queue if n != name]  # the player's hand wins over a pending update
+        self._moves += 1
+        self._last_move[name] = self._moves
         self.paramChanged.emit(name, value)

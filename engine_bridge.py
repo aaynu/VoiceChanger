@@ -203,6 +203,15 @@ class _AiLoad:
         self.thread: Optional[threading.Thread] = None
 
 
+class SliderValues(dict):
+    """{voice parameter: value} for the window. ``moves`` is how many of the window's slider moves had arrived here when it
+    was written: one made since is still on its way, and its slider must not go back to the value it had before."""
+
+    def __init__(self, values: dict, moves: int):
+        super().__init__(values)
+        self.moves = moves
+
+
 class EngineBridge(QObject):
     # ---- bridge -> UI --------------------------------------------------------------------------------------
     ready = pyqtSignal()                  # initial state has been published
@@ -294,6 +303,8 @@ class EngineBridge(QObject):
         self._outputs: List = []
         self._selected: Dict[str, Optional[int]] = {r: None for r in DEVICE_ROLES}
         self._pending: Dict[str, float] = {}
+        self._moves = 0  # slider moves that arrived from the window (see SliderValues)
+        self._volume_moves = 0  # the same for the volume of Hear Myself
         self._path_test_running = False
         self._running_block_size = self.config.block_size
         self._offered_block_sizes = tuple(BLOCK_SIZES)  # what the Devices page's buffer box lists (see _devices_payload)
@@ -774,6 +785,7 @@ class EngineBridge(QObject):
             "enable_onnx": cfg.enable_onnx,
             "ai_loading": self._ai_wanted() and not cfg.enable_onnx,  # its switch stays on while the model loads
             "monitor_volume": cfg.monitor_volume,
+            "volume_moves": self._volume_moves,
             "lite_mode": cfg.lite_mode,
             "stability_buffer": cfg.stability_buffer,
             "quick_ai": cfg.quick_ai,
@@ -786,10 +798,10 @@ class EngineBridge(QObject):
                 LITE_TELEMETRY_INTERVAL_MS if self.config.lite_mode else TELEMETRY_INTERVAL_MS
             )
 
-    def _params_payload(self) -> dict:
+    def _params_payload(self) -> SliderValues:
         d = asdict(self.config.current_params)
         d.pop("name", None)
-        return d
+        return SliderValues(d, self._moves)
 
     def _devices_payload(self) -> dict:
         # A profile may set any buffer size from 32 to 2048 samples. Offered only 128 / 256 / 512, the Devices page fell
@@ -1688,11 +1700,11 @@ class EngineBridge(QObject):
         boost, boosted = eng.fitted_boost(voice), self._boost()
         if pitch is not None:
             self._own_pitch = hz
-            self.set_param("pitch_semitones", pitch)
+            self._set_param("pitch_semitones", pitch)
             told.append(f"You talk at about {hz:.0f} Hz: {name} now plays you at about {hz * 2.0 ** (pitch / 12.0):.0f} Hz "
                         f"({pitch:+.1f} semitones).")
         if gate != before:
-            self.set_param("gate_threshold_db", gate)
+            self._set_param("gate_threshold_db", gate)
             told.append(f"The noise gate went from {before:.0f} to {gate:.0f} dB, " +
                         ("over the noise of your room." if gate > before else "so that all of your words get through."))
         else:
@@ -1718,6 +1730,11 @@ class EngineBridge(QObject):
 
     @pyqtSlot(str, float)
     def set_param(self, name: str, value: float) -> None:
+        """A slider was moved in the window."""
+        self._moves += 1
+        self._set_param(name, value)
+
+    def _set_param(self, name: str, value: float) -> None:
         """Slider moves arrive far faster than filters should be redesigned, so they are coalesced."""
         if name not in PARAM_NAMES:
             return
@@ -1943,6 +1960,7 @@ class EngineBridge(QObject):
 
     @pyqtSlot(float)
     def set_monitor_volume(self, volume: float) -> None:
+        self._volume_moves += 1
         volume = float(volume)
         if math.isfinite(volume):  # min/max let NaN through, and it would reach the headphones as the monitor gain
             self.config.monitor_volume = min(max(volume, 0.0), 1.0)
