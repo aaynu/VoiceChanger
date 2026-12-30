@@ -382,6 +382,7 @@ class PlainInfoBar(InfoBar):
     """InfoBar for text with names in it (see ``plain``), which fits into its window."""
 
     LONGEST_LINE = 800  # px
+    room = 0  # px for all of it, 0: the width of its parent
 
     def _adjustText(self) -> None:  # sets the text of both labels; called by the constructor, too
         plain(self.titleLabel)
@@ -391,19 +392,18 @@ class PlainInfoBar(InfoBar):
         self._fit()
 
     def _fit(self) -> None:
-        """As wide as its text, up to the width of the window. (The library breaks the lines after a number of letters
-        that goes by the window's width alone: next to a longer title their ends and the close button lay outside a
-        small window, and the message could be neither read nor closed.)"""
-        label, window = self.contentLabel, self.parentWidget()
+        """As wide as its text, up to the room there is. (The library breaks the lines after a number of letters that goes
+        by the window's width alone: next to a longer title their ends and the close button lay outside a small window,
+        and the message could be neither read nor closed.)"""
+        label, room = self.contentLabel, self.room or (self.parentWidget() or self).width()
         label.ensurePolished()
         width = min(label.fontMetrics().size(0, self.content).width() + 2, self.LONGEST_LINE)
-        for _ in range(2 if window else 1):
-            label.setMinimumWidth(0)  # (heightForWidth counts with no less than that)
+        for _ in range(2):
+            label.setMinimumSize(0, 0)  # (heightForWidth counts with, and gives, no less than that)
             label.setFixedSize(width, label.heightForWidth(width))
             self.textLayout.invalidate()  # (a layout in a layout keeps the size it had)
             self.adjustSize()
-            if window:
-                width = max(width - max(self.width() - (window.width() - 2 * Toasts.MARGIN), 0), 120)
+            width = max(width - max(self.width() - room, 0), 120)
 
 
 class Toasts:
@@ -411,15 +411,23 @@ class Toasts:
     Transient InfoBars at the window's top-right, without the library's slide and fade animations. Those
     repaint a large part of the window for 200 ms per toast and measurably delay audio blocks while the
     engine is live, so a toast simply appears, stays and disappears.
+
+    They keep clear of the navigation and of the page's header: "press Fit to my voice on the Voice page" lay over
+    both the way to that page and the button, and "couldn't start" over the Start button.
     """
 
-    TOP = 56      # just below the 48 px title bar
+    TOP = 120     # below the title bar and the page's header
     MARGIN = 16
     MAX_VISIBLE = 4   # a burst of messages replaces the oldest instead of covering the window
 
-    def __init__(self, window: QWidget):
-        self._window = window
+    def __init__(self, window: QWidget, navigation: Optional[QWidget] = None):
+        self._window, self._navigation = window, navigation
         self._bars: List[InfoBar] = []
+
+    @staticmethod
+    def reading_ms(title: str, text: str) -> int:
+        """How long it takes to notice a message and to read it, at some 20 letters a second."""
+        return 2000 + 50 * (len(title) + len(text))
 
     def show(self, level: str, title: str, text: str, duration_ms: int = 4000) -> None:
         icon = {
@@ -437,8 +445,7 @@ class Toasts:
         bar.setGraphicsEffect(None)  # InfoBar keeps an opacity effect attached, which forces offscreen rendering
         bar.closedSignal.connect(lambda b=bar: self._forget(b))
         self._bars.append(bar)
-        bar.show()  # sizes itself to its text
-        bar.fitted_to = self._window.width()
+        bar.show()
         self.relayout()
         bar.raise_()
         # the expiry timer belongs to the toast, so it is gone with it: an ownerless singleShot can fire after the
@@ -450,18 +457,20 @@ class Toasts:
         bar.expiry = expiry
 
     def expire_within(self, duration_ms: int) -> None:
-        """No toast stays longer than this from now on."""
+        """No toast stays longer than this from now on, or than it takes to read it."""
         for bar in self._bars:
-            if bar.expiry.remainingTime() > duration_ms:
-                bar.expiry.start(duration_ms)
+            stay = max(duration_ms, self.reading_ms(bar.title, bar.content))
+            if bar.expiry.remainingTime() > stay:
+                bar.expiry.start(stay)
 
     def relayout(self) -> None:
-        y = self.TOP
+        y, right = self.TOP, self._window.width() - self.MARGIN
+        room = right - self.MARGIN - (self._navigation.width() if self._navigation is not None else 0)
         for bar in self._bars:
-            if bar.fitted_to != self._window.width():
-                bar.fitted_to = self._window.width()
+            if bar.room != room:
+                bar.room = room
                 bar._fit()
-            bar.move(max(self._window.width() - bar.width() - self.MARGIN, 0), y)
+            bar.move(max(right - bar.width(), 0), y)
             y += bar.height() + GAP_SM
 
     def _drop(self, bar: InfoBar) -> None:

@@ -10,7 +10,7 @@ import types
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QRect, Qt, pyqtSignal
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QGraphicsOpacityEffect
 
@@ -391,9 +391,11 @@ def test_a_message_fits_into_the_window(window, seed):
         pump(timeout=0.03)
         for bar in window.toasts._bars:
             box, label = bar.geometry(), bar.contentLabel
-            assert box.left() >= 0 and box.right() < window.width(), (window.width(), bar.title, box)
+            assert box.left() > window.navigationInterface.geometry().right(), (window.width(), bar.title, box)
+            assert box.right() < window.width(), (window.width(), bar.title, box)
             assert bar.rect().contains(bar.closeButton.geometry()) and bar.rect().contains(label.geometry())
-            assert label.height() >= label.heightForWidth(label.width()) and label.text().replace("\u200b", "") == bar.content
+            text = label.fontMetrics().boundingRect(0, 0, label.width(), 5000, Qt.TextFlag.TextWordWrap.value, label.text())
+            assert 0 <= label.height() - text.height() < 5 and label.text().replace("\u200b", "") == bar.content
             words = label.text().replace("\u200b", " ").split()  # (no line of it goes on past the edge)
             assert max(label.fontMetrics().horizontalAdvance(word) for word in words) <= label.width()
             assert label.geometry().left() > bar.titleLabel.geometry().right()
@@ -408,6 +410,47 @@ def test_a_message_fits_into_the_window(window, seed):
     for width in rng.permutation(widths):  # the window is made smaller or larger while they are up
         window.resize(int(width), 800)
         check()
+
+
+def test_a_message_covers_neither_the_navigation_nor_the_page_s_buttons(window):
+    """"Press Fit to my voice on the Voice page" lay over both the way to that page and the button."""
+    seen = set()
+    for size in ((window.minimumWidth(), window.minimumHeight()), (1100, 780)):
+        window.resize(*size)
+        for page in (window.liveView, window.voiceView, window.devicesView, window.settingsView):
+            window.switchTo(page)
+            window.toasts.show("warning", *LONG_MESSAGES[0], 20_000)
+            pump(timeout=0.4)  # (the navigation folds up or opens)
+            places = [QRect(w.mapTo(window, QPoint()), w.size()) for w in (window.navigationInterface, page.titleLabel, *(
+                page.actions.itemAt(i).widget() for i in range(page.actions.count()))) if w is not None and w.isVisible()]
+            seen.add(len(places))
+            bar = window.toasts._bars[-1].geometry()
+            assert not any(bar.intersects(place) for place in places), (page.objectName(), size, bar, places)
+            assert window.rect().contains(bar)
+    assert max(seen) >= 5  # the navigation, the title and the Voice page's three buttons
+
+
+def test_a_long_message_stays_long_enough_to_be_read(in_front):
+    """All went after 8 seconds, or 4: also one of 270 letters with what to do in it."""
+    window = in_front
+
+    def stays(level, title, text):
+        window.show_notification({"level": level, "title": title, "text": text})
+        return next(b for b in window.toasts._bars if b.title == title).expiry.interval()
+
+    letters = sum(map(len, LONG_MESSAGES[0]))
+    assert 50 * letters < stays("warning", *LONG_MESSAGES[0]) < 100 * letters
+    assert 50 * letters < stays("info", "I" + LONG_MESSAGES[0][0][1:], LONG_MESSAGES[0][1]) < 100 * letters
+    assert stays("warning", "Short", "x") == 8000 and stays("info", "Shorter", "x") == 4000
+    for bar in list(window.toasts._bars):
+        bar.close()
+    window.showMinimized()  # behind the game: from when the player is back
+    window.show_notification({"level": "warning", "title": LONG_MESSAGES[0][0], "text": LONG_MESSAGES[0][1]})
+    window.show_notification({"level": "warning", "title": "Short", "text": "x"})
+    window.showNormal()
+    window._sync_telemetry()
+    times = {b.title: b.expiry.interval() for b in window.toasts._bars}
+    assert 50 * letters < times[LONG_MESSAGES[0][0]] < 100 * letters and times["Short"] == 8000
 
 
 def test_every_page_fits_into_a_small_window(window):

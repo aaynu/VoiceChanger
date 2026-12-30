@@ -1915,8 +1915,11 @@ class EngineBridge(QObject):
         to check that they are plugged in, also when another program held them, and nothing was in the log."""
         if self.engine.start_monitor(self._selected["monitor"]):
             return
-        name = _short_device_name(self._label_for("monitor")) or "Your headphones"
-        why = self.engine.monitor_error or "Check that they are plugged in and ready."
+        name, why = _short_device_name(self._label_for("monitor")) or "Your headphones", self.engine.monitor_error
+        if not why:  # a profile, or a reset, has chosen other devices, which apply at the next start
+            self._notify("warning", "Hear Myself needs a restart of the audio engine",
+                         f"{name} is still its output. Stop and start the engine to use the devices on the Devices page.")
+            return
         applog.get_logger().warning("Hear Myself could not open the headphones: %s", why)
         self._notify("warning", "Hear Myself couldn't open your headphones", f"{name}: {why} Your team still hears you.")
 

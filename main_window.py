@@ -12,7 +12,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, QEvent, QRectF, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPalette, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
 from PyQt6 import sip
@@ -140,7 +140,8 @@ class MainWindow(FluentWindow):
         setThemeColor(accent if accent.isValid() and accent.alpha() > 0 else QColor("#0078D4"))
 
         super().__init__()
-        self.toasts = Toasts(self)
+        self.toasts = Toasts(self, self.navigationInterface)
+        self.navigationInterface.installEventFilter(self)
         self.settings = settings
         self._quitting = False
         self._hubert_workers: list = []  # HuBERT downloads started from this window (stopped when it quits)
@@ -455,7 +456,7 @@ class MainWindow(FluentWindow):
             self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Warning, 4000)
         if on_screen:
             self.toasts.show(level, title, text, UNSEEN_TOAST_MS if (important or data.get("keep")) and not looked_at else
-                             WARNING_TOAST_MS if important else 4000)
+                             max(WARNING_TOAST_MS if important else 4000, Toasts.reading_ms(title, text)))
         elif important or data.get("keep") or self._unseen:  # (what follows a warning, "Your voice is back", belongs to it)
             # (the same one again: the last time it came is what counts, and it takes no place from the others)
             for earlier in [m for m in self._unseen if m[:3] == (level, title, text)]:
@@ -466,7 +467,7 @@ class MainWindow(FluentWindow):
         """The player is back at the window: the messages that came meanwhile, for as long as any other toast."""
         unseen, self._unseen = list(self._unseen), deque(maxlen=Toasts.MAX_VISIBLE)
         for level, title, text, when in unseen:
-            self.toasts.show(level, title, f"{text} ({when})".strip(), WARNING_TOAST_MS)
+            self.toasts.show(level, title, f"{text} ({when})".strip(), UNSEEN_TOAST_MS)
         self.toasts.expire_within(WARNING_TOAST_MS)
         if self._hubert_asked:
             self._open_hubert_dialog()
@@ -628,6 +629,11 @@ class MainWindow(FluentWindow):
         toasts = getattr(self, "toasts", None)
         if toasts is not None:
             toasts.relayout()
+
+    def eventFilter(self, obj, e) -> bool:
+        if e.type() == QEvent.Type.Resize and obj is getattr(self, "navigationInterface", None):  # (called in __init__, too)
+            self.toasts.relayout()  # they keep clear of it
+        return super().eventFilter(obj, e)
 
     def showEvent(self, e) -> None:
         super().showEvent(e)

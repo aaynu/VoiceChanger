@@ -1051,6 +1051,29 @@ def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_s
     bridge.call("toggle_engine")
 
 
+def test_hear_myself_on_the_device_the_running_engine_still_plays_to_says_what_helps(bridge, tmp_path):
+    """A profile's devices apply at the next start. Its headphones, until then the output, "couldn't be opened": check that
+    they are plugged in."""
+    profile = str(tmp_path / "cable.json")
+    bridge.call("select_device", "monitor", 1)
+    bridge.call("set_flag", "hear_myself", True)
+    bridge.call("save_profile", profile)  # the cable is the output, the speakers are for Hear Myself
+    bridge.wait("notify", where=lambda n: n["title"] == "Profile saved")
+    bridge.call("select_device", "output", 1)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    assert bridge.obj.engine.primary_stream.kwargs["device"][1] == 1
+    bridge.call("load_profile", profile)
+    note = bridge.wait("notify", where=lambda n: "needs a restart" in n["title"])
+    assert "Speakers" in note["text"] and "Stop and start the engine" in note["text"]
+    assert not any("couldn't open" in n["title"] for n in bridge.got["notify"])
+    bridge.call("toggle_engine")
+    bridge.call("toggle_engine")
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    streams = bridge.obj.engine.primary_stream, bridge.obj.engine.monitor_stream
+    assert streams[0].kwargs["device"][1] == 2 and streams[1].kwargs["device"] == 1
+
+
 def test_switching_hear_myself_off_lets_the_fade_out_play(bridge):
     """The headphone stream used to close the moment Hear Myself went off, before its callback could fade the voice
     out: the player heard it cut off mid-word. It now closes once the fade has played."""
