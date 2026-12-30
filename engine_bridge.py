@@ -267,6 +267,8 @@ class EngineBridge(QObject):
         self._gate_floor, self._gate_kept, self._gate_through, self._gate_skip = 1.0, 0, 0, 0
         self._gate_room, self._gate_noisy = 0, 0  # looks at the room alone, and those with the gate open
         self._gate_pitches: List[float] = []  # the pitch at each look that got through
+        self._gate_cut_off = 0  # ... and how many of those the microphone cut off at full scale
+        self._loud_told = ""  # the microphone it told about last
         self._talks_at = 0.0  # what the player talks at (Hz), once enough of them was heard
         self._gate_told: Optional[Tuple[str, float]] = None  # the microphone and the threshold it told about last
         self._dropouts: deque = deque()  # (when, how many) of the last minute
@@ -1229,7 +1231,7 @@ class EngineBridge(QObject):
         if engine._stream_opened_at != self._gate_start:
             self._gate_start = engine._stream_opened_at
             self._gate_floor, self._gate_kept, self._gate_through, self._gate_skip = 1.0, 0, 0, 0
-            self._gate_room, self._gate_noisy, self._gate_pitches = 0, 0, []
+            self._gate_room, self._gate_noisy, self._gate_pitches, self._gate_cut_off = 0, 0, [], 0
             self._gate_timer.start()
 
     @pyqtSlot()
@@ -1255,6 +1257,7 @@ class EngineBridge(QObject):
             self._gate_through += 1
             if not voice_told:
                 self._gate_pitches.append(voice)
+                self._gate_cut_off += engine.mic_is_cut_off()
         elif voice:
             self._gate_kept += 1
         elif room_alone:
@@ -1274,7 +1277,18 @@ class EngineBridge(QObject):
         through = self._gate_through / (self._gate_through + self._gate_kept)
         if through >= 0.5:
             self._talks_at = sorted(self._gate_pitches)[len(self._gate_pitches) // 2]
-            self._suggest_a_fit()
+            if self._gate_cut_off < 0.3 * self._gate_through:
+                self._suggest_a_fit()
+            elif self._loud_told != mic:
+                # A headset's microphone with Windows' boost on: every loud word goes in with its top cut off, which no
+                # effect takes back, and the player hears a rough voice and looks for the reason in the voice changer
+                self._loud_told = mic
+                applog.get_logger().warning("The microphone is cut off at full scale in %d of %d looks", self._gate_cut_off,
+                                            self._gate_through)
+                self._notify("warning", "Your microphone is too loud",
+                             f"{_short_device_name(mic)} is turned up so far that your louder words are cut off, and every voice "
+                             "made from them sounds rough. Lower its volume in Windows' Sound settings, and its boost if it "
+                             "has one.")
             return
         if self._gate_told == (mic, threshold):
             return

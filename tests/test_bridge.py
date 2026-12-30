@@ -904,6 +904,39 @@ def test_a_player_is_told_once_that_a_voice_can_suit_them_better(isolated_home, 
 
 
 @pytest.mark.parametrize("seed", range(20))
+def test_a_microphone_that_cuts_the_voice_off_is_told(isolated_home, fake_sd, qapp, gate_by_hand, seed):
+    """Turned up too far in Windows, a microphone cuts the top off every loud word, and all voices sounded rough for it,
+    with nothing to say why. A loud voice that stays just under full scale is fine."""
+    rng = np.random.default_rng(seed)
+    over = float(rng.uniform(7.0, 16.0) if seed % 2 else rng.uniform(-9.0, -0.3))  # its loudest peak over full scale (dB)
+    sound = talking(11.0, -20.0, rng, hz=145.0)
+    sound = np.clip(sound / np.abs(sound).max() * 10 ** (over / 20), -1.0, 1.0).astype(np.float32)
+    b = Bridge()
+    b.sd = fake_sd
+
+    def told():
+        return [n["text"] for n in b.notes("warning") if n["title"] == "Your microphone is too loud"]
+
+    try:
+        b.wait("ready")
+        b.call("apply_preset", str(rng.choice(list(eng.TACTICAL_PRESETS))))
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        gate_by_hand(b, sound)
+        assert b.obj._talks_at  # it was judged
+        assert len(told()) == seed % 2, (over, b.obj._gate_cut_off)
+        if seed % 2:
+            assert told()[0].startswith("Microphone (Realtek Audio) is turned up so far")
+            b.call("toggle_engine")
+            b.call("toggle_engine")
+            assert pump(lambda: len([s for s in fake_sd.streams if s.kind == "duplex"]) == 2 and b.obj.engine.is_running)
+            gate_by_hand(b, sound)
+            assert len(told()) == 1  # they know
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
 def test_a_room_that_is_louder_than_the_noise_gate_is_told(isolated_home, fake_sd, qapp, gate_by_hand, seed):
     """A fan at -48 dBFS went out all the time, through the pitch shifter, and only the team knew. Not told for a room
     under the gate, nor for what is no steady noise."""

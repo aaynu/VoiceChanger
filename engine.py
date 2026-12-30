@@ -3936,6 +3936,11 @@ class AudioEngineManager:
         peaks = np.flatnonzero((lags[1:-1] >= lags[:-2]) & (lags[1:-1] > lags[2:]) & (lags[1:-1] > 0.9 * best))
         return level, self._stream_rate / (first + (int(peaks[0]) + 1 if len(peaks) else int(lags.argmax()))), is_open
 
+    def mic_is_cut_off(self) -> bool:
+        """The microphone reached full scale and stayed there, in the last 85 ms: the top of the voice is gone. (A shout
+        that just touches it is one or two samples.) For the bridge, now and then, like voice_at_the_gate."""
+        return int(np.count_nonzero(np.abs(self.dsp._band_hist) >= 0.985)) >= 20
+
     @property
     def has_called_back(self) -> bool:
         """Sound has gone through the running streams at least once."""
