@@ -127,6 +127,7 @@ VOICE_GATE_KEY = "voice/noise_gate"
 VOICE_PITCH_KEY = "voice/own_pitch_hz"
 # How much the voice is turned up, and the microphone that is so quiet: [name, dB]
 VOICE_BOOST_KEY = "voice/own_boost"
+FIT_TOLD_KEY = "voice/fit_suggested"  # the player was told once that Fit to my voice would suit them
 
 # Whether the player left the audio engine running: the next launch starts it again (see _resume_engine). Only Start
 # and Stop change it; quitting, signing out and a device that stops responding leave it as it was.
@@ -265,6 +266,8 @@ class EngineBridge(QObject):
         self._gate_start = 0.0  # the start of the engine it looks at
         self._gate_floor, self._gate_kept, self._gate_through, self._gate_skip = 1.0, 0, 0, 0
         self._gate_room, self._gate_noisy = 0, 0  # looks at the room alone, and those with the gate open
+        self._gate_pitches: List[float] = []  # the pitch at each look that got through
+        self._talks_at = 0.0  # what the player talks at (Hz), once enough of them was heard
         self._gate_told: Optional[Tuple[str, float]] = None  # the microphone and the threshold it told about last
         self._dropouts: deque = deque()  # (when, how many) of the last minute
         self._dropouts_seen = 0  # counted since the engine's start
@@ -1226,7 +1229,7 @@ class EngineBridge(QObject):
         if engine._stream_opened_at != self._gate_start:
             self._gate_start = engine._stream_opened_at
             self._gate_floor, self._gate_kept, self._gate_through, self._gate_skip = 1.0, 0, 0, 0
-            self._gate_room, self._gate_noisy = 0, 0
+            self._gate_room, self._gate_noisy, self._gate_pitches = 0, 0, []
             self._gate_timer.start()
 
     @pyqtSlot()
@@ -1250,6 +1253,8 @@ class EngineBridge(QObject):
         voice_told, room_told = self._gate_through + self._gate_kept >= GATE_LOOKS, self._gate_room >= ROOM_LOOKS
         if voice and is_open:
             self._gate_through += 1
+            if not voice_told:
+                self._gate_pitches.append(voice)
         elif voice:
             self._gate_kept += 1
         elif room_alone:
@@ -1267,7 +1272,11 @@ class EngineBridge(QObject):
     def _judge_voice(self) -> None:
         mic, threshold = self._label_for("input"), self.config.current_params.gate_threshold_db
         through = self._gate_through / (self._gate_through + self._gate_kept)
-        if through >= 0.5 or self._gate_told == (mic, threshold):
+        if through >= 0.5:
+            self._talks_at = sorted(self._gate_pitches)[len(self._gate_pitches) // 2]
+            self._suggest_a_fit()
+            return
+        if self._gate_told == (mic, threshold):
             return
         self._gate_told = (mic, threshold)
         applog.get_logger().warning("The noise gate (%.0f dB) lets only %.0f%% of the voice through", threshold, 100.0 * through)
@@ -1275,6 +1284,25 @@ class EngineBridge(QObject):
                      "If you have been talking, your team heard little of it: the noise gate takes your voice for background "
                      f"noise. Raise the volume of {_short_device_name(mic)} in Windows' Sound settings, or press Fit to my "
                      "voice on the Voice page, which lowers the noise gate and turns your voice up.")
+
+    def _suggest_a_fit(self) -> None:
+        """The built-in voices shift everybody by the same step. A man who talks at 100 Hz comes out at 137 Hz on Female
+        Natural, a man's pitch on a woman's voice, and nothing said that Fit to my voice changes that. Said once, with the
+        player's own numbers, when it would move them by two semitones or more; not to who set the pitch by hand."""
+        cfg, voice = self.config, eng.TACTICAL_PRESETS.get(self.config.active_preset)
+        if not self._talks_at or voice is None or self._own_pitch is not None or cfg.enable_onnx or self._pending:
+            return
+        now, fitted = cfg.current_params.pitch_semitones, eng.fitted_pitch(cfg.current_params, self._talks_at)
+        if fitted is None or abs(fitted - now) < 2.0 or now != voice.pitch_semitones:
+            return
+        if _remembered_value(self._settings.value(FIT_TOLD_KEY), bool):
+            return
+        self._settings.setValue(FIT_TOLD_KEY, True)
+        name, hz = cfg.active_preset.partition(" (")[0], self._talks_at
+        self._notify("info", f"{name} can suit you better",
+                     f"You talk at about {hz:.0f} Hz, so it plays you at about {hz * 2.0 ** (now / 12.0):.0f} Hz. It sounds "
+                     f"more natural at about {hz * 2.0 ** (fitted / 12.0):.0f}: press Fit to my voice on the Voice page and "
+                     "talk for a few seconds.", keep=True)
 
     def _judge_room(self) -> None:
         """A fan, the PC or mains hum louder than the noise gate goes out all the time, through the pitch shifter, and
@@ -1531,6 +1559,8 @@ class EngineBridge(QObject):
         self._remember_voice()
         self.preset_changed.emit(name)
         self.params_changed.emit(self._params_payload())
+        if self.engine.is_running:
+            self._suggest_a_fit()
 
     @pyqtSlot()
     def reset_to_preset(self) -> None:

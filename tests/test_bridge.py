@@ -462,10 +462,10 @@ def test_a_voice_that_breaks_up_is_told_once_with_what_helps(isolated_home, fake
         b.close()
 
 
-def talking(seconds, db, rng, sr=48000):
+def talking(seconds, db, rng, sr=48000, hz=None):
     """A voice (gliding pitch, harmonics, syllables with pauses between them) at this level, on a microphone's noise."""
     t = np.arange(int(seconds * sr)) / sr
-    f0 = rng.uniform(90.0, 230.0) * 2 ** (0.12 * np.sin(2 * np.pi * rng.uniform(0.3, 0.8) * t + rng.uniform(0, 6)))
+    f0 = (hz or rng.uniform(90.0, 230.0)) * 2 ** (0.12 * np.sin(2 * np.pi * rng.uniform(0.3, 0.8) * t + rng.uniform(0, 6)))
     phase = 2 * np.pi * np.cumsum(f0) / sr
     x = sum(np.sin(k * phase + rng.uniform(0, 6)) / k for k in range(1, 16))
     x *= np.clip(1.5 * np.sin(np.pi * rng.uniform(2.0, 3.0) * t) ** 2 - 0.3, 0.0, 1.0)
@@ -844,6 +844,63 @@ def test_only_a_voice_that_stays_under_the_noise_gate_is_told(isolated_home, fak
         assert b.obj._gate_timer.isActive()  # (nobody was quiet for long, or nobody talked)
     finally:
         b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_player_is_told_once_that_a_voice_can_suit_them_better(isolated_home, fake_sd, qapp, gate_by_hand, seed):
+    """A man who talks at 100 Hz came out at 137 Hz on Female Natural, a man's pitch on a woman's voice, and Fit to my voice
+    was a button on another page that nothing led to."""
+    rng = np.random.default_rng(seed)
+    hz, preset = float(rng.uniform(80.0, 220.0)), str(rng.choice(list(eng.TACTICAL_PRESETS)))
+    params = eng.TACTICAL_PRESETS[preset]
+    fitted = eng.fitted_pitch(params, hz)
+    off = 0.0 if fitted is None else abs(fitted - params.pitch_semitones)
+    if 1.0 < off < 3.0:  # (too close to the 2 semitones for the glides in this voice)
+        hz *= 0.8
+        off = abs(eng.fitted_pitch(params, hz) - params.pitch_semitones)
+    first = ("start on it", "pick it later", "pitch by hand", "already fitted")[seed % 4]
+    b = Bridge()
+    b.sd = fake_sd
+
+    def told():
+        return [n["text"] for n in b.notes("info") if n["title"].endswith("can suit you better")]
+
+    try:
+        b.wait("ready")
+        b.call("apply_preset", "Tactical Comms (Radio)" if first == "pick it later" else preset)
+        if first == "pitch by hand":
+            b.call("set_param", "pitch_semitones", params.pitch_semitones + 0.4)
+            assert pump(lambda: not b.obj._pending and b.obj.config.current_params.pitch_semitones != params.pitch_semitones)
+        elif first == "already fitted":
+            b.obj._own_pitch = hz
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        gate_by_hand(b, talking(10.0, -24.0, rng, hz=hz))
+        assert abs(12 * np.log2(b.obj._talks_at / hz)) < 0.8
+        if first == "pick it later":
+            assert told() == []
+            b.call("apply_preset", preset)
+            b.wait("preset_changed", where=lambda v: v == preset)
+        wanted = first in ("start on it", "pick it later") and off > 2.0
+        assert len(told()) == wanted, (preset, hz, off)
+        if wanted:
+            assert f"You talk at about {b.obj._talks_at:.0f} Hz" in told()[0] and "press Fit to my voice" in told()[0]
+            b.call("apply_preset", "Tactical Comms (Radio)")
+            b.call("apply_preset", preset)
+            b.wait("preset_changed", where=lambda v: v == preset, count=2)
+            assert len(told()) == 1
+    finally:
+        b.close()
+    if wanted:
+        b = Bridge()  # the next launch
+        b.sd = fake_sd
+        try:
+            b.wait("ready")
+            assert pump(lambda: b.obj.engine.is_running)
+            gate_by_hand(b, talking(10.0, -24.0, rng, hz=hz))
+            assert b.obj._talks_at and told() == []
+        finally:
+            b.close()
 
 
 @pytest.mark.parametrize("seed", range(20))
