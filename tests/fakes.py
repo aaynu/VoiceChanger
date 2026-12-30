@@ -3,6 +3,7 @@ rec / playrec answers the test sets."""
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 from typing import Callable, List, Optional
 
@@ -45,6 +46,7 @@ class FakeStream:
         self.sd, self.kind, self.kwargs = sd, kind, kwargs
         self.callback: Callable = kwargs["callback"]
         self.started = self.closed = False
+        self.calling_back = threading.RLock()  # held while the callback runs, and by whoever checks that it still may
         self.latency = (0.010, 0.020) if kind == "duplex" else 0.020
         sd.streams.append(self)
 
@@ -52,22 +54,26 @@ class FakeStream:
         self.started = True
 
     def stop(self):
-        self.started = False
+        """Returns once the callback in progress has: PortAudio starts no other one after it."""
+        with self.calling_back:
+            self.started = False
 
     def close(self):
-        self.closed = True
+        with self.calling_back:
+            self.closed = True
 
     def run_block(self, indata: Optional[np.ndarray] = None, status=0) -> np.ndarray:
         """Calls the stream's callback once like PortAudio would and returns what it wrote."""
         frames = self.kwargs["blocksize"]
         channels = self.kwargs["channels"]
-        if self.kind == "duplex":
-            in_ch, out_ch = channels
-            outdata = np.zeros((frames, out_ch), dtype=np.float32)
-            self.callback(np.ascontiguousarray(indata, dtype=np.float32), outdata, frames, None, status)
-        else:
-            outdata = np.zeros((frames, channels), dtype=np.float32)
-            self.callback(outdata, frames, None, status)
+        with self.calling_back:
+            if self.kind == "duplex":
+                in_ch, out_ch = channels
+                outdata = np.zeros((frames, out_ch), dtype=np.float32)
+                self.callback(np.ascontiguousarray(indata, dtype=np.float32), outdata, frames, None, status)
+            else:
+                outdata = np.zeros((frames, channels), dtype=np.float32)
+                self.callback(outdata, frames, None, status)
         return outdata
 
 

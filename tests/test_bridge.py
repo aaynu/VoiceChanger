@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import Q_ARG, QCoreApplication, QMetaObject, Qt
+from PyQt6.QtCore import Q_ARG, QCoreApplication, QMetaObject, QObject, Qt, pyqtSlot
 
 import appdata
 import diagnostics
@@ -38,6 +38,16 @@ def pump(until=None, timeout=5.0):
     return until is None
 
 
+class Steps(QObject):
+    """Lives in the bridge's thread and counts how often that got around to it."""
+
+    done = 0
+
+    @pyqtSlot()
+    def count(self):
+        self.done += 1
+
+
 class Bridge:
     """An EngineBridge with every signal recorded, and queued calls into its slots."""
 
@@ -51,6 +61,8 @@ class Bridge:
             # keyword-only default (TypeError: missing 'n'), and an exception in a slot makes PyQt abort the process
             getattr(self.obj, name).connect(self._recorder(name))
         self.obj.start()
+        self._steps = Steps()
+        self._steps.moveToThread(self.obj._thread)
         assert pump(lambda: self.got["ready"]), "the bridge never became ready"
 
     def _recorder(self, name):
@@ -74,7 +86,14 @@ class Bridge:
     def wait(self, signal, count=1, timeout=5.0, where=None):
         ok = pump(lambda: len([v for v in self.got[signal] if where is None or where(v)]) >= count, timeout)
         assert ok, f"{signal} x{count} never arrived (got {self.got[signal][-3:]})"
-        return self.got[signal][-1]
+        arrived = self.got[signal][-1]
+        # What the bridge says next in the same step may still be on its way: on a busy PC a test that waited for one
+        # message and then looked at another found the one from before
+        done = self._steps.done
+        QMetaObject.invokeMethod(self._steps, "count", Qt.ConnectionType.QueuedConnection)
+        pump(lambda: self._steps.done > done, 1.0)
+        QCoreApplication.processEvents()
+        return arrived
 
     def last(self, signal):
         return self.got[signal][-1]

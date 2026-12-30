@@ -1087,10 +1087,11 @@ def test_the_voice_fades_in_at_the_start_and_out_at_the_stop(fake_sd, bypass):
 
     def run(stream):
         for k in range(4000):
-            if stop.is_set() or stream.closed or not stream.started:
-                break
             block = np.repeat(voice[k * 256 : (k + 1) * 256, None], 2, axis=1)
-            heard.append(stream.run_block(block)[:, 0].copy())
+            with stream.calling_back:  # (no stop between the look and the block)
+                if stop.is_set() or stream.closed or not stream.started:
+                    break
+                heard.append(stream.run_block(block)[:, 0].copy())
             time.sleep(0.002)
 
     try:
