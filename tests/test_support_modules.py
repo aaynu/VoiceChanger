@@ -19,6 +19,7 @@ from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 
 import pytest
+from PyQt6.QtCore import Qt
 
 import appdata
 import applog
@@ -601,7 +602,7 @@ def test_hubert_downloader(isolated_home, qapp, monkeypatch, seed):
         results.clear()
         worker.run()
         assert results == [(False, hd.NO_MIRROR_MESSAGE + " (HTTP 404)")]  # the network's own reason, for support
-        assert not worker.dest_path.with_suffix(".tmp").exists()
+        assert not list(worker.dest_path.parent.glob("*.tmp"))
         # every mirror answered, with the wrong file: not a connection problem
         monkeypatch.setattr(hd, "HUBERT_MIRRORS", [f"{base}/bad", f"{base}/tiny"])
         results.clear()
@@ -622,7 +623,7 @@ def test_hubert_downloader(isolated_home, qapp, monkeypatch, seed):
         monkeypatch.setattr(hd.os, "replace", real_replace)
         assert len(replaced) == 1 and len(results) == 1 and results[0][0] is False
         assert "No space left on device" in results[0][1] and "disk space" in results[0][1]
-        assert not worker.dest_path.with_suffix(".tmp").exists()
+        assert not list(worker.dest_path.parent.glob("*.tmp"))
         # a models folder that cannot be made: the dialog is told (it used to wait on "Downloading..." for good)
         blocker = appdata.roaming_dir() / "not-a-folder"
         blocker.write_text("x")
@@ -694,7 +695,7 @@ def test_a_hubert_download_that_drops_picks_up_where_it_stopped(isolated_home, q
         a, b = sorted(rnd.sample(range(1000, len(good) - 1000), 2))
         worker, results, progress = download([a, b])  # dropped twice: picked up at a, then at b
         assert results == [(True, "HuBERT ContentVec base model verified and installed successfully.")]
-        assert worker.dest_path.read_bytes() == good and not worker.dest_path.with_suffix(".tmp").exists()
+        assert worker.dest_path.read_bytes() == good and not list(worker.dest_path.parent.glob("*.tmp"))
         assert _DroppingHandler.asked == [None, f"bytes={a}-", f"bytes={b}-"]
         assert progress[-1][0] == 100 and all(p1[1] <= p2[1] for p1, p2 in zip(progress, progress[1:]))
         worker.dest_path.unlink()
@@ -713,7 +714,7 @@ def test_a_hubert_download_that_drops_picks_up_where_it_stopped(isolated_home, q
         # ... and with none that delivers it ends, with the network's reason and nothing left behind
         worker, results, _ = download([a] * 9, mirrors=("/model", "/model"))
         assert len(results) == 1 and not results[0][0] and hd.NO_MIRROR_MESSAGE in results[0][1]
-        assert len(_DroppingHandler.asked) == 5 and not worker.dest_path.with_suffix(".tmp").exists()
+        assert len(_DroppingHandler.asked) == 5 and not list(worker.dest_path.parent.glob("*.tmp"))
     finally:
         server.shutdown()
         server.server_close()
@@ -773,10 +774,67 @@ def test_wifi_gone_for_a_few_seconds_does_not_throw_the_download_away(isolated_h
         worker.interrupted.connect(lambda mb: worker.cancel() if len(lost) == 3 else None)
         began = clock.now
         worker.run()
-        assert not results and clock.now - began < 5.0 and not worker.dest_path.with_suffix(".tmp").exists()
+        assert not results and clock.now - began < 5.0 and not list(worker.dest_path.parent.glob("*.tmp"))
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.parametrize("seed", SEEDS[:5])
+def test_a_cancelled_hubert_download_leaves_the_next_one_alone(isolated_home, qapp, monkeypatch, seed):
+    """Cancelled while it waited for the network (up to 25 s), a download still wrote the piece it had been waiting for
+    and then deleted its file: the file that the next download, started meanwhile, was filling. That one then failed its
+    check, or found its file gone, after up to 360 MB."""
+    import hubert_downloader as hd
+
+    good = random.Random(seed).randbytes(600_000)
+    monkeypatch.setattr(hd, "HUBERT_SHA256", hashlib.sha256(good).hexdigest())
+    monkeypatch.setattr(hd, "MIN_MODEL_BYTES", 1000)
+    monkeypatch.setattr(hd, "HUBERT_MIRRORS", ["https://mirror.invalid/model"])
+    piece = 256 * 1024
+    first_waits, go_on, second_waits, carry_on = (threading.Event() for _ in range(4))
+
+    class Response:
+        """The first download's answers its second read late; so does the second download's, until the first has ended."""
+        status = 200
+        headers = {"Content-Length": str(len(good))}
+
+        def __init__(self, waits, until):
+            self.at, self.waits, self.until = 0, waits, until
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def read(self, n):
+            if self.at == piece:
+                self.waits.set()
+                assert self.until.wait(10)
+            self.at += n
+            return good[self.at - n: self.at]
+
+    answers = [Response(first_waits, go_on), Response(second_waits, carry_on)]
+    monkeypatch.setattr(hd.urllib.request, "urlopen", lambda *a, **k: answers.pop(0))
+    left_over = hd.default_hubert_dest().with_suffix(".tmp")
+    left_over.write_bytes(b"from a PC switched off in the middle")
+    results, threads = [], []
+    first, second = hd.HuBERTDownloadWorker(), hd.HuBERTDownloadWorker()
+    for name, worker in (("first", first), ("second", second)):
+        worker.finished.connect(lambda ok, msg, name=name: results.append((name, ok)), Qt.ConnectionType.DirectConnection)
+        threads.append(threading.Thread(target=worker.run))
+    threads[0].start()
+    assert first_waits.wait(10)
+    first.cancel()
+    threads[1].start()
+    assert second_waits.wait(10)
+    go_on.set()
+    threads[0].join(10)
+    carry_on.set()
+    threads[1].join(10)
+    assert results == [("second", True)] and second.dest_path.read_bytes() == good
+    assert not list(second.dest_path.parent.glob("*.tmp"))
 
 
 def test_launchers_run_the_self_test_and_ignore_unknown_arguments(monkeypatch):

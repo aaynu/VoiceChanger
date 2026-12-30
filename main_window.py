@@ -144,6 +144,9 @@ class MainWindow(FluentWindow):
         self.settings = settings
         self._quitting = False
         self._hubert_workers: list = []  # HuBERT downloads started from this window (stopped when it quits)
+        self._hubert_dialog = None       # the one download dialog, while it is open
+        self._hubert_target = ""         # the AI model that is loaded once the base model is there
+        self._hubert_asked = False       # the question waits until the player is back at the window
         self._session_ending = False
         self._engine_live = False
         self._first_show = True
@@ -398,6 +401,10 @@ class MainWindow(FluentWindow):
                 {"level": "error", "title": "Audio path test failed", "text": "Details are on the Devices page."}
             )
 
+    def _looked_at(self) -> bool:
+        """The window is on screen, and the player is in it and not in the game in front of it."""
+        return self.isVisible() and not self.isMinimized() and QApplication.activeWindow() is not None
+
     def show_notification(self, data: dict) -> None:
         """A toast in the window. A warning that nobody can see there (the window is minimized, in the tray, or behind the
         game) is a tray message too, and is there when the player comes back to the window: "Your audio device stopped"
@@ -405,7 +412,7 @@ class MainWindow(FluentWindow):
         level, title, text = data["level"], data["title"], data.get("text", "")
         important = level in ("error", "warning")
         on_screen = self.isVisible() and not self.isMinimized()
-        looked_at = on_screen and QApplication.activeWindow() is not None
+        looked_at = self._looked_at()
         if important and not looked_at:
             self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Warning, 4000)
         if on_screen:
@@ -423,16 +430,38 @@ class MainWindow(FluentWindow):
         for level, title, text, when in unseen:
             self.toasts.show(level, title, f"{text} ({when})".strip(), WARNING_TOAST_MS)
         self.toasts.expire_within(WARNING_TOAST_MS)
+        if self._hubert_asked:
+            self._open_hubert_dialog()
 
     # ------------------------------------------------------------------ problem reports
     def request_report(self) -> None:
         versions = f"Qt {QT_VERSION_STR}  |  PyQt {PYQT_VERSION_STR}  |  QFluentWidgets {qfluentwidgets.__version__}"
         self.reportPrepareRequested.emit(versions)
 
-
     def prompt_hubert_download(self, target_model_path: str) -> None:
-        model_name = Path(target_model_path).name
-        dialog = HuBERTDownloadDialog(self, target_model_name=model_name)
+        """The AI voice was asked for and its base model is missing. One question at a time: the hotkey pressed again (or
+        Start) put a second dialog over the first, and with both on "Download Now" two downloads wrote the same file, so
+        that neither passed its check. Asked from inside a match, it waits: a dialog that opens over a fullscreen game
+        takes the player out of it."""
+        self._hubert_target = target_model_path
+        if self._hubert_dialog is not None:
+            self._hubert_dialog.set_model(Path(target_model_path).name)
+        elif self._looked_at():
+            self._open_hubert_dialog()
+        else:
+            self._hubert_asked = True
+            self.show_notification({"level": "warning", "title": "The AI voice needs a download",
+                                    "text": "Its base model (about 360 MB) is missing. Open V-COMMS to download it."})
+
+    def _open_hubert_dialog(self) -> None:
+        self._hubert_asked = False
+        dialog = self._hubert_dialog = HuBERTDownloadDialog(self, target_model_name=Path(self._hubert_target).name)
+
+        def forget(*_args) -> None:
+            if self._hubert_dialog is dialog:
+                self._hubert_dialog = None
+
+        dialog.finished.connect(forget)
 
         def start_download() -> None:
             dialog.set_downloading()
@@ -454,7 +483,7 @@ class MainWindow(FluentWindow):
                         "text": "Loading your voice model now...",
                     })
                     # queued onto the bridge thread: loading takes seconds and must not run on (or freeze) this one
-                    self.onnxModelLoadRequested.emit(target_model_path)
+                    self.onnxModelLoadRequested.emit(self._hubert_target)
                 else:
                     self.show_notification({
                         "level": "error",

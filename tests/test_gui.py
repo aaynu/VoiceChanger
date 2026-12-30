@@ -86,6 +86,16 @@ def window(isolated_home, fake_sd, qapp):
     close_window(w)
 
 
+@pytest.fixture
+def in_front(window, monkeypatch):
+    """The player is in the window (offscreen, and on a test PC with another window in front, Qt says otherwise)."""
+    import main_window
+
+    monkeypatch.setattr(main_window.QApplication, "activeWindow", staticmethod(lambda: window))
+    monkeypatch.setattr(window, "isActiveWindow", lambda: True)
+    return window
+
+
 def key(widget, qt_key, mods=Qt.KeyboardModifier.NoModifier, vk=0, release=False):
     event = QKeyEvent(QEvent.Type.KeyRelease if release else QEvent.Type.KeyPress, qt_key, mods, 0, vk, 0)
     QCoreApplication.sendEvent(widget, event)
@@ -602,7 +612,7 @@ def test_first_run_setup(isolated_home, fake_sd, qapp):
         close_window(w)
 
 
-def test_hubert_download_hands_the_model_to_the_bridge_thread(window, onnx_models, monkeypatch):
+def test_hubert_download_hands_the_model_to_the_bridge_thread(window, in_front, onnx_models, monkeypatch):
     """After the download the model used to be loaded by calling the bridge directly on the GUI thread."""
     import main_window
 
@@ -640,7 +650,8 @@ def test_hubert_download_hands_the_model_to_the_bridge_thread(window, onnx_model
     assert load_threads == [False]  # loaded on the bridge thread, not the GUI thread
 
 
-def test_quitting_mid_download_stops_the_download_first(window, monkeypatch):
+@pytest.mark.parametrize("hold", [0.0, 1.5])
+def test_quitting_mid_download_stops_the_download_first(window, in_front, monkeypatch, hold):
     """Quitting during the HuBERT download destroyed the dialog with the download thread still running inside it, and
     Qt aborts the whole process then (a crash on exit). Quitting now cancels the download; one that cannot stop in
     time is detached from the dialog, so destroying the window cannot take it along."""
@@ -651,36 +662,34 @@ def test_quitting_mid_download_stops_the_download_first(window, monkeypatch):
         progress = pyqtSignal(int, float, float)
         interrupted = pyqtSignal(float)
         finished = pyqtSignal(bool, str)
-        hold_s = 0.0  # how long a cancel goes unnoticed (a network read that has not returned yet)
 
         def __init__(self, parent=None):
             super().__init__(parent)
-            self.hold, self.cancelled = SlowWorker.hold_s, threading.Event()
+            self.cancelled = threading.Event()
 
         def cancel(self):
             self.cancelled.set()
 
         def run(self):
             self.cancelled.wait()
-            time.sleep(self.hold)
+            time.sleep(hold)  # how long a cancel goes unnoticed (a network read that has not returned yet)
 
     monkeypatch.setattr(main_window, "HuBERTDownloadWorker", SlowWorker)
     monkeypatch.setattr(main_window, "HUBERT_CANCEL_WAIT_MS", 300)
-    workers = []
-    for hold in (0.0, 1.5):
-        SlowWorker.hold_s = hold
-        window.prompt_hubert_download("voice.onnx")
-        window.findChildren(main_window.HuBERTDownloadDialog)[-1].yesButton.click()
-        workers.append(window._hubert_workers[-1])
-    quick, stuck = workers
-    assert quick.isRunning() and stuck.isRunning() and stuck.parent() is not None
+    window.prompt_hubert_download("voice.onnx")
+    window.findChildren(main_window.HuBERTDownloadDialog)[-1].yesButton.click()
+    worker = window._hubert_workers[-1]
+    assert worker.isRunning() and worker.parent() is not None
     window.shutdown_engine()
-    assert quick.cancelled.is_set() and quick.isFinished()
-    assert stuck.cancelled.is_set() and stuck.isRunning() and stuck.parent() is None  # let go, not destroyed
-    assert stuck.wait(5000)  # it ends on its own (and before this test hands the window to the fixture)
+    assert worker.cancelled.is_set()
+    if hold:
+        assert worker.isRunning() and worker.parent() is None  # let go, not destroyed
+        assert worker.wait(5000)  # it ends on its own (and before this test hands the window to the fixture)
+    else:
+        assert worker.isFinished()
 
 
-def test_escape_on_the_download_dialog_cancels_the_download(window, monkeypatch):
+def test_escape_on_the_download_dialog_cancels_the_download(window, in_front, monkeypatch):
     """Esc closed the HuBERT dialog without cancelling the download (only the Cancel button did): ~360 MB went on
     downloading unseen, and when it finished the model loaded and switched the AI voice on by itself."""
     import main_window
@@ -717,6 +726,83 @@ def test_escape_on_the_download_dialog_cancels_the_download(window, monkeypatch)
         assert worker.cancelled.is_set(), dismiss
         assert worker.wait(5000)
     assert not window.bridge.config.enable_onnx
+
+
+def test_one_hubert_question_however_often_it_is_asked(window, in_front, monkeypatch):
+    """The AI voice's hotkey pressed again (or Start, or another model picked) put a second dialog over the first, and
+    "Download Now" in both had two downloads write the same file. One dialog now, for the model asked for last."""
+    import main_window
+
+    class Worker(QObject):
+        progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
+        finished = pyqtSignal(bool, str)
+        started = []
+
+        def cancel(self):
+            pass
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            Worker.started.append(self)
+
+    monkeypatch.setattr(main_window, "HuBERTDownloadWorker", lambda parent=None: Worker(parent))
+    loads = []
+    window.onnxModelLoadRequested.disconnect()
+    window.onnxModelLoadRequested.connect(loads.append)
+
+    def questions():
+        return [d for d in window.findChildren(main_window.HuBERTDownloadDialog) if d.isVisible()]
+
+    for i in range(ITERATIONS):
+        Worker.started.clear(), loads.clear()
+        for name in ("a.onnx", "a.onnx", "b <i>.onnx"):
+            window.prompt_hubert_download(name)
+        (dialog,) = questions()
+        assert "('b <i>.onnx')" in dialog.bodyLabel.text()
+        if i % 3 == 0:  # not now: the next time it is asked again
+            dialog.cancelButton.click()
+            assert not questions()
+            continue
+        dialog.yesButton.click()
+        window.prompt_hubert_download("c.onnx")
+        assert questions() == [dialog] and len(Worker.started) == 1 and "Downloading" in dialog.bodyLabel.text()
+        Worker.started[0].finished.emit(i % 3 == 1, "")
+        assert not questions() and loads == (["c.onnx"] if i % 3 == 1 else [])
+
+
+def test_the_hubert_question_does_not_open_over_a_match(window, in_front, monkeypatch):
+    """The AI voice's hotkey, pressed in a match without its base model, opened the download dialog on top of the game
+    (Windows lets the program whose hotkey was pressed come to the front). It waits for the player now."""
+    import main_window
+
+    told = []
+    monkeypatch.setattr(window.tray, "showMessage", lambda title, *a: told.append(title))
+
+    def questions():
+        return [d for d in window.findChildren(main_window.HuBERTDownloadDialog) if d.isVisible()]
+
+    for away in ("tray", "minimized", "behind the game") * 3:
+        told.clear()
+        with monkeypatch.context() as m:
+            if away == "tray":
+                window.hide()
+            elif away == "minimized":
+                window.showMinimized()
+            else:
+                m.setattr(main_window.QApplication, "activeWindow", staticmethod(lambda: None))
+            window.prompt_hubert_download("a.onnx")
+            window.prompt_hubert_download("b.onnx")
+            assert not questions() and told == 2 * ["The AI voice needs a download"]
+        window.restore_from_tray()
+        window._sync_telemetry()  # (what the window's activation does)
+        assert pump(lambda: len(questions()) == 1), away
+        assert "b.onnx" in questions()[0].bodyLabel.text()
+        questions()[0].cancelButton.click()
+        window._sync_telemetry()
+        assert not questions()
 
 
 def test_second_launch_shows_the_window(window):

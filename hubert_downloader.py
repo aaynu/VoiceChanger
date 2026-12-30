@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import itertools
 import os
 import time
 import urllib.error
@@ -34,6 +35,9 @@ HUBERT_MIRRORS = [
 
 NO_MIRROR_MESSAGE = "Could not download the base model from any mirror. Check your internet connection."
 MISMATCH_MESSAGE = "The download mirrors sent a file that is not the expected model. Please try again later."
+
+
+_serial = itertools.count(1)
 
 
 class _SaveError(Exception):
@@ -92,7 +96,11 @@ class HuBERTDownloadWorker(QThread):
         except OSError as exc:
             self.finished.emit(False, f"Couldn't create the models folder ({exc.strerror or exc}).")
             return
-        temp_path = self.dest_path.with_suffix(".tmp")
+        # A file of its own. A cancelled download can sit in a network read for 25 s before it notices, and then it deleted
+        # the file (or wrote into it) that the next download, started meanwhile, was filling
+        for left_over in self.dest_path.parent.glob(f"{self.dest_path.stem}*.tmp"):  # (by a crash, or a PC switched off)
+            self._remove(left_over)
+        temp_path = self.dest_path.with_name(f"{self.dest_path.stem}.{os.getpid()}-{next(_serial)}.tmp")
         failures: List[BaseException] = []
         self._start_over()
         try:
@@ -182,7 +190,7 @@ class HuBERTDownloadWorker(QThread):
                 f.seek(self._got)
                 while not self._is_cancelled:
                     chunk = resp.read(1024 * 256)
-                    if not chunk:
+                    if not chunk or self._is_cancelled:  # (cancelled while it waited: a new download may own the file)
                         break
                     try:
                         f.write(chunk)
