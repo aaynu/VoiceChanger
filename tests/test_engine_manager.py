@@ -988,7 +988,33 @@ def test_the_path_test_times_the_dsp_as_the_engine_runs_it(fake_sd, monkeypatch)
         eng.run_audio_path_test(MIC, SPEAKERS, eng.VoiceParameters())
     finally:
         sys.setswitchinterval(before)
-    assert len(intervals) == 375 and not boosted and max(intervals) <= eng.AUDIO_SWITCH_INTERVAL_S + 1e-9
+    assert len(intervals) in (375, 750, 1125) and not boosted and max(intervals) <= eng.AUDIO_SWITCH_INTERVAL_S + 1e-9
+
+
+def test_one_busy_moment_does_not_fail_the_path_test(fake_sd, monkeypatch):
+    """The timing takes a tenth of a second. A virus scan or a game loading just then, and the test announced crackling
+    and advised a larger buffer. A PC that is too slow every time still fails."""
+    process, blocks, slow = eng.RealTimeDSPChain.process_block, [], []
+
+    def timed(dsp, block):
+        blocks.append(1)
+        if any(at <= len(blocks) < at + 8 for at in slow):  # 8 blocks of 375: more than the 1% that may be late
+            time.sleep(0.02)  # (four times the 5.3 ms of a block)
+        return process(dsp, block)
+
+    monkeypatch.setattr(eng.RealTimeDSPChain, "process_block", timed)
+    monkeypatch.setattr(eng.time, "sleep", lambda s, real=time.sleep: real(min(s, 0.02)))  # (no half a second in between)
+    fake_sd.rec_result = mic_take(0.3)
+    fake_sd.playrec_fn = lambda sent: sent * 0.9
+    for i in range(ITERATIONS):
+        blocks.clear()
+        slow[:] = [1 + 17 * i % 360] if i % 2 else [1 + 17 * i % 360, 376 + 19 * i % 360]  # busy once, or twice
+        passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
+        assert passed and lines[1].startswith("[PASS] DSP"), lines
+    blocks.clear()
+    slow[:] = [10, 385, 760]
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
+    assert not passed and "over the 5.33 ms budget" in lines[1] and len(blocks) == 1125, lines
 
 
 def test_audio_path_test_failures(fake_sd):

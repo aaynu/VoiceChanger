@@ -2531,6 +2531,7 @@ def test_effects_that_fail_for_good_are_started_afresh(bridge, fake_sd):
     b, block = bridge, np.repeat(0.3 * np.sin(np.arange(256) * 0.03)[:, None], 2, axis=1).astype(np.float32)
     b.call("toggle_engine")
     b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    QMetaObject.invokeMethod(b.obj._audio_watchdog, "stop", Qt.ConnectionType.BlockingQueuedConnection)  # by hand below
     engine, stream = b.obj.engine, fake_sd.streams[-1]
     titles = lambda: [n["title"] for n in b.got["notify"]]
     for i in range(ITERATIONS):

@@ -4683,21 +4683,29 @@ def run_audio_path_test(
     # 2. DSP chain on the recorded voice, under the conditions the audio callback has. Timed on an ordinary thread, a
     # block also waited for the window (which could keep the GIL for 5 ms at a time before the first Start) and for a
     # game on the same CPU: the slowest measured 5.4 to 6.3 ms on a PC where they take 1 ms in the callback, and the
-    # test announced crackling
+    # test announced crackling. The timing takes a tenth of a second: a virus scan or a game loading just then failed the
+    # test too, with a larger buffer as the advice. Too slow three times, half a second apart, is the PC
     hand_over_gil_quickly()
-    dsp = RealTimeDSPChain(sample_rate)
-    dsp.update_parameters(params)
     n_blocks = len(mic) // block_size
     processed = np.zeros(n_blocks * block_size, dtype=np.float32)
-    timings_ms: List[float] = []
+    timings_ms = np.zeros(n_blocks)
     gate_open = np.zeros(n_blocks, dtype=bool)  # whether the noise gate let each block through
-    with audio_thread_priority():
-        for i in range(n_blocks):
-            block = mic[i * block_size : (i + 1) * block_size]
-            t0 = time.perf_counter()
-            processed[i * block_size : (i + 1) * block_size] = dsp.process_block(block)
-            timings_ms.append((time.perf_counter() - t0) * 1000.0)
-            gate_open[i] = dsp._gate_open
+    deadline_ms = (block_size / sample_rate) * 1000.0
+    p99 = math.inf
+    for attempt in range(3):
+        time.sleep(0.5 if attempt else 0.0)
+        dsp = RealTimeDSPChain(sample_rate)
+        dsp.update_parameters(params)
+        with audio_thread_priority():
+            for i in range(n_blocks):
+                block = mic[i * block_size : (i + 1) * block_size]
+                t0 = time.perf_counter()
+                processed[i * block_size : (i + 1) * block_size] = dsp.process_block(block)
+                timings_ms[i] = (time.perf_counter() - t0) * 1000.0
+                gate_open[i] = dsp._gate_open
+        p99 = min(p99, float(np.percentile(timings_ms, 99)))
+        if p99 < deadline_ms:
+            break
 
     # How much of the voice gets past the noise gate. The mic check passes from a -50 dBFS peak, but the gate judges a
     # block by its level, which for speech sits 12-20 dB under its peaks: a quiet microphone (a voice peaking at -44
@@ -4713,8 +4721,6 @@ def run_audio_path_test(
         said = levels >= loudest * 10.0 ** (-10.0 / 20.0)
         let_through = float(np.mean(gate_open[said]))
 
-    deadline_ms = (block_size / sample_rate) * 1000.0
-    p99 = float(np.percentile(timings_ms, 99))
     if not np.all(np.isfinite(processed)) or float(np.max(np.abs(processed))) > 0.90:
         passed = False
         lines.append("[FAIL] DSP: output contains invalid samples or exceeds the limiter ceiling.")
