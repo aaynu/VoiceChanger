@@ -101,10 +101,6 @@ class FirstRunDialog(FastMessageBox):
 
         # 5. VALORANT
         self.valorantIcon, self.valorantText = self._add_step("5. In VALORANT", None)
-        self.valorantText.setText(
-            "Settings > Audio > Voice Chat > Input Device: choose \"CABLE Output (VB-Audio Virtual Cable)\". "
-            "Discord and OBS use the same device as their microphone."
-        )
         self._set_icon(self.valorantIcon, "info")
 
         self.yesButton.setText("Done")
@@ -168,8 +164,22 @@ class FirstRunDialog(FastMessageBox):
 
         cable = wi.cable_status()
         self._cable = cable
-        if cable["input"] == "ok" and cable["output"] == "ok":
-            self.cableText.setText("CABLE Input found: V-COMMS sends your voice there, and VALORANT hears it on CABLE Output.")
+        into, out_of = cable.get("input_name") or "CABLE Input", cable.get("output_name") or "CABLE Output"
+        listen_to = cable.get("output_label") or "CABLE Output (VB-Audio Virtual Cable)"
+        voicemeeter = cable.get("voicemeeter") == "ok" and "missing" in (cable["input"], cable["output"])
+        self.valorantText.setText(
+            "Settings > Audio > Voice Chat > Input Device: choose "
+            + ("the VoiceMeeter output that you route your voice to. " if voicemeeter else f"\"{listen_to}\". ")
+            + "Discord and OBS use the same device as their microphone."
+        )
+        if voicemeeter:
+            self.cableText.setText("VoiceMeeter found: V-COMMS sends your voice there, and VALORANT hears it on the VoiceMeeter "
+                                   "output that you route it to. VB-CABLE (free, vb-audio.com) needs no routing.")
+            self._set_icon(self.cableIcon, "info")
+            self.cableButton.setText("Get VB-CABLE")
+            self.cableButton.setIcon(FluentIcon.DOWNLOAD)
+        elif cable["input"] == "ok" and cable["output"] == "ok":
+            self.cableText.setText(f"{into} found: V-COMMS sends your voice there, and VALORANT hears it on {out_of}.")
             self._set_icon(self.cableIcon, "ok")
             self.cableButton.setText("Check again")
             self.cableButton.setIcon(FluentIcon.SYNC)
@@ -182,7 +192,7 @@ class FirstRunDialog(FastMessageBox):
             self.cableText.setText("Couldn't check for VB-CABLE on this system.")
             self._set_icon(self.cableIcon, "info")
         else:
-            self.cableText.setText("VB-CABLE is installed but turned off in Windows. Turn on CABLE Input and CABLE Output in Sound settings.")
+            self.cableText.setText(f"VB-CABLE is installed but turned off in Windows. Turn on {into} and {out_of} in Sound settings.")
             self._set_icon(self.cableIcon, "warn")
             self.cableButton.setText("Sound settings")
             self.cableButton.setIcon(FluentIcon.SETTING)

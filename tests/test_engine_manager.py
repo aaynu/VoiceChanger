@@ -951,6 +951,9 @@ def test_any_virtual_cable_is_found_as_the_output(seed):
     speakers = outputs.index("Speakers (Realtek Audio)")
     _, out, mon = eng.pick_device_targets(eng.AppConfig(), [(9, "Mic")], entries, 9, speakers)
     assert out == (outputs.index(order[seed % 4]) if seed % 4 < 3 else 0) and (mon == speakers or out == speakers)
+    entries.append((9, "To the game (VB-Audio Virtual Cable) [Windows WASAPI]"))  # renamed in Windows
+    _, out, mon = eng.pick_device_targets(eng.AppConfig(), [(9, "Mic")], entries, 9, speakers)
+    assert out == (outputs.index(order[seed % 4]) if seed % 4 < 2 else len(outputs)) and mon == speakers
 
 
 def test_the_path_test_times_the_dsp_as_the_engine_runs_it(fake_sd, monkeypatch):

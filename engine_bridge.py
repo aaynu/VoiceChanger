@@ -481,7 +481,8 @@ class EngineBridge(QObject):
             now, seen = self._label_for("input"), self._seen_inputs()
             if now and seen and eng._find_device(now, list(enumerate(seen)), self._twins) is None:
                 del self._awaited["input"]
-        if "output" in self._awaited and any("CABLE INPUT" in label.upper() for _, label in self._outputs):
+        if "output" in self._awaited and any(re.search(cable, label.upper()) for cable in eng.CABLE_PATTERNS
+                                             for _, label in self._outputs):
             del self._awaited["output"]
 
     def _seen_inputs(self) -> list:
@@ -915,12 +916,14 @@ class EngineBridge(QObject):
 
     def _warn_of_a_loop(self) -> None:
         """CABLE Output, the end of the cable the game listens to, picked as the microphone (its name invites it): V-COMMS
-        hears its own output, round and round, and not the player."""
+        hears its own output, round and round, and not the player. (Another cable's end is no loop, an app may feed it, and
+        VoiceMeeter's need not be one.)"""
         mic, out = self._label_for("input"), self._label_for("output")
-        if "CABLE OUTPUT" in mic.upper() and "CABLE INPUT" in out.upper():
+        if "VOICEMEETER" not in out.upper() and eng.other_end_match(out, mic):
+            end = mic.partition(" (")[0]
             self._notify("warning", "That is not your microphone",
-                         "CABLE Output is where the game listens. With it as the microphone V-COMMS hears itself, not you: "
-                         "pick the microphone you talk into on the Devices page, and CABLE Output in the game.")
+                         f"{end} is where the game listens. With it as the microphone V-COMMS hears itself, not you: "
+                         f"pick the microphone you talk into on the Devices page, and {end} in the game.")
 
     def _back_to_working_device(self, role: str, before: Optional[int]) -> bool:
         """The device just picked does not open (another app holds it on its own, a dock without a screen's speakers): the

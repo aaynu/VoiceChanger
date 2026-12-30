@@ -182,13 +182,18 @@ def cable_status() -> Dict[str, str]:
     Whether VB-CABLE's two endpoints exist, read from Windows' own audio device list (no audio API, no admin):
     {"input": ..., "output": ...} with "ok", "disabled", "unplugged" or "missing" ("unknown" off Windows).
     "input" is the playback device V-COMMS writes to; "output" is the recording device VALORANT listens to.
+    "input_name", "output_name" and "output_label" are what Windows calls them, and "voicemeeter" is "ok" when that is
+    there. Any of VB-Audio's cables will do, under any name: with CABLE-A or the Hi-Fi Cable, or a CABLE Output that the
+    player had given a name of their own, a setup that worked was told to install VB-CABLE.
     """
     winreg = _winreg()
     if winreg is None:
         return {"input": "unknown", "output": "unknown"}
     states = {1: "ok", 2: "disabled", 4: "missing", 8: "unplugged"}
-    result = {"input": "missing", "output": "missing"}
-    for flow, role, wanted in (("Render", "input", "CABLE Input"), ("Capture", "output", "CABLE Output")):
+    rank = {"ok": 2, "disabled": 1, "unplugged": 1, "missing": 0}
+    cables: Dict[str, dict] = {}  # by driver: each end's (rank, has its usual name, state, name)
+    voicemeeter = "missing"
+    for flow, role, usual in (("Render", "input", "input"), ("Capture", "output", "output")):
         try:
             root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"{MMDEVICES}\{flow}")
         except OSError:
@@ -208,11 +213,23 @@ def cable_status() -> Dict[str, str]:
                         state = int(winreg.QueryValueEx(dev, "DeviceState")[0])
                 except OSError:
                     continue
-                if name == wanted and "VB-Audio" in str(iface):
-                    found = states.get(state, "disabled")
-                    if result[role] != "ok":  # an active copy wins over a disabled one
-                        result[role] = found
-    return result
+                name, driver, found = str(name), str(iface), states.get(state, "disabled")
+                if "VB-Audio" not in driver:
+                    continue
+                if "voicemeeter" in driver.lower():
+                    voicemeeter = "ok" if found == "ok" and role == "input" else voicemeeter
+                elif "cable" in driver.lower():
+                    # (an active copy wins over a disabled one, and "CABLE Input" over its "CABLE In 16ch")
+                    end = (rank[found], usual in name.lower(), found, name)
+                    ends = cables.setdefault(driver, {})
+                    ends[role] = max(end, ends.get(role, end))
+    none = (0, False, "missing", "")
+    best = max(cables, default="", key=lambda driver: (
+        sum(cables[driver].get(role, none)[0] for role in ("input", "output")), driver == "VB-Audio Virtual Cable", driver))
+    ends = cables.get(best, {})
+    into, out_of = ends.get("input", none), ends.get("output", none)
+    return {"input": into[2], "output": out_of[2], "input_name": into[3], "output_name": out_of[3],
+            "output_label": f"{out_of[3]} ({best})" if out_of[3] else "", "voicemeeter": voicemeeter}
 
 
 def mic_privacy() -> str:

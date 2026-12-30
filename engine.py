@@ -4592,23 +4592,26 @@ def _cable_other_end(out_info: Dict) -> Optional[Dict]:
     VB-Audio's further cables are named "CABLE-A Input (VB-Audio Cable A)" and "Hi-Fi Cable Input (...)": looked for by
     "CABLE Output" alone, their other end was not found, or VB-CABLE's own was listened to, and a working setup failed."""
     recorders = [
-        {**dev, "index": idx} for idx, dev in enumerate(sd.query_devices())
+        (other_end_match(out_info["name"], dev["name"]), {**dev, "index": idx}) for idx, dev in enumerate(sd.query_devices())
         if dev["max_input_channels"] > 0 and dev["hostapi"] == out_info["hostapi"]
     ]
+    match, listener = max(recorders, key=lambda r: r[0], default=(0, None))
+    return listener if match else None
 
-    def parts(name: str) -> Tuple[str, str]:
-        name, _, driver = name.strip().upper().partition("(")
+
+def other_end_match(output: str, recorder: str) -> int:
+    """How surely ``recorder`` is the end of the virtual cable ``output`` that a game listens to (0: it is not)."""
+    def parts(label: str) -> Tuple[str, str]:
+        name, _, driver = label.partition(" [")[0].strip().upper().partition("(")
         return name.strip(), driver.rstrip(") ")
 
-    name, driver = parts(out_info["name"])
+    (name, driver), (rec_name, rec_driver) = parts(output), parts(recorder)
     wanted = re.sub(r"\bINPUT\b", "OUTPUT", name)
-    tests = [lambda n, d: n == wanted and d == driver, lambda n, d: n == wanted and wanted != name,
-             lambda n, d: bool(driver) and d == driver and "CABLE" in d]
-    for same in tests:
-        for dev in recorders:
-            if same(*parts(dev["name"])):
-                return dev
-    return None
+    if rec_name == wanted and rec_driver == driver:
+        return 3
+    if rec_name == wanted != name:
+        return 2
+    return int(bool(driver) and rec_driver == driver and "CABLE" in driver)
 
 
 def run_audio_path_test(
@@ -5220,6 +5223,10 @@ def save_profile(config: AppConfig, path: Path) -> None:
         raise
 
 
+# How a virtual cable's playback device is told from the others, the best first (searched for in the name in capitals)
+CABLE_PATTERNS = (r"^CABLE INPUT\b", r"\bCABLE.* INPUT\b", r"\(VB-AUDIO.*\bCABLE\b", r"\bVOICEMEETER.* INPUT\b")
+
+
 def is_virtual_cable(label: str) -> bool:
     """Whether a playback device is a way into another program's microphone (VB-CABLE, VoiceMeeter and the like)."""
     return any(word in label.upper() for word in ("CABLE", "VOICEMEETER", "VIRTUAL"))
@@ -5292,9 +5299,10 @@ def pick_device_targets(
         in_target = next((i for i, (_, label) in enumerate(inputs) if "CABLE" not in label.upper()), 0)
 
     # VB-CABLE, else another of VB-Audio's cables ("CABLE-A Input", "Hi-Fi Cable Input"), else VoiceMeeter: with only one
-    # of those installed the output was the speakers, and the player was told to get a virtual cable
-    cable_idx = next((i for pattern in (r"^CABLE INPUT\b", r"\bCABLE.* INPUT\b", r"\bVOICEMEETER.* INPUT\b")
-                      for i, (_, label) in enumerate(outputs) if re.search(pattern, label.upper())), None)
+    # of those installed the output was the speakers, and the player was told to get a virtual cable; so it was with one
+    # they had given another name in Windows, which only the driver in brackets tells
+    cable_idx = next((i for pattern in CABLE_PATTERNS for i, (_, label) in enumerate(outputs)
+                      if re.search(pattern, label.upper())), None)
     out_target = _find_device(config.output_device_name, outputs, twins)
     if out_target is None:
         out_target = cable_idx if cable_idx is not None else 0

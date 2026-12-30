@@ -509,6 +509,73 @@ def test_start_with_windows_follows_v_comms_to_another_folder(monkeypatch, tmp_p
     assert wi.set_autostart(True) and str(new) in run[wi.APP_NAME] and wi.set_autostart(False) and wi.APP_NAME not in run
 
 
+class _FakeAudioDevices(_FakeWinreg):
+    """Windows' list of audio devices: (flow, name, driver, state), each under a GUID."""
+
+    HKEY_LOCAL_MACHINE = "HKLM"
+
+    def __init__(self, devices):
+        super().__init__({f"{wi.MMDEVICES}\\Render": {}, f"{wi.MMDEVICES}\\Capture": {}})
+        for n, (flow, name, driver, state) in enumerate(devices):
+            root = f"{wi.MMDEVICES}\\{flow}\\{{{n}}}"
+            self.keys[root] = {"DeviceState": state}
+            self.keys[root + r"\Properties"] = {wi.PKEY_DEVICE_NAME: name, wi.PKEY_INTERFACE_NAME: driver}
+
+    class Key(tuple):  # (a key can be kept, and closes itself at the end of a "with")
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+    def OpenKey(self, hive, path, reserved=0, access=1):  # noqa: N802
+        path = path if isinstance(hive, str) else f"{hive[0]}\\{path}"
+        if path not in self.keys:
+            raise FileNotFoundError(2, "no such key")
+        return self.Key((path, access))
+
+    def EnumKey(self, key, i):  # noqa: N802
+        subkeys = [k for k in self.keys if k.startswith(key[0] + "\\") and "\\" not in k[len(key[0]) + 1 :]]
+        if i >= len(subkeys):
+            raise OSError(259, "no more data")
+        return subkeys[i][len(key[0]) + 1 :]
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_any_of_the_virtual_cables_will_do(monkeypatch, seed):
+    """With CABLE-A or the Hi-Fi Cable, or a CABLE Output that the player had given a name of their own, the first-run setup
+    told a player whose setup worked to install VB-CABLE."""
+    rng = random.Random(seed)
+    vb, a, hifi = "VB-Audio Virtual Cable", "VB-Audio Cable A", "VB-Audio Hi-Fi Cable"
+    others = [("Render", "Speakers", "Realtek Audio", 1), ("Capture", "Microphone", "Realtek Audio", 1),
+              ("Render", "HDMI cable", "NVIDIA High Definition Audio", 1), ("Capture", "Headset", "USB Audio", 8)]
+
+    def status(*devices):
+        listed = others + list(devices)
+        rng.shuffle(listed)
+        monkeypatch.setattr(wi, "_winreg", lambda: _FakeAudioDevices([(f, n, d, int(s)) for f, n, d, s in listed]))
+        got = wi.cable_status()
+        return got["input"], got["output"], got["input_name"], got["output_label"], got["voicemeeter"]
+
+    def pair(driver, name, states=(1, 1)):
+        return [("Render", f"{name} Input", driver, states[0]), ("Capture", f"{name} Output", driver, states[1])]
+
+    assert status() == ("missing", "missing", "", "", "missing")
+    good = ("ok", "ok", "CABLE Input", f"CABLE Output ({vb})", "missing")
+    assert status(*pair(vb, "CABLE")) == good
+    assert status(*pair(vb, "CABLE"), ("Render", "CABLE In 16ch", vb, 1), *pair(a, "CABLE-A"), *pair(hifi, "Hi-Fi Cable")) == good
+    assert status(*pair(a, "CABLE-A")) == ("ok", "ok", "CABLE-A Input", f"CABLE-A Output ({a})", "missing")
+    assert status(*pair(hifi, "Hi-Fi Cable"), *pair(vb, "CABLE", (2, 1)))[2] == "Hi-Fi Cable Input"  # (the other is off)
+    renamed = status(("Render", "To the game", vb, 1), ("Capture", "My voice", vb, 1))
+    assert renamed == ("ok", "ok", "To the game", f"My voice ({vb})", "missing")
+    assert status(*pair(vb, "CABLE", (1, 2)))[:2] == ("ok", "disabled")
+    assert status(*pair(vb, "CABLE", (2, 2)), *pair(vb, "CABLE", (1, 1)))[:2] == ("ok", "ok")  # an old copy, switched off
+    assert status(("Render", "CABLE Input", vb, 1))[:2] == ("ok", "missing")
+    meeter = "VB-Audio VoiceMeeter VAIO"
+    assert status(*pair(meeter, "VoiceMeeter")) == ("missing", "missing", "", "", "ok")
+    assert status(*pair(meeter, "VoiceMeeter"), *pair(vb, "CABLE")) == good[:4] + ("ok",)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="on Windows these write the real Run key and open Settings")
 def test_windows_helpers_are_safe_elsewhere():
     assert wi.claim_instance() is True and wi.instance_running() is False

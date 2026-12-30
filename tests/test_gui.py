@@ -367,6 +367,20 @@ def test_first_run_setup_steps(window, fake_sd, monkeypatch):
         monkeypatch.setattr(wi, "cable_status", lambda: {"input": "ok", "output": "ok"})
         dialog.refresh()
         assert dialog.privacyButton.isHidden() and dialog.cableText.text().startswith("CABLE Input found")
+        assert '"CABLE Output (VB-Audio Virtual Cable)"' in dialog.valorantText.text()
+        here = {"input": "ok", "output": "ok", "input_name": "CABLE-A Input", "output_name": "CABLE-A Output",
+                "output_label": "CABLE-A Output (VB-Audio Cable A)", "voicemeeter": "ok"}
+        monkeypatch.setattr(wi, "cable_status", lambda: here)
+        dialog.refresh()
+        assert dialog.cableText.text().startswith("CABLE-A Input found") and "on CABLE-A Output." in dialog.cableText.text()
+        assert '"CABLE-A Output (VB-Audio Cable A)"' in dialog.valorantText.text()
+        here.update(input="missing", output="missing", input_name="", output_name="", output_label="")
+        dialog.refresh()
+        assert dialog.cableText.text().startswith("VoiceMeeter found") and "VoiceMeeter output" in dialog.valorantText.text()
+        assert dialog.cableButton.text() == "Get VB-CABLE"
+        monkeypatch.setattr(wi, "cable_status", lambda: {"input": "ok", "output": "ok"})
+        dialog.refresh()
+        assert dialog.cableButton.text() == "Check again"
 
         window.liveView.engineButton.click()  # the test needs the devices to itself
         assert pump(lambda: not dialog.testButton.isEnabled())

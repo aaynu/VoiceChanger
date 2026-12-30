@@ -257,6 +257,32 @@ def test_hear_myself_on_the_cable_is_refused(bridge):
     bridge.call("toggle_engine")
 
 
+def test_the_loop_through_any_virtual_cable_is_told(bridge, fake_sd):
+    """Only VB-CABLE's own two ends were known; the end of another cable may be fed by another app."""
+    title = "That is not your microphone"
+    first = len(fake_sd.devices)
+    for name, inputs in (("CABLE-A Input (VB-Audio Cable A)", 0), ("CABLE-A Output (VB-Audio Cable A)", 2),
+                         ("My voice (VB-Audio Virtual Cable)", 2), ("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", 0),
+                         ("VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)", 2)):
+        fake_sd.devices.append({"name": name, "hostapi": 0, "max_input_channels": inputs, "max_output_channels": 2 - inputs})
+    bridge.call("rescan_devices")
+    assert pump(lambda: any(i == first + 4 for i, _ in bridge.obj._inputs))
+
+    def told(output, mic):
+        before = len(bridge.notes("warning"))
+        bridge.call("select_device", "input", 0)
+        bridge.call("select_device", "output", output)
+        bridge.call("select_device", "input", mic)
+        pump(timeout=0.1)
+        return [n["text"].split(" is where")[0] for n in bridge.notes("warning")[before:] if n["title"] == title]
+
+    assert told(first, first + 1) == ["CABLE-A Output"]
+    assert told(2, first + 2) == ["My voice"]  # VB-CABLE's, renamed
+    assert told(2, 3) == ["CABLE Output"]
+    assert told(first, 3) == [] and told(2, first + 1) == [] and told(first, 5) == []
+    assert told(first + 3, first + 4) == []  # (VoiceMeeter decides what goes there)
+
+
 def test_a_start_without_a_virtual_cable_says_that_no_game_hears_it(isolated_home, fake_sd, qapp):
     """The window said Live while the changed voice came out of the speakers and the team heard nothing."""
     cables = [d for d in fake_sd.devices if "CABLE" in d["name"]]
