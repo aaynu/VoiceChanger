@@ -360,6 +360,63 @@ def test_a_microphone_that_sends_only_silence_is_told(isolated_home, fake_sd, qa
         b.close()
 
 
+@pytest.mark.parametrize("seed", range(20))
+def test_a_voice_that_breaks_up_is_told_once_with_what_helps(isolated_home, fake_sd, qapp, watched_by_hand, monkeypatch, seed):
+    """A game that takes all of the processor: blocks of the voice come too late, the team hears crackling, and the only
+    sign of it was a number on the Live page. Not told for a few of them, or for one burst (a map being loaded)."""
+    import engine_bridge
+
+    rng = np.random.default_rng(seed)
+    now = [time.monotonic()]
+
+    class Clock:
+        monotonic = staticmethod(lambda: now[0])
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    b = Bridge()
+    try:
+        b.wait("ready")
+        stable, block = bool(seed % 2), int(rng.choice([128, 256, 512]))
+        b.call("set_flag", "stability_buffer", stable)
+        b.call("set_block_size", block)
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        monkeypatch.setattr(engine_bridge, "time", Clock())
+        engine = b.obj.engine
+
+        def seconds(dropouts):
+            for n in dropouts:
+                engine.stalls += int(n)
+                now[0] += 1.0
+                QMetaObject.invokeMethod(b.obj, "_check_audio_alive", Qt.ConnectionType.BlockingQueuedConnection)
+            pump(timeout=0.05)
+            return [n["text"] for n in b.notes("warning") if n["title"] == "Your voice is breaking up"]
+
+        rare = np.zeros(180)
+        rare[rng.integers(0, 10) :: int(rng.integers(9, 20))] = 1  # up to 7 in a minute
+        burst = np.zeros(90)
+        burst[rng.integers(0, 60) :][: rng.integers(1, 6)] = rng.integers(3, 12)
+        assert seconds(rare) == [] and seconds(np.zeros(61)) == [] and seconds(burst) == [] and seconds(np.zeros(61)) == []
+        busy = rng.permutation(np.r_[np.ones(20), np.zeros(25)])
+        told = seconds(busy)
+        assert len(told) == 1 and "crackling" in told[0]
+        wanted = "Stability buffer in Settings" if not stable else "larger buffer size" if block < 512 else "Close programs"
+        assert wanted in told[0], told
+        assert len(seconds(np.ones(100))) == 1  # once per start
+        monkeypatch.setattr(engine_bridge, "time", time)
+        b.call("toggle_engine")
+        b.call("toggle_engine")
+        assert pump(lambda: len([v for v in b.got["engine_state_changed"] if v["state"] == "running"]) == 2)
+        monkeypatch.setattr(engine_bridge, "time", Clock())
+        assert len(seconds(np.zeros(5))) == 1  # (what was counted before the new start is not counted again)
+        assert len(seconds(busy)) == 2
+    finally:
+        monkeypatch.setattr(engine_bridge, "time", time)
+        b.close()
+
+
 def talking(seconds, db, rng, sr=48000):
     """A voice (gliding pitch, harmonics, syllables with pauses between them) at this level, on a microphone's noise."""
     t = np.arange(int(seconds * sr)) / sr

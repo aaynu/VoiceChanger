@@ -23,6 +23,7 @@ import re
 import shutil
 import threading
 import time
+from collections import deque
 from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -46,6 +47,9 @@ MONITOR_FADE_OUT_MS = 150      # Hear Myself off: the monitor stream stays open 
 AUDIO_WATCHDOG_INTERVAL_MS = 1000  # how often a running engine is checked for a stream that stopped calling back
 HOTKEY_RETRY_INTERVAL_MS = 20_000  # how often a hotkey that another program had is tried again
 MIC_SILENT_AFTER_S = 15.0      # that long without any sound from the microphone since the start: it is muted, or blocked
+DROPOUT_WINDOW_S = 60.0        # over this long, this many dropouts, in this many different seconds: the voice crackles (a
+DROPOUTS_HEARD = 12            # map being loaded makes several at once, and is over)
+DROPOUT_SECONDS = 8
 GATE_LOOK_MS = 100             # how often the noise gate is looked at after a start, until enough of the voice was heard:
 GATE_LOOKS = 40                # that often a vowel was there (6 to 8 s of talking)
 EFFECTS_DEAD_S = 0.5           # the voice effects failed on every block for that long: they do not recover by themselves
@@ -250,6 +254,10 @@ class EngineBridge(QObject):
         self._gate_start = 0.0  # the start of the engine it looks at
         self._gate_floor, self._gate_kept, self._gate_through, self._gate_skip = 1.0, 0, 0, 0
         self._gate_told: Optional[Tuple[str, float]] = None  # the microphone and the threshold it told about last
+        self._dropouts: deque = deque()  # (when, how many) of the last minute
+        self._dropouts_seen = 0  # counted since the engine's start
+        self._dropouts_start = 0.0
+        self._dropouts_told = False
         self._mic_told_at = -1.0  # the start of the engine for which that was said
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
         self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
@@ -1068,6 +1076,7 @@ class EngineBridge(QObject):
             if engine is not None and engine.is_running:
                 self._check_mic_sound(engine)
                 self._watch_gate(engine)
+                self._check_dropouts(engine)
                 self._check_effects(engine)
             return
         # Twice in a row: the first check after the PC wakes from sleep can come before the stream has resumed
@@ -1133,6 +1142,35 @@ class EngineBridge(QObject):
         self._notify("warning", "Nothing comes from your microphone", blocked or
                      f"{_short_device_name(mic)} has sent only silence since the start. If you have been talking, it is "
                      "muted: look at its own mute button, and at its volume in Windows' Sound settings.")
+
+    def _check_dropouts(self, engine) -> None:
+        """While a game takes all of the processor, blocks of the voice come too late: the team hears it crackle, the player
+        does not, and the only sign of it was a number on the Live page. Told once per start, with what helps next."""
+        now, count = time.monotonic(), engine.xruns + engine.stalls
+        if engine._stream_opened_at != self._dropouts_start:
+            self._dropouts_start = engine._stream_opened_at
+            self._dropouts_seen, self._dropouts_told = 0, False
+            self._dropouts.clear()
+        if count > self._dropouts_seen:
+            self._dropouts.append((now, count - self._dropouts_seen))
+        self._dropouts_seen = count
+        while self._dropouts and now - self._dropouts[0][0] > DROPOUT_WINDOW_S:
+            self._dropouts.popleft()
+        total = sum(n for _, n in self._dropouts)
+        if self._dropouts_told or total < DROPOUTS_HEARD or len(self._dropouts) < DROPOUT_SECONDS:
+            return
+        self._dropouts_told = True
+        cfg = self.config
+        if not cfg.stability_buffer:
+            advice = "Switch on Stability buffer in Settings (roughly 40 ms more delay), then stop and start the engine."
+        elif self._block_size() < max(BLOCK_SIZES):
+            advice = "Pick a larger buffer size on the Devices page, then stop and start the engine."
+        else:
+            advice = "Close programs that keep the processor busy, or limit the frame rate of the game."
+        applog.get_logger().warning("%d dropouts in the last %.0f s (buffer %d samples, stability buffer %s)", total,
+                                    now - self._dropouts[0][0], self._block_size(), "on" if cfg.stability_buffer else "off")
+        self._notify("warning", "Your voice is breaking up",
+                     f"The PC was too busy for it {total} times in the last minute, and your team hears that as crackling. {advice}")
 
     def _watch_gate(self, engine) -> None:
         """Every start: does the voice get through the noise gate?"""
