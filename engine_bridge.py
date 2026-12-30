@@ -52,6 +52,7 @@ DROPOUTS_HEARD = 12            # map being loaded makes several at once, and is 
 DROPOUT_SECONDS = 8
 GATE_LOOK_MS = 100             # how often the noise gate is looked at after a start, until enough of the voice was heard:
 GATE_LOOKS = 40                # that often a vowel was there (6 to 8 s of talking)
+ROOM_LOOKS = 100               # ... and until the room alone was heard this often (10 s of nobody talking)
 FIT_LOOK_MS = 50               # Fit to my voice: how often it looks at the pitch,
 FIT_LOOKS = 40                 # until it has heard this many vowels (3 to 5 s of talking),
 FIT_WAIT_S = 20.0              # or for this long
@@ -138,6 +139,8 @@ AI_VOICE_KEY = "ai/enabled"
 
 # Microphones that are silent until somebody talks (see _check_mic_sound), as a JSON list
 QUIET_MICS_KEY = "devices/quiet_microphones"
+# The microphone and the noise gate the player was last told about: the noise of the room goes through
+NOISE_TOLD_KEY = "devices/noise_told"
 
 # The devices that have been connected twice (see engine.twin_devices), as a JSON list
 TWINS_KEY = "devices/twins"
@@ -259,6 +262,7 @@ class EngineBridge(QObject):
         self._gate_timer: Optional[QTimer] = None  # runs until the noise gate has been judged (see _look_at_gate)
         self._gate_start = 0.0  # the start of the engine it looks at
         self._gate_floor, self._gate_kept, self._gate_through, self._gate_skip = 1.0, 0, 0, 0
+        self._gate_room, self._gate_noisy = 0, 0  # looks at the room alone, and those with the gate open
         self._gate_told: Optional[Tuple[str, float]] = None  # the microphone and the threshold it told about last
         self._dropouts: deque = deque()  # (when, how many) of the last minute
         self._dropouts_seen = 0  # counted since the engine's start
@@ -1196,10 +1200,11 @@ class EngineBridge(QObject):
                      f"The PC was too busy for it {total} times in the last minute, and your team hears that as crackling. {advice}")
 
     def _watch_gate(self, engine) -> None:
-        """Every start: does the voice get through the noise gate?"""
+        """Every start: does the voice get through the noise gate, and does the room not?"""
         if engine._stream_opened_at != self._gate_start:
             self._gate_start = engine._stream_opened_at
             self._gate_floor, self._gate_kept, self._gate_through, self._gate_skip = 1.0, 0, 0, 0
+            self._gate_room, self._gate_noisy = 0, 0
             self._gate_timer.start()
 
     @pyqtSlot()
@@ -1218,25 +1223,55 @@ class EngineBridge(QObject):
             self._gate_skip -= 1
             return
         level, voice, is_open = engine.voice_at_the_gate(2.0 * self._gate_floor)
+        room_alone = level <= 2.0 * self._gate_floor
         self._gate_floor = max(min(level, 1.01 * self._gate_floor), 1e-5)  # the noise between the words
+        voice_told, room_told = self._gate_through + self._gate_kept >= GATE_LOOKS, self._gate_room >= ROOM_LOOKS
         if voice and is_open:
             self._gate_through += 1
         elif voice:
             self._gate_kept += 1
-        looks = self._gate_through + self._gate_kept
-        if looks < GATE_LOOKS:
-            return
-        self._gate_timer.stop()
-        mic, threshold = self._label_for("input"), cfg.current_params.gate_threshold_db
-        if self._gate_through >= 0.5 * looks or self._gate_told == (mic, threshold):
+        elif room_alone:
+            self._gate_room += 1
+            self._gate_noisy += is_open
+        if not voice_told and self._gate_through + self._gate_kept >= GATE_LOOKS:
+            voice_told = True
+            self._judge_voice()
+        if not room_told and self._gate_room >= ROOM_LOOKS:
+            room_told = True
+            self._judge_room()
+        if voice_told and room_told:
+            self._gate_timer.stop()
+
+    def _judge_voice(self) -> None:
+        mic, threshold = self._label_for("input"), self.config.current_params.gate_threshold_db
+        through = self._gate_through / (self._gate_through + self._gate_kept)
+        if through >= 0.5 or self._gate_told == (mic, threshold):
             return
         self._gate_told = (mic, threshold)
-        applog.get_logger().warning("The noise gate (%.0f dB) lets only %.0f%% of the voice through", threshold,
-                                    100.0 * self._gate_through / looks)
+        applog.get_logger().warning("The noise gate (%.0f dB) lets only %.0f%% of the voice through", threshold, 100.0 * through)
         self._notify("warning", "Your microphone is very quiet",
                      "If you have been talking, your team heard little of it: the noise gate takes your voice for background "
                      f"noise. Raise the volume of {_short_device_name(mic)} in Windows' Sound settings, or press Fit to my "
                      "voice on the Voice page, which lowers the noise gate.")
+
+    def _judge_room(self) -> None:
+        """A fan, the PC or mains hum louder than the noise gate goes out all the time, through the pitch shifter, and
+        nothing said so: the player does not hear what the team hears. Said once for this microphone and gate."""
+        if self._gate_noisy < 0.9 * self._gate_room or not self._room_not_told():
+            return
+        applog.get_logger().warning("The noise gate (%.0f dB) stays open for the noise of the room",
+                                    self.config.current_params.gate_threshold_db)
+        self._notify("warning", "Your team hears the noise of your room",
+                     f"{_short_device_name(self._label_for('input'))} picks up a steady noise (a fan, the PC, hum) that is "
+                     "louder than the noise gate, so it goes out all the time. Press Fit to my voice on the Voice page and "
+                     "talk for a few seconds: it sets the gate over the noise.")
+
+    def _room_not_told(self) -> bool:
+        """Whether the noise of the room is news with this microphone and this gate; from now on it is not."""
+        now = f"{self._label_for('input')}|{self.config.current_params.gate_threshold_db:.0f}"
+        before = _remembered_value(self._settings.value(NOISE_TOLD_KEY), str)
+        self._settings.setValue(NOISE_TOLD_KEY, now)
+        return now != before
 
     @staticmethod
     def _mic_blocked() -> str:
@@ -1560,6 +1595,8 @@ class EngineBridge(QObject):
             self._remember_voice()
             self.params_changed.emit(self._params_payload())
             told.append("The other built-in voices follow when you pick them. Reset to preset undoes it.")
+        if not clear:
+            self._room_not_told()
         applog.get_logger().info("Fit to my voice: pitch %s, noise gate %.0f dB (was %.0f)%s", pitch, gate, before,
                                  "" if clear else ", noisy")
         self._notify("success" if clear else "warning", "Fitted to your voice", " ".join(told))

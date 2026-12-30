@@ -510,7 +510,7 @@ def test_a_voice_that_stays_under_the_noise_gate_is_told(isolated_home, fake_sd,
         start()
         told = gate_by_hand(b, talking(16.0, -62.0, rng))
         assert len(told) == 1 and "Raise the volume of Microphone (Realtek Audio)" in told[0]
-        assert not b.obj._gate_timer.isActive()  # it was judged: no more looks at this start
+        assert b.obj._gate_through + b.obj._gate_kept >= 40  # it was judged, and is not again at this start
         b.call("toggle_engine")
         start()
         assert len(gate_by_hand(b, talking(16.0, -62.0, rng))) == 1  # they know (same microphone, same gate)
@@ -781,7 +781,60 @@ def test_only_a_voice_that_stays_under_the_noise_gate_is_told(isolated_home, fak
         if kind == "muted":
             b.call("set_flag", str(rng.choice(["mic_muted", "bypass_effects"])), True)
         assert gate_by_hand(b, (sound + 1e-5 * noise).astype(np.float32)) == []
-        assert b.obj._gate_timer.isActive() == (kind != "voice")  # (still waiting to hear the player)
+        assert (b.obj._gate_through + b.obj._gate_kept >= 40) == (kind == "voice")  # (else still waiting to hear one)
+        assert b.obj._gate_timer.isActive()  # (nobody was quiet for long, or nobody talked)
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_room_that_is_louder_than_the_noise_gate_is_told(isolated_home, fake_sd, qapp, gate_by_hand, seed):
+    """A fan at -48 dBFS went out all the time, through the pitch shifter, and only the team knew. Not told for a room
+    under the gate, nor for what is no steady noise."""
+    rng = np.random.default_rng(seed)
+    kind, loud = ("hiss", "fan", "hum")[seed % 3], seed % 4 != 3
+    room = room_noise(kind, 10.8, float(rng.uniform(-46.0, -36.0) if loud else rng.uniform(-75.0, -64.0)), rng)
+    title = "Your team hears the noise of your room"
+    b = Bridge()
+    b.sd = fake_sd
+
+    def start():
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+
+    def told():
+        return [n["text"] for n in b.notes("warning") if n["title"] == title]
+
+    try:
+        b.wait("ready")
+        start()
+        gate_by_hand(b, talking(10.0, -24.0, rng) + room[: 48000 * 10])  # the pauses between the words are not enough
+        assert told() == [] and b.obj._gate_timer.isActive()
+        gate_by_hand(b, room)
+        assert len(told()) == loud
+        assert not b.obj._gate_timer.isActive()  # both judged
+        if loud:
+            assert "Microphone (Realtek Audio) picks up a steady noise" in told()[0] and "Fit to my voice" in told()[0]
+        if seed >= 8:
+            return
+        b.call("toggle_engine")
+        start()
+        gate_by_hand(b, room)
+        assert len(told()) == loud  # they know
+    finally:
+        b.close()
+    b = Bridge()  # the next launch starts the engine by itself
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        assert pump(lambda: b.obj.engine.is_running)
+        gate_by_hand(b, room)
+        assert told() == []
+        b.call("set_param", "gate_threshold_db", -60.0)  # moved, and still under the noise
+        b.call("toggle_engine")
+        start()
+        gate_by_hand(b, room)
+        assert len(told()) == loud
     finally:
         b.close()
 
