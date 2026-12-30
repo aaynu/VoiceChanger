@@ -35,7 +35,7 @@ import time
 import tracemalloc
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Callable, Collection, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import Callable, Collection, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 import ai_host
 import applog
@@ -53,12 +53,53 @@ from scipy import signal
 from scipy.ndimage import maximum_filter1d
 from scipy.signal._signaltools import _sosfilt
 
-try:
-    import sounddevice as sd
-    SOUNDDEVICE_AVAILABLE = True
-except (ImportError, OSError):  # OSError: the module is there but the PortAudio library is not
-    sd = None
-    SOUNDDEVICE_AVAILABLE = False
+sd = None  # the sounddevice module, once PortAudio has started (see load_sound_system)
+SOUNDDEVICE_AVAILABLE = False
+sound_system_error = ""  # why it has not, in words
+
+
+def load_sound_system() -> bool:
+    """Loads sounddevice, which starts PortAudio, unless that has worked before. Importing it raises PortAudio's own
+    error when Windows' audio service does not answer (stopped, disabled by a "tweak", or restarting while a driver is
+    installed). Only a missing library was expected here: V-COMMS ended at launch without a window or a word, and with
+    Start with Windows nobody saw why the game heard nothing. Tried again on Rescan, on Start and while waiting for a
+    device."""
+    global sd, SOUNDDEVICE_AVAILABLE, sound_system_error
+    if SOUNDDEVICE_AVAILABLE:
+        return True
+    try:
+        import sounddevice
+    except ImportError:
+        sound_system_error = "sounddevice library not installed."
+    except Exception as exc:  # OSError: the PortAudio library is missing; PortAudioError: it did not start
+        sound_system_error = f"Windows' sound system does not answer. {describe_audio_error(exc)}"
+    else:
+        sd, SOUNDDEVICE_AVAILABLE, sound_system_error = sounddevice, True, ""
+    return SOUNDDEVICE_AVAILABLE
+
+
+def restart_sound_system() -> bool:
+    """Shuts PortAudio down and starts it again: it only lists the devices it saw when it started. Not while a stream is
+    open. When it does not start (the Windows Audio service restarting, a driver being installed), sound_system_error
+    says why, there are no devices, and the next call tries again."""
+    global sound_system_error
+    if not SOUNDDEVICE_AVAILABLE:
+        return load_sound_system()
+    try:
+        sd._terminate()
+    except Exception:
+        pass  # it was not running: the last restart failed
+    for last in (False, True):
+        try:
+            sd._initialize()
+        except Exception as exc:
+            if last:
+                sound_system_error = f"Windows' sound system does not answer. {describe_audio_error(exc)}"
+        else:
+            sound_system_error = ""
+            break
+    return not sound_system_error
+
 
 def _probe_fft_out() -> bool:
     """NumPy 2.0+ FFTs write into a caller's array (``out=``); 1.26 (still allowed by requirements.txt) cannot."""
@@ -654,18 +695,26 @@ class CubicPeriodLockedPitchShifter:
     )
     XFADE_LEN = 256
     REF_LEN = 256
+    CHANGE_HISTORY = 1024  # how much of the voice change() gives at the new pitch (the formant engine's window)
     MIN_JUMP = 260    # ~185 Hz fundamental period @ 48 kHz
     MAX_JUMP = 1028   # ~46 Hz fundamental period @ 48 kHz
     SPAN = (MAX_JUMP - MIN_JUMP) + REF_LEN  # 1024 samples
-    DELAY_FLOOR = 64.0    # head delay limits (a backstop: see _safe_delay)
+    DELAY_FLOOR = 8.0     # head delay limits (a backstop: see _safe_delay)
     DELAY_CEIL = 4096.0
     # Where the heads run. Pitch down, the delay grows to about UPPER_BOUND, then a splice jumps it back by a few pitch
-    # periods; pitch up, it shrinks to about LOWER_BOUND and jumps forward. The shifted voice is as late as the delay:
+    # periods; pitch up, it shrinks to its lower bound and jumps forward. The shifted voice is as late as the delay:
     # with 1700 / 500 it ran 28 ms behind at -4.2 semitones (the delay never came below ~670) and 19-20 ms at +5.5 / +8.
-    # 1300 / 330 take ~8.5 and ~3.4 ms off that with the same splices (same jumps, same rate, the same in-phase match on
+    # 1300 / 330 took ~8.5 and ~3.4 ms off that with the same splices (same jumps, same rate, the same in-phase match on
     # speech), now that a splice can only pick a jump that lands inside [SPLICE_MIN, SPLICE_MAX].
     UPPER_BOUND = 1300.0
-    LOWER_BOUND = 330.0
+    # That is for the lowest voices, whose period (up to 750 samples) has to fit into the jump. For the others the delay only
+    # has to hold the shortest of their last jumps, one pitch period or a few, twice: 1000 is enough from ~100 Hz up, 5 ms
+    # less.
+    UPPER_LEAST = 1000.0
+    # Pitch up, the bound is as low as the head allows. It moves on by |rate| * n between two looks at it and must still be
+    # behind the voice when the crossfade ends, and the REF_LEN samples it is about to read, which the search compares
+    # with, must have been recorded. A fixed 330 left 1.5 to 4 ms unused with every preset.
+    LOWER_JITTER = 100.0  # and up to this much more, never the same: splices at a steady rate would be heard as a buzz
     SPLICE_MIN = 160.0
     SPLICE_MAX = 2200.0
     # An attack (the burst of a p, t or k): a stretch of ATTACK_CELL samples whose second difference has ATTACK_RATIO
@@ -685,7 +734,9 @@ class CubicPeriodLockedPitchShifter:
         self.delay_b: float = 1024.0
         self.xfade_pos: int = self.XFADE_LEN
         self.upper_bound: float = self.UPPER_BOUND + 20.0
-        self.lower_bound: float = self.LOWER_BOUND - 20.0
+        self._jump_least: float = 0.5 * self.UPPER_BOUND  # pitch down: the shortest of the last jumps in the voice
+        self.lower_bound: float = 330.0            # set for every piece (see LOWER_JITTER)
+        self._lower_extra: float = 0.5 * self.LOWER_JITTER
         self._jitter_state: int = 0x5DEECE66D
         self._written: int = 0             # samples recorded in all, the clock the attacks are noted by
         self._attacks: List[int] = [-self.CAPACITY] * 8  # where the last ones started (a ring)
@@ -726,8 +777,11 @@ class CubicPeriodLockedPitchShifter:
         self._engaged = False          # the last piece was shifted
         self._last_semitones = 0.0     # what it was shifted by (the fade-out keeps it)
         self._steps1 = np.arange(1, self.MAX_PIECE + 1, dtype=np.float32)
-        self._direct = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._engage_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        # the first piece at another pitch, for what follows the shifter (see change())
+        self._left = np.zeros(self.MAX_PIECE, dtype=np.float32)
+        self._left_n = 0               # its length: 0 while the pitch stays
+        self._arrived = np.zeros(self.CHANGE_HISTORY, dtype=np.float32)
 
     def _next_bound_jitter(self) -> float:
         self._jitter_state = (self._jitter_state * 1664525 + 1013904223) & 0xFFFFFFFF
@@ -916,17 +970,25 @@ class CubicPeriodLockedPitchShifter:
 
     def process_into(self, x: np.ndarray, semitones: float) -> None:
         n = len(x)
+        self._left_n = 0
         if n <= self.MAX_PIECE:
             self._process_piece(x, semitones)
             return
         for start in range(0, n, self.MAX_PIECE):
             self._process_piece(x[start : start + self.MAX_PIECE], semitones)
 
+    def change(self) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """None while the pitch stays. When it changed with the block just processed: the block's first piece as it would
+        have been at the pitch being left, and the last CHANGE_HISTORY samples up to that piece's end as if the new pitch
+        had been on all along. The formant engine is fitted to the pitch, so it needs both to go from one to the other."""
+        return (self._left[: self._left_n], self._arrived) if self._left_n else None
+
     def record(self, x: np.ndarray) -> None:
         """Keeps the delay line current without touching ``x`` (while the AI voice, not the shifter, uses the input).
         Disengaged, so the preset path coming back fades the shift in."""
         self._write(x)
         self._engaged = False
+        self._left_n = 0
 
     def _process_piece(self, x: np.ndarray, semitones: float) -> None:
         n = len(x)
@@ -934,30 +996,55 @@ class CubicPeriodLockedPitchShifter:
         self._write(x)
 
         active = abs(semitones) >= 0.05
-        if active == self._engaged:
-            if active:
-                self._shift_piece(x, w, semitones)
-                self._last_semitones = semitones
+        if not active and not self._engaged:
             return
-        # Engaging or disengaging (to or from a pitch-0 preset such as Radio): the shifted voice is delayed by ~20 ms,
-        # so cutting between it and the direct voice at a block edge jumped to another point of the waveform, 13x the
-        # voice's largest sample-to-sample move. Crossfade the two across this piece instead.
-        direct = self._direct[:n]
-        np.copyto(direct, x)
-        self._shift_piece(x, w, semitones if active else self._last_semitones)
-        ramp = self._engage_ramp[:n]  # the shifted voice's weight: 1/n .. 1 coming in, 1 - 1/n .. 0 going out
-        np.multiply(self._steps1[:n], 1.0 / n, out=ramp)
-        if not active:
-            np.subtract(1.0, ramp, out=ramp)
-        np.subtract(x, direct, out=x)
-        np.multiply(x, ramp, out=x)
-        np.add(x, direct, out=x)
+        if active and self._engaged and semitones == self._last_semitones:
+            self._shift_piece(x, w, semitones)
+            return
+
+        # another pitch than the last piece's: that one runs on for this piece, next to the new one (see change())
+        left, arrived = self._left[:n], self._arrived
+        self._left_n = n
+        if self._engaged:
+            delay_a, delay_b, xfade_pos = self.delay_a, self.delay_b, self.xfade_pos
+            self._shift_piece(left, w, self._last_semitones, splice=False)
+            self.delay_a, self.delay_b, self.xfade_pos = delay_a, delay_b, xfade_pos  # the new one starts there too
+        else:
+            np.copyto(left, x)
+        before = self.CHANGE_HISTORY - n
+        if active:
+            self._read_back(w, semitones, arrived[:before])
+            self._shift_piece(x, w, semitones)
+        else:
+            self._read_slice(w - before, before, arrived)
+        np.copyto(arrived[before:], x)
+        if active != self._engaged:
+            # Engaging or disengaging (to or from a pitch-0 preset such as Radio): the shifted voice is delayed by
+            # ~20 ms, so cutting between it and the direct voice at a block edge jumped to another point of the waveform,
+            # 13x the voice's largest sample-to-sample move. Crossfade the two across this piece instead.
+            ramp = self._engage_ramp[:n]  # the new voice's weight, 1/n .. 1
+            np.multiply(self._steps1[:n], 1.0 / n, out=ramp)
+            np.subtract(x, left, out=x)
+            np.multiply(x, ramp, out=x)
+            np.add(x, left, out=x)
         self._engaged = active
         if active:
             self._last_semitones = semitones
 
-    def _shift_piece(self, x: np.ndarray, w: int, semitones: float) -> None:
-        """Writes the shifted voice for the piece just recorded at ``w`` into ``x``."""
+    def _read_back(self, w: int, semitones: float, out: np.ndarray) -> None:
+        """The voice just before the piece recorded at ``w``, as a head running at this shift all along would have read it
+        to be where the heads are now. No splice in it, and no allocation."""
+        m = len(out)
+        rate = 1.0 - 2.0 ** (semitones / 12.0)
+        delay = self.delay_b if self.XFADE_LEN > self.xfade_pos > self.XFADE_LEN // 2 else self.delay_a
+        for start in range(0, m, self.MAX_PIECE):
+            part = out[start : min(start + self.MAX_PIECE, m)]
+            n = len(part)
+            self._interp_cubic_head(w + start - m, n, delay + rate * (start - m), rate, self._da[:n], self._ra[:n], part)
+
+    def _shift_piece(self, x: np.ndarray, w: int, semitones: float, splice: bool = True) -> None:
+        """Writes the shifted voice for the piece just recorded at ``w`` into ``x``. ``splice`` False: no new splice is
+        started (one piece can always do without: the bounds leave room for more than that)."""
         n = len(x)
         # The shift is the slider's, exactly. The voice coming in is a human one: its intonation, stress and aperiodic
         # micro-variation are carried through by the shift, which only scales them. Two additions on top used to make
@@ -968,13 +1055,15 @@ class CubicPeriodLockedPitchShifter:
         pitch_ratio = 2.0 ** (semitones / 12.0)
         rate = 1.0 - pitch_ratio
 
-        if self.xfade_pos >= self.XFADE_LEN:
+        if splice and self.xfade_pos >= self.XFADE_LEN:
             # Splice on where head A will be once a crossfade started now has finished, not where it is now: it moves
             # by rate * n per piece (150 samples at +8 semitones), so testing the current delay let it run past the
             # bound and into the hard delay limits, which clamped it, a jump of up to ~20 samples (a phase break heard
             # as a crackle) on most splices of the higher presets.
             ahead = self.delay_a + rate * float(n + self.XFADE_LEN)
             head = float(self._written - n) - self.delay_a  # the position head A reads next
+            self.lower_bound = self._lower_extra + max(
+                self.DELAY_FLOOR + 8.0 - rate * n, self.REF_LEN - n + rate * self.XFADE_LEN)
             if rate > 0.0 and ahead > self.upper_bound and not (
                 # The jump would go over the burst of a consonant, which then was not heard at all (one in seven at -4
                 # semitones, one in five at -7: "back" became "ba"): put it off until head A has played the burst
@@ -983,11 +1072,14 @@ class CubicPeriodLockedPitchShifter:
             ):
                 self.delay_b = self._find_period_locked_delay(w, search_dir=-1)
                 self.xfade_pos = 0
-                self.upper_bound = self.UPPER_BOUND + self._next_bound_jitter()
+                if self._splice_corr > 0.7:  # (in the voice; between words a jump says nothing about its pitch)
+                    self._jump_least = min(self.delay_a - self.delay_b, 1.1 * self._jump_least)
+                self.upper_bound = self._next_bound_jitter() + min(
+                    max(2.05 * self._jump_least + 60.0, self.UPPER_LEAST), self.UPPER_BOUND)
             elif rate < 0.0 and (ahead < self.lower_bound or self._burst_needs_delay(head, rate, ahead)):
                 self.delay_b = self._find_period_locked_delay(w, search_dir=1)
                 self.xfade_pos = 0
-                self.lower_bound = self.LOWER_BOUND + 0.5 * self._next_bound_jitter()
+                self._lower_extra = self.LOWER_JITTER * (0.5 + self._next_bound_jitter() / 280.0)
 
         va = self._va[:n]
         next_da = self._interp_cubic_head(w, n, self.delay_a, rate, self._da[:n], self._ra[:n], va)
@@ -1044,8 +1136,8 @@ class CubicPeriodLockedPitchShifter:
             self.delay_a = self._safe_delay(next_da)
 
     def _safe_delay(self, d: float) -> float:
-        # Only a backstop (normal splicing keeps the heads between ~170 and ~2000 samples at any pitch): a head must
-        # stay behind the write position, and inside the delay line
+        # Only a backstop (normal splicing keeps the heads well inside it at any pitch): a head must stay behind the write
+        # position, and inside the delay line
         return min(max(d, self.DELAY_FLOOR), self.DELAY_CEIL)
 
 
@@ -1142,8 +1234,10 @@ class PsychoacousticFormantAndGlottalEngine:
         self._pair_spec = np.zeros((2, self.BINS), dtype=np.complex64)
         self._h_min = self._pair[1, : self.FIR_TAPS]  # the filter's taps, made in place
         self._h_spec_now = np.ones(self.BINS, dtype=np.complex64)  # the filter the last piece ended on (ones: none)
-        self._conv_prod = np.zeros((2, self.BINS), dtype=np.complex64)  # (old filter, new - old) x the frame
+        self._conv_prod = np.zeros((2, self.BINS), dtype=np.complex64)  # through the old filter, and new - old
         self._conv = np.zeros((2, self.N_FFT), dtype=np.float32)
+        self._left_frame = np.zeros(self.N_FFT, dtype=np.float32)  # the frame of the voice at the pitch being left
+        self._left_spec = np.zeros(self.BINS, dtype=np.complex64)
         self._fir_ramp = np.zeros(self.MAX_PIECE, dtype=np.float32)
         self._fir_ramp_n = 0  # the piece length _fir_ramp was made for
 
@@ -1186,13 +1280,23 @@ class PsychoacousticFormantAndGlottalEngine:
         """Each bin <- the largest within ``radius`` bins (fewer at the edges): one C call instead of 2 x radius."""
         return maximum_filter1d(log_mag, 2 * radius + 1, output=self._peak_scratch, mode="nearest")
 
-    def process_into(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float) -> None:
+    def process_into(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float,
+                     change: Optional[Tuple[np.ndarray, np.ndarray]] = None) -> None:
+        """In place. ``change``: what the pitch shifter's change() gave for this block.
+
+        At a new pitch the filter fitted to the last one used to fade out over the new voice's first 5 ms. A voice shifted
+        down by an octave has next to nothing above 2-4 kHz, so its filter lifts what is there by up to 26 dB: on a voice
+        that does have it that was a burst 15 dB louder than the voice, a loud crack for the whole team at a switch from
+        a deep preset to a higher one (8 dB from -4 to +4.5 semitones). The new filter in turn was made from the old
+        voice in the window, up to 10 dB too loud for the next 20 ms. Now each voice goes through its own filter, the
+        new one's window holds the voice at the new pitch, and the two results are crossfaded."""
         n = len(x)
         if n <= self.MAX_PIECE:
-            self._process_piece(x, pitch_semitones, formant_semitones)
+            self._process_piece(x, pitch_semitones, formant_semitones, change)
             return
         for start in range(0, n, self.MAX_PIECE):
-            self._process_piece(x[start : start + self.MAX_PIECE], pitch_semitones, formant_semitones)
+            self._process_piece(x[start : start + self.MAX_PIECE], pitch_semitones, formant_semitones, change)
+            change = None
 
     def record(self, x: np.ndarray) -> None:
         """Keeps the analysis window current without touching ``x`` (while the AI voice uses the input). The preset
@@ -1207,14 +1311,21 @@ class PsychoacousticFormantAndGlottalEngine:
         self._chest_gain_applied = 0.0
         self.chest_zi.fill(0.0)
 
-    def _process_piece(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float) -> None:
-        frame = self.mirror.push_and_get_view(x)
-        a_frame = self.analysis.push_and_get_view(x)
+    def _process_piece(self, x: np.ndarray, pitch_semitones: float, formant_semitones: float,
+                       change: Optional[Tuple[np.ndarray, np.ndarray]]) -> None:
+        moved = change is not None
+        voice = x
+        if moved:
+            left, voice = change
+            np.copyto(self._left_frame, self.mirror.push_and_get_view(left))
+            np.copyto(x, voice[-len(x) :])
+        frame = self.mirror.push_and_get_view(voice)
+        a_frame = self.analysis.push_and_get_view(voice)
         if abs(pitch_semitones) < 0.05 and abs(formant_semitones) < 0.05:
-            if self._tract_on:
+            if self._tract_on or moved:
                 # switched off (both sliders at 0): one more piece fades the filter and the chest resonance out,
                 # instead of cutting to the plain voice mid-waveform; the next setting grows from a flat envelope
-                self._filter_piece(x, frame, False)
+                self._filter_piece(x, frame, False, moved)
                 self._apply_chest(x, 0.0)
                 self._tract_on = False
                 self._held = False
@@ -1224,7 +1335,7 @@ class PsychoacousticFormantAndGlottalEngine:
 
         n = len(x)
         np.multiply(a_frame, self.win, out=self._windowed)
-        retarget = pitch_semitones != self._last_pitch or formant_semitones != self._last_formant
+        retarget = moved or pitch_semitones != self._last_pitch or formant_semitones != self._last_formant
         if self._tract_on and not retarget and float(np.dot(x, x)) < self.QUIET_MS * n:
             # No voice in this piece (a pause, the gate closed): the envelope of the window's fading tail, then of
             # silence or the room's hiss, is not the speaker's, and following it walked the correction back to flat
@@ -1321,15 +1432,16 @@ class PsychoacousticFormantAndGlottalEngine:
         h_raw = _irfft_into(H_min, self._h_full)[: self.FIR_TAPS]
         np.multiply(h_raw, self.win_tap, out=self._h_min)
 
-        self._filter_piece(x, frame, True)
+        self._filter_piece(x, frame, True, moved)
         self._tract_on = True
         self._apply_chest(x, pitch_semitones)
 
-    def _filter_piece(self, x: np.ndarray, frame: np.ndarray, filtered: bool) -> None:
+    def _filter_piece(self, x: np.ndarray, frame: np.ndarray, filtered: bool, moved: bool = False) -> None:
         """x <- this piece through the vocal-tract filter, crossfading from the filter the last piece ended on to the
         taps in ``_h_min`` (``filtered`` False: to no filter, the plain voice). The filter changes every piece as it
         follows the voice, and running each new one on the state the previous one left was a transient at every piece
-        edge (worst at a preset switch). Two batched 512-point FFT calls into preallocated buffers, no allocation."""
+        edge (worst at a preset switch). Two batched 512-point FFT calls into preallocated buffers, no allocation.
+        ``moved``: the pitch changed, and the old filter gets the voice at the old pitch, in ``_left_frame``."""
         n = len(x)
         tail = self.N_FFT - n  # the piece's outputs in the circular convolution (no wrap: tail >= FIR_TAPS - 1)
         spec = self._pair_spec
@@ -1342,9 +1454,9 @@ class PsychoacousticFormantAndGlottalEngine:
             new.fill(1.0)
         old = self._h_spec_now
         prod = self._conv_prod
-        np.multiply(seg, old, out=prod[0])
-        np.subtract(new, old, out=old)  # (old now holds new - old)
-        np.multiply(seg, old, out=prod[1])
+        np.multiply(_rfft_into(self._left_frame, self._left_spec) if moved else seg, old, out=prod[0])
+        np.multiply(seg, new, out=prod[1])
+        np.subtract(prod[1], prod[0], out=prod[1])
         conv = _irfft_into(prod, self._conv)
         y_old, y_diff = conv[0, tail:], conv[1, tail:]
         ramp = self._fir_ramp[:n]
@@ -2931,6 +3043,24 @@ def biquad_peaking_eq(f0: float, q: float, gain_db: float, sr: int = 48000) -> n
     return signal.tf2sos(b, a)[0].astype(np.float32)
 
 
+# The spectrum of speech over a long time, in dB per third of an octave (Byrne et al. 1994, men and women in 12 languages)
+_SPEECH_HZ = 1000.0 * 10.0 ** (np.arange(-12, 13) / 10.0)  # 63 Hz ... 16 kHz
+_SPEECH_DB = np.array([
+    38.6, 43.5, 54.4, 57.7, 56.8, 60.2, 60.3, 59.0, 62.1, 62.1, 60.5, 56.8, 53.7, 53.0, 52.0, 48.7, 48.1, 46.8, 45.6, 44.5,
+    44.3, 43.7, 43.4, 41.3, 40.7,
+])
+
+
+def speech_left_by(hpf_hz: float, lpf_hz: float) -> float:
+    """How much of speech's level is left between these cutoffs (1.0: all of it), for the noise gate, which looks at the
+    voice after the preset's band filter. Radio's band (420 to 2900 Hz) takes 4 dB of it away (up to 9, by the voice), so
+    the same threshold was that much stricter there: on a microphone at -46 dBFS, whose words the other presets let through
+    whole, Radio cut 17 to 50% of the speech away. A room's noise loses about as much to the filter. Never below -12 dB."""
+    power = 10.0 ** (_SPEECH_DB / 10.0)
+    kept = power / (1.0 + (hpf_hz / _SPEECH_HZ) ** 4) / (1.0 + (_SPEECH_HZ / lpf_hz) ** 4)  # both of 2nd order
+    return min(1.0, max(math.sqrt(float(kept.sum() / power.sum())), 0.25))
+
+
 class RealTimeDSPChain:
     """
     Lock-Free Real-Time Audio Pipeline.
@@ -2970,6 +3100,9 @@ class RealTimeDSPChain:
         self.gate_env: float = 0.0
         self._gate_open = False
         self._gate_hold_s = 0.0  # time left before an open gate may close
+        self.level_at_gate = 0.0  # what it was judged by: the last block's rms, after the band filter
+        self.boost = 1.0  # a quiet microphone's voice is turned up by this right after the gate, which hears it as it is
+        self._gate_gain = 0.0  # gate and boost at the end of the last block
         self._gate_attack_len = max(1, int(0.001 * sample_rate))  # samples the gain takes to rise when it opens
         self.slow_rms: float = 0.01
         self._applied_out_gain: float = 1.0    # output gain the last block ended on
@@ -3103,7 +3236,9 @@ class RealTimeDSPChain:
             pin,
         )
 
-        thresh_lin = float(10.0 ** (params.gate_threshold_db / 20.0))
+        # (cut to a narrow band the voice is quieter, and has to reach that much less to be the same voice)
+        thresh_lin = float(10.0 ** (params.gate_threshold_db / 20.0)) * speech_left_by(
+            hpf_norm * nyq, lpf_norm * nyq)
         drive_gain = float(10.0 ** (params.drive_db / 20.0))
         dg_c = min(max(drive_gain, 1.0), 3.0)
         pade_at_drive = dg_c * (27.0 + dg_c * dg_c) / (27.0 + 9.0 * dg_c * dg_c)
@@ -3313,7 +3448,7 @@ class RealTimeDSPChain:
         x = x_2d[0]
 
         # 2. Noise gate with hysteresis and a 30 ms hold (see GATE_HYSTERESIS); the exponential release keeps word tails
-        block_rms = math.sqrt(float(np.dot(x, x)) / n + 1e-12)
+        self.level_at_gate = block_rms = math.sqrt(float(np.dot(x, x)) / n + 1e-12)
         if block_rms >= snap.thresh_lin:
             self._gate_open = True
             self._gate_hold_s = self.GATE_HOLD_S
@@ -3333,21 +3468,24 @@ class RealTimeDSPChain:
             alpha = 1.0 - 0.35 ** blocks_elapsed
         else:
             alpha = 1.0 - 0.92 ** blocks_elapsed
-        prev_gate = self.gate_env
+        prev_gate, boost = self.gate_env, self.boost
         self.gate_env = alpha * target_gate + (1.0 - alpha) * prev_gate
-        if abs(self.gate_env - prev_gate) < 1e-6:
-            np.multiply(x, self.gate_env, out=x)
+        prev_gain, gain = self._gate_gain, self.gate_env * boost
+        self._gate_gain = gain
+        block_rms *= boost  # (what follows compares it with the turned-up voice)
+        if abs(gain - prev_gain) < 1e-6:
+            np.multiply(x, gain, out=x)
         else:
             # Ramp from the last block's gain to the new one instead of stepping at the block edge (a step, up to 0.65
             # when the gate opens, is an audible click on every word onset and tail). Opening, the ramp takes 1 ms and
             # the block carries on at the new gain: ramped across the whole block, the first 5 ms of every word after
             # a pause went out at a third of its level on average, and a word-initial "p", "t" or "k" burst lives there.
             # Closing, it ramps across the block.
-            m = min(n, self._gate_attack_len) if self.gate_env > prev_gate else n
+            m = min(n, self._gate_attack_len) if self.gate_env > prev_gate + 1e-6 else n
             ramp = scratch_a[:m]
-            np.multiply(self._ramp_steps[:m], (self.gate_env - prev_gate) / m, out=ramp)
-            np.add(ramp, prev_gate, out=ramp)
-            scratch_a[m:].fill(self.gate_env)
+            np.multiply(self._ramp_steps[:m], (gain - prev_gain) / m, out=ramp)
+            np.add(ramp, prev_gain, out=ramp)
+            scratch_a[m:].fill(gain)
             np.multiply(x, scratch_a, out=x)
         np.add(x, self._hush[:n], out=x)  # (again: a shut gate leaves nothing of the one above)
 
@@ -3443,7 +3581,8 @@ class RealTimeDSPChain:
             self.human_shifter.process_into(x, p.pitch_semitones)
 
             # 4b. Minimum-Phase Cepstral Formant, Piriform Anchor & Glottal OQ Engine
-            self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones)  # same: keeps its window current
+            # (also called at 0: keeps its window current)
+            self.formant_engine.process_into(x, p.pitch_semitones, p.formant_semitones, self.human_shifter.change())
 
             # Restore crisp natural sibilants and plosive attacks. Only the band above 4.2 kHz is restored, for onsets
             # too: the onset guard used to crossfade up to 40% of the whole unshifted input in at every syllable start
@@ -3599,6 +3738,11 @@ class RealTimeDSPChain:
 # 4. WASAPI DUAL-STREAM AUDIO ENGINE MANAGER
 # ============================================================================
 
+# (for AudioEngineManager.voice_at_the_gate: its window, and how much of itself that overlaps at each lag)
+_VOICE_WINDOW = np.hanning(3072)
+_VOICE_WINDOW_REPEATS = np.maximum(np.fft.irfft(np.abs(np.fft.rfft(_VOICE_WINDOW, 6144)) ** 2), 1e-3)
+
+
 class AudioEngineManager:
     """
     Owns the two WASAPI streams (mic -> DSP -> cable, plus the optional "Hear Myself" monitor).
@@ -3627,6 +3771,7 @@ class AudioEngineManager:
         self.last_error = ""
         self.failed_device = ""  # the device last_error is about, when only one of them did not open
         self.dsp = RealTimeDSPChain(config.sample_rate)
+        self._boost = 1.0  # see set_boost
         self.apply_quick_ai()
         self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=self.MONITOR_MAX_LAG)
         self._stream_block_size: int = int(config.block_size)  # the block size the running streams were opened with
@@ -3647,9 +3792,12 @@ class AudioEngineManager:
         self.stalls: int = 0
         self.callback_errors: int = 0         # blocks the DSP chain raised on (sent as silence instead of ending the stream)
         self.last_callback_error: str = ""    # the first of them since the engine started
+        self._bad_run: int = 0                # blocks in a row the effects gave nothing usable for (0 once one is good)
         self._last_cb_t0: float = 0.0
         self._stream_opened_at: float = 0.0  # time.perf_counter() when the running streams were opened
         self._monitor_opened_at: float = 0.0
+        self.monitor_error: str = ""  # why the headphones of Hear Myself did not open the last time
+        self._mic_heard: bool = False  # the microphone has sent anything but silence since the streams were opened
         self._last_mon_t0: float = 0.0  # when the Hear Myself callback last ran (0: not since the stream opened)
         self.stall_threshold_s: float = 0.040   # re-derived from the stream's own output buffer when it starts
         # totals since the engine was last started (for problem reports); three plain numbers, written by the callback
@@ -3660,6 +3808,7 @@ class AudioEngineManager:
         self._current_out_idx: Optional[int] = None
         self._scratch_mono = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
         self._mute_gain: float = 1.0  # 1 = live, 0 = muted; a change is faded over one block
+        self._closing: bool = False  # the engine is about to stop: the callback fades out as for a mute
         self._bypass_applied: bool = False  # the bypass state the last block was sent in (a change is crossfaded)
         self._fade_steps = np.arange(1, MAX_BLOCK_SIZE + 1, dtype=np.float32)
         self._fade_gain = np.zeros(MAX_BLOCK_SIZE, dtype=np.float32)
@@ -3700,7 +3849,7 @@ class AudioEngineManager:
         return {
             # the AI voice's own buffering, when it is the voice going out (it adds ~0.25 s or more to the round trip)
             "ai_delay_ms": streamer.delay_ms() if streamer is not None and self.config.enable_onnx else 0.0,
-            # a pitched preset's own delay (15-20 ms on average: as much again as the buffers, which the readout left out)
+            # a pitched preset's own delay (10-16 ms on average: as much again as the buffers, which the readout left out)
             "fx_delay_ms": self._pitch_shift_delay_ms(),
             "in_db": self.latest_in_db,
             "out_db": self.latest_out_db,
@@ -3730,6 +3879,68 @@ class AudioEngineManager:
         since = last_call or opened_at + self.FIRST_CALLBACK_GRACE_S
         return max(0.0, time.perf_counter() - since)
 
+    # A mean square (+12 dBFS) no microphone reaches: a driver's garbage. Sent into the effects as it is, one block of samples
+    # at 1e15 came out as full-scale noise for as long as the filters and the reverb took to forget it
+    MIC_GARBAGE = 16.0
+
+    def effects_silent_for_s(self) -> float:
+        """How long the effects have failed on every single block (0 while they work, or the engine is stopped)."""
+        return self._bad_run * self._stream_block_size / self._stream_rate if self.is_running else 0.0
+
+    def renew_effects(self) -> None:
+        """Fresh effects for the running streams, in place of ones that fail block after block: whatever broke them (an
+        invalid number caught in a filter's memory feeds itself for good) goes with them. The AI voice's model is taken
+        over. A single attribute store hands them to the callback, whose first good block fades in."""
+        old, new = self.dsp, RealTimeDSPChain(self._stream_rate)
+        new.update_parameters(self.config.current_params)
+        new.boost = self._boost
+        new.onnx_streamer, new._next_streamer = old.onnx_streamer, old._next_streamer
+        self._bad_run = 0
+        self.dsp = new
+
+    def set_boost(self, db: float) -> None:
+        """Turns the voice up by this, for a microphone that is too quiet: now, and at every start."""
+        self._boost = self.dsp.boost = 10.0 ** (db / 20.0)
+
+    MIC_SILENCE = 3e-10  # mean square, -95 dBFS: below the noise of any open microphone, above a muted one's last bit
+
+    def mic_silent_for_s(self) -> float:
+        """Seconds since the start, while the microphone has sent nothing but silence (0 once it has sent anything)."""
+        if self._mic_heard or not self.has_called_back:
+            return 0.0
+        return max(0.0, time.perf_counter() - self._stream_opened_at)
+
+    def voice_at_the_gate(self, above: float) -> Tuple[float, float, bool]:
+        """What the microphone has just picked up (the last 64 ms): its level, the pitch of the voice in Hz (0 when there is
+        none louder than ``above``), and whether the noise gate is open. A voice repeats at its pitch (70 to 400 Hz); breath,
+        keys and hiss do not. For the bridge, now and then: it reads the band filter's history, which the callback keeps
+        anyway."""
+        dsp = self.dsp
+        pos, history = dsp._band_hist_pos, dsp._band_hist
+        x = np.concatenate((history[pos:], history[:pos]))[-len(_VOICE_WINDOW) :]
+        x = (x - x.mean()) * _VOICE_WINDOW
+        level, is_open = math.sqrt(float(np.dot(x, x) / np.dot(_VOICE_WINDOW, _VOICE_WINDOW))), dsp._gate_open
+        if not level > above:
+            return level, 0.0, is_open
+        power = np.abs(np.fft.rfft(x, 6144)) ** 2
+        hz = self._stream_rate / 6144.0
+        power[: int(80.0 / hz)] = 0.0  # (rumble and mains hum, and what lies over the voice's first harmonics)
+        power[int(1000.0 / hz) :] = 0.0
+        repeats = np.fft.irfft(power) / _VOICE_WINDOW_REPEATS
+        first = int(self._stream_rate / 400.0)
+        lags = repeats[first : int(self._stream_rate / 70.0)]
+        best = float(lags.max())
+        if not best > 0.6 * repeats[0] > 0.0:
+            return level, 0.0, is_open
+        # (it repeats after two and three periods as well: the first peak that is about as high)
+        peaks = np.flatnonzero((lags[1:-1] >= lags[:-2]) & (lags[1:-1] > lags[2:]) & (lags[1:-1] > 0.9 * best))
+        return level, self._stream_rate / (first + (int(peaks[0]) + 1 if len(peaks) else int(lags.argmax()))), is_open
+
+    def mic_is_cut_off(self) -> bool:
+        """The microphone reached full scale and stayed there, in the last 85 ms: the top of the voice is gone. (A shout
+        that just touches it is one or two samples.) For the bridge, now and then, like voice_at_the_gate."""
+        return int(np.count_nonzero(np.abs(self.dsp._band_hist) >= 0.985)) >= 20
+
     @property
     def has_called_back(self) -> bool:
         """Sound has gone through the running streams at least once."""
@@ -3750,7 +3961,7 @@ class AudioEngineManager:
 
     @staticmethod
     def list_audio_devices() -> Tuple[List[Tuple[int, str]], List[Tuple[int, str]]]:
-        if not SOUNDDEVICE_AVAILABLE:
+        if not SOUNDDEVICE_AVAILABLE or sound_system_error:
             return [], []
         devices = sd.query_devices()
         hostapis = sd.query_hostapis()
@@ -3814,6 +4025,11 @@ class AudioEngineManager:
         if self.callback_errors == 1:
             self.last_callback_error = reason
 
+    def _effects_failed(self) -> None:
+        """The voice goes on as silence: the next good block fades in (it used to start in the middle of a wave, a click)."""
+        self._bad_run += 1
+        self._mute_gain = 0.0
+
     @staticmethod
     def _mic_layout_for(ch0: np.ndarray, ch1: np.ndarray, prev: int) -> int:
         """How the two channels of a mic make one voice: 0 their average (a stereo mic: both hear the player), 1 their sum
@@ -3874,17 +4090,19 @@ class AudioEngineManager:
             mono_in = indata
         # meters through math on plain floats: no NumPy scalar objects (or their ufunc dispatch) per block
         in_energy = float(np.dot(mono_in, mono_in))
-        if not math.isfinite(in_energy):
+        if not in_energy <= self.MIC_GARBAGE * frames:  # (NaN is not, either)
             # A driver glitch (some audio "enhancements", a device being handed over) can deliver NaN or inf. One such
             # block poisoned every filter state, delay line and the reverb for good: the voice was gone (or noise) until
             # the engine was restarted. The block is taken as silence instead and counted with the other bad blocks.
-            self._count_bad_block("the microphone sent invalid samples (NaN or inf)")
+            self._count_bad_block("the microphone sent invalid samples (NaN, inf or far too large)")
             mono_in = self._silence[:frames]
             in_energy = 0.0
+        if in_energy > self.MIC_SILENCE * frames:
+            self._mic_heard = True
         in_rms = math.sqrt(in_energy / max(frames, 1) + 1e-12)
         self.latest_in_db = max(-80.0, 20.0 * math.log10(in_rms))
 
-        muted = self.config.mic_muted
+        muted = self.config.mic_muted or self._closing
         if muted and self._mute_gain == 0.0:  # fully muted (the fade-out already ran)
             outdata.fill(0.0)
             self.latest_out_db = -80.0
@@ -3895,7 +4113,9 @@ class AudioEngineManager:
                 # voice is left alone: it drops whatever was queued before a pause by itself.)
                 try:
                     self.dsp.process_block(self._silence[:frames], use_onnx=False)
+                    self._bad_run = 0
                 except Exception as exc:
+                    self._bad_run += 1
                     self.callback_errors += 1
                     if self.callback_errors == 1:
                         self.last_callback_error = f"{type(exc).__name__}: {exc}"
@@ -3936,6 +4156,7 @@ class AudioEngineManager:
             if self.callback_errors == 1:
                 self.last_callback_error = f"{type(exc).__name__}: {exc}"
             if not bypassed:
+                self._effects_failed()
                 # sounddevice aborts the stream on any exception that leaves the callback: the voice would be gone
                 # until a restart. Send silence for this block (never the raw mic), count it, and keep streaming.
                 outdata.fill(0.0)
@@ -3959,8 +4180,11 @@ class AudioEngineManager:
         if not math.isfinite(out_energy):
             # never pass NaN or inf on to the game or the headphones (a full-scale burst there, or a muted app)
             self._count_bad_block("the effects produced invalid samples (NaN or inf)")
+            self._effects_failed()
             processed = self._silence[:frames]
             out_energy = 0.0
+        else:
+            self._bad_run = 0
         out_rms = math.sqrt(out_energy / max(frames, 1) + 1e-12)
         self.latest_out_db = max(-80.0, 20.0 * math.log10(out_rms))
 
@@ -4032,8 +4256,8 @@ class AudioEngineManager:
         self.last_error = ""
         self.failed_device = ""
         if not SOUNDDEVICE_AVAILABLE:
-            self.last_error = "sounddevice library not installed."
-            self._set_status("ERROR: sounddevice library not installed.")
+            self.last_error = sound_system_error or "sounddevice library not installed."
+            self._set_status(f"ERROR: {self.last_error}")
             return False
 
         # The AI voice's model, when the one loaded is the one the AI voice uses, is kept for the new streams: loading it
@@ -4047,6 +4271,7 @@ class AudioEngineManager:
         try:
             self.dsp = RealTimeDSPChain(self.config.sample_rate)
             self.dsp.update_parameters(self.config.current_params)
+            self.dsp.boost = self._boost
             self.apply_quick_ai()
             # The AI model (and HuBERT, ~360 MB) is only loaded when the AI voice is on; switching it on later loads it
             # then (EngineBridge.set_flag). Loading it on every start costs seconds and memory for a voice not in use.
@@ -4076,11 +4301,14 @@ class AudioEngineManager:
             self.stalls = 0
             self.callback_errors = 0
             self.last_callback_error = ""
+            self._bad_run = 0
             self._mic_layout = -1
             self._mic_layout_votes = 0
-            self._mute_gain = 0.0 if self.config.mic_muted else 1.0
+            self._mute_gain = 0.0  # the first block fades in: a start in the middle of a word was a click for the team
+            self._closing = False
             self._bypass_applied = bool(self.config.bypass_effects)
             self._last_cb_t0 = 0.0
+            self._mic_heard = False
             self.peak_dsp_ms = 0.0
             self._dsp_blocks = 0
             self._dsp_total_ms = 0.0
@@ -4151,6 +4379,7 @@ class AudioEngineManager:
 
     def start_monitor(self, mon_idx: Optional[int]) -> bool:
         self.stop_monitor()
+        self.monitor_error = ""
         if mon_idx is None or mon_idx == self._current_out_idx or not self.is_running:
             return False
         try:
@@ -4182,7 +4411,8 @@ class AudioEngineManager:
             )
             self.monitor_stream.start()
             return True
-        except Exception:
+        except Exception as exc:
+            self.monitor_error = describe_audio_error(exc)
             self.stop_monitor()  # (opened but not started: closed again, it would hold the headphones)
             return False
 
@@ -4227,6 +4457,13 @@ class AudioEngineManager:
         old.unload()
         return True, message
 
+    def let_the_ai_voice_fade(self) -> None:
+        """The AI voice was just switched off and its model is about to go: waits for the block the callback fades it
+        out over (no longer than AI_SWITCH_WAIT_S, should no block run)."""
+        deadline = time.perf_counter() + self.AI_SWITCH_WAIT_S
+        while self.is_running and self.dsp._onnx_applied and time.perf_counter() < deadline:
+            time.sleep(0.002)
+
     def apply_quick_ai(self) -> None:
         """Hands the switch for the quicker AI voice to the voice that plays, and to one about to take over."""
         for streamer in (self.dsp.onnx_streamer, self.dsp._next_streamer):
@@ -4248,7 +4485,25 @@ class AudioEngineManager:
             return streamer
         return None
 
+    def _fade_out(self) -> None:
+        """Lets the callback fade the voice out before its stream is stopped. Stop, and every change of the microphone or
+        the cable (which starts the streams again), cut the voice off mid-wave: a click for the whole team, and in the
+        player's own headphones. Takes about as long as the audio still queued in the driver; nothing is waited for
+        when no callback runs (a device that is gone) or the microphone is muted."""
+        last, block_s = self._last_cb_t0, self._stream_block_size / self._stream_rate
+        if self._mute_gain == 0.0 or not last or time.perf_counter() - last > 0.1:
+            return
+        self._closing = True
+        deadline = time.perf_counter() + 0.02 + 3.0 * block_s
+        while self._mute_gain != 0.0:
+            if time.perf_counter() > deadline:
+                return
+            time.sleep(0.001)
+        time.sleep(min(0.15, block_s + self.stream_latency_ms[1] / 1000.0))  # stopping drops what is still queued
+
     def stop_engine(self, keep_ai_model: bool = False) -> None:
+        if self.is_running and self.primary_stream is not None:
+            self._fade_out()
         self.is_running = False
         self.stop_monitor()
         if self.primary_stream is not None:
@@ -4258,6 +4513,7 @@ class AudioEngineManager:
             except Exception:
                 pass
             self.primary_stream = None
+        self._closing = False
         if self.dsp and self.dsp.onnx_streamer and not keep_ai_model:
             self.dsp.onnx_streamer.unload()
         self.latest_in_db = -80.0
@@ -4310,6 +4566,9 @@ def describe_audio_error(exc) -> str:
     return f"{hint} ({raw})" if hint else raw
 
 
+load_sound_system()
+
+
 def wasapi_shared_settings(dev_idx: int):
     """WasapiSettings(shared, auto_convert) for a WASAPI device, None for any other host API."""
     if not hasattr(sd, "WasapiSettings"):
@@ -4333,6 +4592,53 @@ def wasapi_shared_settings(dev_idx: int):
     return settings
 
 
+PATH_TEST_GRACE_S = 5.0  # a Bluetooth headset can need two seconds before its first sound
+
+
+def _take_finished(seconds: float) -> bool:
+    """Waits until the running sd.rec() or sd.playrec(), ``seconds`` long, is over. False when the device delivers no
+    sound: the streams opened, but Windows never calls them back. sounddevice waits for that without a time limit, and
+    the audio path test ran for good: Start only answered "Wait for the audio path test to finish" until V-COMMS was
+    restarted."""
+    event = getattr(getattr(sd, "_last_callback", None), "event", None)  # set when the last sample is through
+    if event is None or event.wait(seconds + PATH_TEST_GRACE_S):
+        sd.wait()  # closes the streams
+        return True
+    # A driver that delivers nothing may not let go of its stream either: that must not hold the test up as well
+    closing = threading.Thread(target=sd.stop, daemon=True, name="vcomms-path-test-stop")
+    closing.start()
+    closing.join(2.0)
+    return False
+
+
+def _cable_other_end(out_info: Dict) -> Optional[Dict]:
+    """The recording device a game listens to, for a virtual cable's playback device: the one with the same name and
+    "Output" for "Input", or of the same driver (the name in brackets; the player may have renamed the device itself).
+    VB-Audio's further cables are named "CABLE-A Input (VB-Audio Cable A)" and "Hi-Fi Cable Input (...)": looked for by
+    "CABLE Output" alone, their other end was not found, or VB-CABLE's own was listened to, and a working setup failed."""
+    recorders = [
+        (other_end_match(out_info["name"], dev["name"]), {**dev, "index": idx}) for idx, dev in enumerate(sd.query_devices())
+        if dev["max_input_channels"] > 0 and dev["hostapi"] == out_info["hostapi"]
+    ]
+    match, listener = max(recorders, key=lambda r: r[0], default=(0, None))
+    return listener if match else None
+
+
+def other_end_match(output: str, recorder: str) -> int:
+    """How surely ``recorder`` is the end of the virtual cable ``output`` that a game listens to (0: it is not)."""
+    def parts(label: str) -> Tuple[str, str]:
+        name, _, driver = label.partition(" [")[0].strip().upper().partition("(")
+        return name.strip(), driver.rstrip(") ")
+
+    (name, driver), (rec_name, rec_driver) = parts(output), parts(recorder)
+    wanted = re.sub(r"\bINPUT\b", "OUTPUT", name)
+    if rec_name == wanted and rec_driver == driver:
+        return 3
+    if rec_name == wanted != name:
+        return 2
+    return int(bool(driver) and rec_driver == driver and "CABLE" in driver)
+
+
 def run_audio_path_test(
     in_idx: int,
     out_idx: int,
@@ -4344,12 +4650,12 @@ def run_audio_path_test(
     Verifies the full routing chain on real hardware, one stage at a time:
       1. Records 2 s from the selected mic and checks that it picks up sound.
       2. Runs that recording through the DSP chain and checks output and block timing.
-      3. If the output is VB-CABLE, plays a 1 kHz tone into "CABLE Input" while recording
-         "CABLE Output" (what Valorant hears) and checks that the tone arrives.
+      3. If the output is VB-CABLE (or another of VB-Audio's cables), plays a 1 kHz tone into "CABLE Input" while
+         recording "CABLE Output" (what Valorant hears) and checks that the tone arrives.
     Must not run while the audio engine holds the devices.
     """
     if not SOUNDDEVICE_AVAILABLE:
-        return False, ["[FAIL] sounddevice library not installed."]
+        return False, [f"[FAIL] {sound_system_error or 'sounddevice library not installed.'}"]
 
     lines: List[str] = []
     passed = True
@@ -4372,7 +4678,9 @@ def run_audio_path_test(
         device=in_idx,
         extra_settings=wasapi_shared_settings(in_idx),
     )
-    sd.wait()
+    if not _take_finished(2.0):
+        return False, ["[FAIL] Mic: it opened, but Windows delivers no sound from it. Replug the headset or pick another "
+                       "microphone, then run the test again."]
     rec = np.asarray(rec, dtype=np.float32).reshape(len(rec), -1)
     if rec.shape[1] >= 2:
         layout = AudioEngineManager._mic_layout_for(rec[:, 0], rec[:, 1], -1)  # the same choice the callback makes
@@ -4393,21 +4701,29 @@ def run_audio_path_test(
     # 2. DSP chain on the recorded voice, under the conditions the audio callback has. Timed on an ordinary thread, a
     # block also waited for the window (which could keep the GIL for 5 ms at a time before the first Start) and for a
     # game on the same CPU: the slowest measured 5.4 to 6.3 ms on a PC where they take 1 ms in the callback, and the
-    # test announced crackling
+    # test announced crackling. The timing takes a tenth of a second: a virus scan or a game loading just then failed the
+    # test too, with a larger buffer as the advice. Too slow three times, half a second apart, is the PC
     hand_over_gil_quickly()
-    dsp = RealTimeDSPChain(sample_rate)
-    dsp.update_parameters(params)
     n_blocks = len(mic) // block_size
     processed = np.zeros(n_blocks * block_size, dtype=np.float32)
-    timings_ms: List[float] = []
+    timings_ms = np.zeros(n_blocks)
     gate_open = np.zeros(n_blocks, dtype=bool)  # whether the noise gate let each block through
-    with audio_thread_priority():
-        for i in range(n_blocks):
-            block = mic[i * block_size : (i + 1) * block_size]
-            t0 = time.perf_counter()
-            processed[i * block_size : (i + 1) * block_size] = dsp.process_block(block)
-            timings_ms.append((time.perf_counter() - t0) * 1000.0)
-            gate_open[i] = dsp._gate_open
+    deadline_ms = (block_size / sample_rate) * 1000.0
+    p99 = math.inf
+    for attempt in range(3):
+        time.sleep(0.5 if attempt else 0.0)
+        dsp = RealTimeDSPChain(sample_rate)
+        dsp.update_parameters(params)
+        with audio_thread_priority():
+            for i in range(n_blocks):
+                block = mic[i * block_size : (i + 1) * block_size]
+                t0 = time.perf_counter()
+                processed[i * block_size : (i + 1) * block_size] = dsp.process_block(block)
+                timings_ms[i] = (time.perf_counter() - t0) * 1000.0
+                gate_open[i] = dsp._gate_open
+        p99 = min(p99, float(np.percentile(timings_ms, 99)))
+        if p99 < deadline_ms:
+            break
 
     # How much of the voice gets past the noise gate. The mic check passes from a -50 dBFS peak, but the gate judges a
     # block by its level, which for speech sits 12-20 dB under its peaks: a quiet microphone (a voice peaking at -44
@@ -4423,8 +4739,6 @@ def run_audio_path_test(
         said = levels >= loudest * 10.0 ** (-10.0 / 20.0)
         let_through = float(np.mean(gate_open[said]))
 
-    deadline_ms = (block_size / sample_rate) * 1000.0
-    p99 = float(np.percentile(timings_ms, 99))
     if not np.all(np.isfinite(processed)) or float(np.max(np.abs(processed))) > 0.90:
         passed = False
         lines.append("[FAIL] DSP: output contains invalid samples or exceeds the limiter ceiling.")
@@ -4451,24 +4765,24 @@ def run_audio_path_test(
 
     # 3. VB-CABLE loopback (what the game actually receives)
     out_info = sd.query_devices(out_idx)
+    if "VOICEMEETER" in out_info["name"].upper():
+        lines.append(
+            f"[SKIP] Cable: output '{out_info['name']}' is part of VoiceMeeter, which decides where your voice goes from "
+            "there. In the game, pick the VoiceMeeter output that you send it to as the microphone."
+        )
+        return passed, lines
     if "CABLE" not in out_info["name"].upper():
         lines.append(
             f"[SKIP] Cable: output '{out_info['name']}' is not VB-CABLE, so the game-side check was skipped."
         )
         return passed, lines
 
-    cable_rec_idx = None
-    for idx, dev in enumerate(sd.query_devices()):
-        if (
-            dev["max_input_channels"] > 0
-            and dev["hostapi"] == out_info["hostapi"]
-            and "CABLE OUTPUT" in dev["name"].upper()
-        ):
-            cable_rec_idx = idx
-            break
-    if cable_rec_idx is None:
-        lines.append("[FAIL] Cable: could not find the 'CABLE Output' recording device.")
+    listener = _cable_other_end(out_info)
+    if listener is None:
+        lines.append(f"[FAIL] Cable: could not find the recording device that belongs to '{out_info['name']}' (for CABLE "
+                     "Input it is CABLE Output). Turn it on in Windows' Sound settings, under More sound settings, Recording.")
         return False, lines
+    cable_rec_idx, heard_on = listener["index"], listener["name"].partition("(")[0].strip()
 
     lead = int(0.25 * sample_rate)
     t = np.arange(int(1.5 * sample_rate), dtype=np.float32) / sample_rate
@@ -4482,12 +4796,15 @@ def run_audio_path_test(
         device=(cable_rec_idx, out_idx),
         extra_settings=wasapi_shared_settings(out_idx),
     )
-    sd.wait()
+    if not _take_finished(len(tone) / sample_rate):
+        lines.append("[FAIL] Cable: it opened, but Windows moves no sound through it. Restart the PC, or install VB-CABLE "
+                     "again if this stays.")
+        return False, lines
     captured = captured[:, 0]
 
     onset = np.flatnonzero(np.abs(captured) > 0.025)
     if onset.size == 0:
-        lines.append("[FAIL] Cable: nothing arrived on 'CABLE Output'. Check that VB-CABLE is enabled in Windows.")
+        lines.append(f"[FAIL] Cable: nothing arrived on '{heard_on}'. Check that the cable is enabled in Windows.")
         return False, lines
 
     segment = captured[onset[0] : onset[0] + sample_rate // 2]
@@ -4500,7 +4817,7 @@ def run_audio_path_test(
         lines.append(f"[FAIL] Cable: signal arrived but is distorted (strongest tone at {peak_hz:.0f} Hz).")
     else:
         lines.append(
-            f"[PASS] Cable: test tone reached 'CABLE Output' at {level_db:.1f} dBFS, "
+            f"[PASS] Cable: test tone reached '{heard_on}' at {level_db:.1f} dBFS, "
             f"about {max(latency_ms, 0.0):.0f} ms after it was sent."
         )
     return passed, lines
@@ -4584,6 +4901,10 @@ class Win32HotkeyListener(threading.Thread):
     def resume(self, token=None) -> None:
         self._post(("resume", token))
 
+    def retry(self) -> None:
+        """Tries the combinations Windows refused again. Only answers when it accepts one now."""
+        self._post(("retry", None))
+
     def stop(self) -> None:
         self.running = False
         if sys.platform == "win32" and self.thread_id is not None and self._user32 is not None:
@@ -4656,6 +4977,22 @@ class Win32HotkeyListener(threading.Thread):
                 self._held.append(held_id)
                 taken.add(variant)
 
+    def _retry(self) -> Tuple[bool, Dict[int, int]]:
+        """Whether a combination that another program had is ours now, and the errors of those still refused. Nothing
+        that works is touched meanwhile: no press gets lost."""
+        gained, refused = False, {}
+        for hk_id, combo in self._wanted.items():
+            if combo is not None and hk_id not in self._active and not self._suspended:
+                error = self._register(hk_id, combo)
+                if error:
+                    refused[hk_id] = error
+                else:
+                    gained = True
+        if gained:
+            self._drop_held()
+            self._add_held()
+        return gained, refused
+
     def _apply(self, table, resume: bool) -> Tuple[Dict[int, int], List[int]]:
         previous = dict(self._wanted)
         if resume:
@@ -4707,6 +5044,11 @@ class Win32HotkeyListener(threading.Thread):
             kind, token = command[0], command[1]
             self.last_error = ""
             try:
+                if kind == "retry":
+                    gained, refused = self._retry()
+                    if gained:
+                        self._publish(token, kind, refused, [])
+                    continue
                 if kind == "apply":
                     refused, reverted = self._apply(command[2], command[3])
                 elif kind == "suspend":
@@ -4788,6 +5130,54 @@ def preset_parameters(name: str) -> VoiceParameters:
     return VoiceParameters(**asdict(TACTICAL_PRESETS[name]))
 
 
+def fitted_pitch(params: VoiceParameters, voice_hz: float) -> Optional[float]:
+    """The shift, in semitones, that takes a player who talks at ``voice_hz`` to where a voice with these formants sounds
+    natural; None for a voice that aims at no pitch (Radio, KAY/O, Pitch Clean). The female voices went up by the same step
+    for everybody: a man who talks at 80 Hz came out at 109 Hz on Female Natural and at 126 Hz on Female Cute, a man's
+    voice with a woman's formants. Women talk at 165 to 255 Hz, around 200 on average. A shift of 12 semitones costs no
+    quality over one of 5.5 (DNSMOS 3.4 for both)."""
+    if params.formant_semitones >= 1.5 and params.pitch_semitones >= 2.0:
+        target, least, most = np.interp(params.formant_semitones, (1.8, 2.4, 3.0, 3.3), (175.0, 200.0, 220.0, 240.0)), 2.0, 12.0
+    elif params.formant_semitones <= -1.5 and params.pitch_semitones <= -2.0:
+        target, least, most = 95.0, -7.0, -2.5
+    else:
+        return None
+    return round(min(max(12.0 * math.log2(float(target) / voice_hz), least), most), 1)
+
+
+def room_and_voice(params: VoiceParameters, heard: Sequence[Tuple[float, float, float]]) -> Tuple[float, float]:
+    """How loud the player's room and their vowels are (dBFS). ``heard``: looks at a few seconds of talking, pauses
+    included: the level, the level at the noise gate, and the pitch (0 where there was no voice). The room is what the
+    quietest looks heard, by the louder ones of their blocks (mains hum swings by 20 dB from one to the next) but not by
+    the loudest (a word may start right there)."""
+    db = lambda level: 20.0 * math.log10(max(float(level), 1e-6))
+    looks = sorted(heard)
+    levels = [at_gate for _level, at_gate, _hz in looks]
+    room = max(db(np.percentile(levels[: max(3, len(looks) * 15 // 100)], 85)) - 3.0, db(np.percentile(levels, 10)))
+    said = np.array([at_gate for _level, at_gate, hz in looks if hz])
+    voice = db(np.median(said[said >= 0.25 * np.percentile(said, 95)]))
+    left = db(speech_left_by(params.hpf_cutoff_hz, params.lpf_cutoff_hz))
+    return room - left, voice - left
+
+
+def fitted_gate(threshold: float, room: float, voice: float) -> Tuple[float, bool]:
+    """The noise gate threshold (dBFS) that lets this player's words through and keeps their room out, and whether it can
+    do both. Speech goes through whole up to 16 to 18 dB under the level of its vowels (at 12 dB, 1 to 3% of it is cut),
+    and the room's noise no longer opens the gate from 6 dB over its own level. A threshold with room on both sides stays
+    as it is; otherwise it goes to the middle."""
+    if room + 6.0 <= threshold <= voice - 16.0:
+        return threshold, True
+    lo, hi = PARAM_RANGES["gate_threshold_db"]
+    gate = float(min(max(round(0.5 * ((room + 8.0) + (voice - 18.0))), lo), hi))
+    return gate, gate >= room + 5.0
+
+
+def fitted_boost(voice: float) -> float:
+    """By how much (dB) to turn a voice up whose microphone is too quiet: Radio's overdrive had nothing to bite on, and the
+    team heard a player at -45 dBFS a quarter as loud as the others. Up to the usual -26 dBFS, by 18 dB at most."""
+    return 0.0 if voice > -32.0 else round(min(-26.0 - voice, 18.0), 1)
+
+
 def prewarm_filter_designs(sample_rate: int = 48000, extra: Iterable[VoiceParameters] = ()) -> None:
     """
     Designs the filters every built-in preset (and any ``extra`` ones, such as the player's saved presets) needs, a
@@ -4855,17 +5245,30 @@ def _profile_params(raw: dict) -> VoiceParameters:
     return params
 
 
+PROFILE_MAX_BYTES = 1_000_000  # a profile has about 2 KB
+
+
+def _read_profile(path: Path) -> Optional[dict]:
+    """The contents of a profile, or None for a file that is none. Any JSON object passed for one: picking an exported
+    preset (or another program's file) under "Load a profile" said "Profile loaded" and changed nothing. And never more
+    than the limit is read: a MemoryError at a damaged, huge startup profile ended the app at every launch."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(PROFILE_MAX_BYTES + 1)
+        raw = json.loads(data.decode("utf-8-sig")) if len(data) <= PROFILE_MAX_BYTES else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    return raw if isinstance(raw, dict) and any(f.name in raw for f in fields(AppConfig)) else None
+
+
 def load_profile_into(config: AppConfig, path: Path) -> bool:
     """
     Applies a saved JSON profile onto ``config`` in place (the audio engine keeps seeing the same object). Everything
     is checked first and then applied in one go: a file that cannot be read changes nothing, and a single bad value
     is skipped instead of leaving the settings half loaded.
     """
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, RecursionError):
-        return False
-    if not isinstance(raw, dict):
+    raw = _read_profile(path)
+    if raw is None:
         return False
     updates = {}
     for f in fields(AppConfig):
@@ -4897,6 +5300,15 @@ def save_profile(config: AppConfig, path: Path) -> None:
         except OSError:
             pass
         raise
+
+
+# How a virtual cable's playback device is told from the others, the best first (searched for in the name in capitals)
+CABLE_PATTERNS = (r"^CABLE INPUT\b", r"\bCABLE.* INPUT\b", r"\(VB-AUDIO.*\bCABLE\b", r"\bVOICEMEETER.* INPUT\b")
+
+
+def is_virtual_cable(label: str) -> bool:
+    """Whether a playback device is a way into another program's microphone (VB-CABLE, VoiceMeeter and the like)."""
+    return any(word in label.upper() for word in ("CABLE", "VOICEMEETER", "VIRTUAL"))
 
 
 def _find_device(saved: str, entries: List[Tuple[int, str]], twins: Collection[str] = ()) -> Optional[int]:
@@ -4965,7 +5377,11 @@ def pick_device_targets(
     if in_target is None:
         in_target = next((i for i, (_, label) in enumerate(inputs) if "CABLE" not in label.upper()), 0)
 
-    cable_idx = next((i for i, (_, label) in enumerate(outputs) if "CABLE INPUT" in label.upper()), None)
+    # VB-CABLE, else another of VB-Audio's cables ("CABLE-A Input", "Hi-Fi Cable Input"), else VoiceMeeter: with only one
+    # of those installed the output was the speakers, and the player was told to get a virtual cable; so it was with one
+    # they had given another name in Windows, which only the driver in brackets tells
+    cable_idx = next((i for pattern in CABLE_PATTERNS for i, (_, label) in enumerate(outputs)
+                      if re.search(pattern, label.upper())), None)
     out_target = _find_device(config.output_device_name, outputs, twins)
     if out_target is None:
         out_target = cable_idx if cable_idx is not None else 0

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -23,6 +23,8 @@ from styles import GAP, GAP_SM
 from .widgets import Card, ElidedComboBox, GroupCard, PageBase, PageSlider, PlainInfoBar, muted, set_switch
 
 CABLE_NOT_CHECKED = "Audio path test: the cable was not checked"
+VOICEMEETER_RESULT = ("Your microphone and the effects work. From here VoiceMeeter decides where your voice goes: in VALORANT, "
+                      "pick the VoiceMeeter output that you send it to as the input device.")
 STAGE_TITLES = {"Mic": "Microphone", "DSP": "Voice effects", "Cable": "Virtual cable"}
 STEP_ICONS = {
     "pass": InfoBarIcon.SUCCESS,
@@ -33,20 +35,22 @@ STEP_ICONS = {
 
 
 class InlineInfoBar(PlainInfoBar):
-    """InfoBar that sits in a layout. The stock one shrinks to its text, so ask for the full row width instead."""
+    """InfoBar that sits in a layout: as wide as its row, and its text breaks where that ends. (The stock one is as wide as
+    its text. With the results of a path test on it the page was 1060 px wide in any window, and in a smaller one the
+    device boxes were out of sight.)"""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.setGraphicsEffect(None)  # the always-on opacity effect would make every repaint go through an offscreen buffer
+        self.textLayout.setStretchFactor(self.titleLabel, 0)
+        self.textLayout.setAlignment(Qt.AlignmentFlag(0))  # (aligned, it takes no more lines than its size hint has)
 
-    def sizeHint(self) -> QSize:
-        hint = super().sizeHint()
-        parent = self.parentWidget()
-        return QSize(max(hint.width(), parent.width() if parent else 0), hint.height())
+    def _fit(self) -> None:
+        pass  # (the layout does)
 
 
 class DevicesView(PageBase):
-    deviceSelected = pyqtSignal(str, int)       # role ("input" | "output" | "monitor"), device id
+    deviceSelected = pyqtSignal(str, int, str)  # role ("input" | "output" | "monitor"), device id, its name
     blockSizeSelected = pyqtSignal(int)         # samples
     rescanRequested = pyqtSignal()
     flagToggled = pyqtSignal(str, bool)         # "hear_myself", new value
@@ -56,6 +60,7 @@ class DevicesView(PageBase):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__("devicesView", "Devices", "Route your microphone through V-COMMS into the virtual cable.", parent)
         self._applying = False
+        self._volume_moves = 0  # moves of the volume slider sent to the bridge so far
         self._engine_running = False
         self._test_running = False
 
@@ -184,7 +189,7 @@ class DevicesView(PageBase):
             return
         device_id = combo.itemData(index)
         if device_id is not None:
-            self.deviceSelected.emit(role, int(device_id))
+            self.deviceSelected.emit(role, int(device_id), combo.itemText(index))
 
     def _block_chosen(self, index: int) -> None:
         if self._applying or index < 0:
@@ -196,6 +201,7 @@ class DevicesView(PageBase):
     def _gain_changed(self, value: int) -> None:
         self.gainLabel.setText(f"{value}%")
         if not self._applying:
+            self._volume_moves += 1
             self.monitorVolumeChanged.emit(value / 100.0)
 
     # ------------------------------------------------------------------ slots (bridge -> view)
@@ -207,16 +213,14 @@ class DevicesView(PageBase):
                 ("output", self.outputCombo, "outputs"),
                 ("monitor", self.monitorCombo, "outputs"),
             ):
-                combo.clear()
-                for device_id, label in data[key]:
-                    combo.addItem(label, userData=device_id)
+                combo.set_entries(data[key])
                 wanted = data["selected"].get(role)
                 index = combo.findData(wanted) if wanted is not None else -1
                 missing = data.get("missing", {}).get(role)
-                if missing:
-                    combo.show_unlisted(f"{missing} (not connected)")
+                if missing or not combo.count():
+                    combo.show_unlisted(f"{missing} (not connected)" if missing else "")
                 else:
-                    combo.setCurrentIndex(index if index >= 0 else (0 if combo.count() else -1))
+                    combo.setCurrentIndex(max(index, 0))
 
             self.blockCombo.clear()
             for samples in data["block_sizes"]:
@@ -229,6 +233,8 @@ class DevicesView(PageBase):
     def apply_flags(self, flags: dict) -> None:
         def apply() -> None:
             set_switch(self.hearSwitch, bool(flags["hear_myself"]))
+            if flags.get("volume_moves", self._volume_moves) < self._volume_moves:
+                return  # the volume was moved after the bridge wrote this: that move is still on its way there
             self._applying = True
             try:
                 self.gainSlider.setValue(int(round(flags["monitor_volume"] * 100)))
@@ -256,6 +262,8 @@ class DevicesView(PageBase):
         self._clear_results()
         if not data["passed"]:
             verdict = (InfoBarIcon.ERROR, "Audio path test failed", "Fix the highlighted step, then run the test again.")
+        elif data.get("voicemeeter"):
+            verdict = (InfoBarIcon.SUCCESS, "Audio path test passed up to VoiceMeeter", VOICEMEETER_RESULT)
         elif not data["cable_checked"]:
             verdict = (InfoBarIcon.WARNING, CABLE_NOT_CHECKED,
                        "Your microphone and the effects work. VALORANT only hears you through a virtual cable.")

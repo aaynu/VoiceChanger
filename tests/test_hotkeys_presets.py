@@ -6,7 +6,9 @@ from __future__ import annotations
 import itertools
 import json
 import random
+import re
 import string
+from pathlib import Path
 
 import pytest
 
@@ -237,6 +239,8 @@ def test_preset_import_fuzz(seed):
                 assert lo <= getattr(params, k) <= hi
     with pytest.raises(pr.PresetError):
         pr.parse_preset_bytes(b" " * (pr.MAX_IMPORT_BYTES + 1))
+    with pytest.raises(pr.PresetError, match="is a V-COMMS profile.*Settings page"):  # the other file V-COMMS writes
+        pr.parse_preset_bytes(b'{"block_size": 256, "current_params": {"pitch_semitones": -4}}')
     with pytest.raises(pr.PresetError):
         pr.parse_preset_bytes(b"[" * 100000)  # deep nesting
 
@@ -380,6 +384,25 @@ def test_library_skips_bad_entries(tmp_path):
     lib.load()
     assert lib.load_error == "" and lib.names()[0] == "Good" and "Omen" not in lib.names()
     assert len(lib.names()) == pr.MAX_CUSTOM_PRESETS
+    assert lib.skipped == len(entries) - pr.MAX_CUSTOM_PRESETS  # told to the player: the next save drops them
+
+
+def test_a_preset_whose_name_is_now_a_built_in_ones_is_kept_under_another(tmp_path, monkeypatch):
+    """A new version of V-COMMS brought a built-in voice of the same name: the player's own preset was left out without a
+    word, and erased from the file at the next save."""
+    path = tmp_path / pr.LIBRARY_FILENAME
+    lib = pr.PresetLibrary(path)
+    lib.add("Ghost", eng.VoiceParameters(pitch_semitones=-3.0))
+    lib.add("Mine", eng.VoiceParameters(pitch_semitones=2.0))
+    monkeypatch.setitem(eng.TACTICAL_PRESETS, "Ghost (Breathy)", eng.VoiceParameters())
+    updated = pr.PresetLibrary(path)
+    updated.load()
+    assert updated.names() == ["Ghost (2)", "Mine"] and updated.skipped == 0
+    assert updated.get("Ghost (2)").pitch_semitones == -3.0
+    updated.add("Another", eng.VoiceParameters())
+    again = pr.PresetLibrary(path)
+    again.load()
+    assert again.names() == ["Ghost (2)", "Mine", "Another"]
 
 
 HUGE = int("9" * 400)  # valid JSON, and a Python int, but too large for any float
@@ -427,3 +450,18 @@ def test_held_variants_never_take_a_combination_in_daily_use():
         if action.default:
             mods, vk = hk.parse(action.default).pair
             assert hk.held_variants((mods, vk)) == ((mods | hk.MOD_SHIFT, vk),)
+
+
+def test_the_texts_about_the_presets_name_their_real_numbers():
+    """The Live page and the README said 58 Hz for KAY/O's ring modulator, which runs at 52."""
+    from engine_bridge import PRESET_META
+
+    readme = (Path(eng.__file__).parent / "README.md").read_text(encoding="utf-8").splitlines()
+    checked = 0
+    for name, preset in eng.TACTICAL_PRESETS.items():
+        numbers = {preset.hpf_cutoff_hz, preset.lpf_cutoff_hz, preset.ring_mod_hz}
+        for text in [PRESET_META[name][0]] + [line for line in readme if line.startswith("|") and f"**{name}**" in line]:
+            for value, unit in re.findall(r"([\d.]+) ?(k?Hz)", text):
+                assert float(value) * (1000 if unit == "kHz" else 1) in numbers, text
+                checked += 1
+    assert checked >= 6

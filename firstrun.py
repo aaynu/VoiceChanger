@@ -25,6 +25,7 @@ from qfluentwidgets import (
 )
 
 import winintegration as wi
+from views.devices_view import VOICEMEETER_RESULT
 from views.dialogs import FastMessageBox
 from views.widgets import ElidedComboBox, muted
 
@@ -62,6 +63,7 @@ class FirstRunDialog(FastMessageBox):
         self._window = window
         self._devices = window.devicesView
         self._test_running = False
+        self._test_result = ""  # what the last test in this window found
         self._engine_running = bool(getattr(window, "_engine_live", False))
 
         self.viewLayout.addWidget(SubtitleLabel("Set up V-COMMS"))
@@ -99,10 +101,6 @@ class FirstRunDialog(FastMessageBox):
 
         # 5. VALORANT
         self.valorantIcon, self.valorantText = self._add_step("5. In VALORANT", None)
-        self.valorantText.setText(
-            "Settings > Audio > Voice Chat > Input Device: choose \"CABLE Output (VB-Audio Virtual Cable)\". "
-            "Discord and OBS use the same device as their microphone."
-        )
         self._set_icon(self.valorantIcon, "info")
 
         self.yesButton.setText("Done")
@@ -166,8 +164,22 @@ class FirstRunDialog(FastMessageBox):
 
         cable = wi.cable_status()
         self._cable = cable
-        if cable["input"] == "ok" and cable["output"] == "ok":
-            self.cableText.setText("CABLE Input found: V-COMMS sends your voice there, and VALORANT hears it on CABLE Output.")
+        into, out_of = cable.get("input_name") or "CABLE Input", cable.get("output_name") or "CABLE Output"
+        listen_to = cable.get("output_label") or "CABLE Output (VB-Audio Virtual Cable)"
+        voicemeeter = cable.get("voicemeeter") == "ok" and "missing" in (cable["input"], cable["output"])
+        self.valorantText.setText(
+            "Settings > Audio > Voice Chat > Input Device: choose "
+            + ("the VoiceMeeter output that you route your voice to. " if voicemeeter else f"\"{listen_to}\". ")
+            + "Discord and OBS use the same device as their microphone."
+        )
+        if voicemeeter:
+            self.cableText.setText("VoiceMeeter found: V-COMMS sends your voice there, and VALORANT hears it on the VoiceMeeter "
+                                   "output that you route it to. VB-CABLE (free, vb-audio.com) needs no routing.")
+            self._set_icon(self.cableIcon, "info")
+            self.cableButton.setText("Get VB-CABLE")
+            self.cableButton.setIcon(FluentIcon.DOWNLOAD)
+        elif cable["input"] == "ok" and cable["output"] == "ok":
+            self.cableText.setText(f"{into} found: V-COMMS sends your voice there, and VALORANT hears it on {out_of}.")
             self._set_icon(self.cableIcon, "ok")
             self.cableButton.setText("Check again")
             self.cableButton.setIcon(FluentIcon.SYNC)
@@ -180,7 +192,7 @@ class FirstRunDialog(FastMessageBox):
             self.cableText.setText("Couldn't check for VB-CABLE on this system.")
             self._set_icon(self.cableIcon, "info")
         else:
-            self.cableText.setText("VB-CABLE is installed but turned off in Windows. Turn on CABLE Input and CABLE Output in Sound settings.")
+            self.cableText.setText(f"VB-CABLE is installed but turned off in Windows. Turn on {into} and {out_of} in Sound settings.")
             self._set_icon(self.cableIcon, "warn")
             self.cableButton.setText("Sound settings")
             self.cableButton.setIcon(FluentIcon.SETTING)
@@ -198,11 +210,8 @@ class FirstRunDialog(FastMessageBox):
     def _fill_mics(self) -> None:
         source = self._devices.inputCombo
         self.micCombo.blockSignals(True)
-        self.micCombo.clear()
-        for i in range(source.count()):
-            label = source.itemText(i)
-            if not _is_cable(label):  # CABLE Output is what VALORANT listens to, never the player's mic
-                self.micCombo.addItem(label, userData=i)
+        # (CABLE Output is what VALORANT listens to, never the player's mic)
+        self.micCombo.set_entries([(i, source.itemText(i)) for i in range(source.count()) if not _is_cable(source.itemText(i))])
         if source.count() and source.currentIndex() < 0:  # the engine waits for the player's own one: no other in its place
             self.micCombo.show_unlisted(source.full_text())
             self.micCombo.blockSignals(False)
@@ -239,9 +248,15 @@ class FirstRunDialog(FastMessageBox):
     def _update_test_enabled(self) -> None:
         running = self._engine_running
         self.testButton.setEnabled(not self._test_running and not running)
-        if running and not self._test_running:
+        if self._test_running:
+            return
+        # Each time anew: "Stop the audio engine" stayed also once it had been stopped (from the tray, which works while
+        # this window is open), next to a button that could be pressed; and an engine started later wiped the result
+        if self._test_result:
+            self.testText.setText(self._test_result)
+        elif running:
             self.testText.setText("Stop the audio engine to run the test (it needs the microphone and the cable to itself).")
-        elif not self._test_running and not self.testText.text():
+        else:
             self.testText.setText("Records 2 seconds from your mic, runs it through the voice effects and plays a tone through the cable.")
 
     def _run_test(self) -> None:
@@ -252,24 +267,32 @@ class FirstRunDialog(FastMessageBox):
     def _test_state(self, data: dict) -> None:
         self._test_running = bool(data.get("running"))
         if self._test_running:
+            self._test_result = ""
             self.testText.setText("Testing: say something into your microphone...")
             self._set_icon(self.testIcon, "info")
         self._update_test_enabled()
 
     def _test_finished(self, data: dict) -> None:
+        if data.get("passed") and data.get("voicemeeter"):
+            self._show_test_result(VOICEMEETER_RESULT, "ok")
+            return
         if data.get("passed") and not data.get("cable_checked"):
-            self.testText.setText("Your microphone and the effects work, but the output device is not VB-CABLE, so VALORANT "
-                                  "would not hear you. Pick CABLE Input as the output on the Devices page, then test again.")
-            self._set_icon(self.testIcon, "warn")
+            self._show_test_result("Your microphone and the effects work, but the output device is not VB-CABLE, so VALORANT "
+                                   "would not hear you. Pick CABLE Input as the output on the Devices page, then test again.",
+                                   "warn")
             return
         if data.get("passed"):
-            self.testText.setText("Passed: your voice reaches CABLE Output, which is what VALORANT listens to.")
-            self._set_icon(self.testIcon, "ok")
+            heard_on = data.get("heard_on") or "CABLE Output"
+            self._show_test_result(f"Passed: your voice reaches {heard_on}, which is what VALORANT listens to.", "ok")
             return
         failed = next((s for s in data.get("steps", []) if s.get("status") == "fail"), None)
         why = f"{failed['stage']}: {failed['text']}" if failed and failed.get("stage") else (failed or {}).get("text", "")
-        self.testText.setText(f"Failed. {why} More detail is on the Devices page.".strip())
-        self._set_icon(self.testIcon, "error")
+        self._show_test_result(f"Failed. {why} More detail is on the Devices page.".strip(), "error")
+
+    def _show_test_result(self, text: str, state: str) -> None:
+        self._test_result = text
+        self.testText.setText(text)
+        self._set_icon(self.testIcon, state)
 
     def _disconnect(self, *_args) -> None:
         bridge = self._window.bridge

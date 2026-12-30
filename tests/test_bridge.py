@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import Q_ARG, QCoreApplication, QMetaObject, Qt
+from PyQt6.QtCore import Q_ARG, QCoreApplication, QMetaObject, QObject, Qt, pyqtSlot
 
 import appdata
 import diagnostics
@@ -25,7 +25,7 @@ from conftest import ITERATIONS, SEEDS
 SIGNALS = ["ready", "catalog_ready", "presets_changed", "preset_changed", "params_changed", "flags_changed",
            "devices_changed", "engine_state_changed", "status_updated", "path_test_state", "path_test_finished",
            "onnx_changed", "hubert_download_requested", "profile_changed", "hotkeys_changed", "hotkey_capture_ready",
-           "notify", "report_ready", "report_finished"]
+           "notify", "report_ready", "report_finished", "fit_state"]
 
 
 def pump(until=None, timeout=5.0):
@@ -36,6 +36,16 @@ def pump(until=None, timeout=5.0):
             return True
         time.sleep(0.002)
     return until is None
+
+
+class Steps(QObject):
+    """Lives in the bridge's thread and counts how often that got around to it."""
+
+    done = 0
+
+    @pyqtSlot()
+    def count(self):
+        self.done += 1
 
 
 class Bridge:
@@ -51,6 +61,8 @@ class Bridge:
             # keyword-only default (TypeError: missing 'n'), and an exception in a slot makes PyQt abort the process
             getattr(self.obj, name).connect(self._recorder(name))
         self.obj.start()
+        self._steps = Steps()
+        self._steps.moveToThread(self.obj._thread)
         assert pump(lambda: self.got["ready"]), "the bridge never became ready"
 
     def _recorder(self, name):
@@ -74,7 +86,14 @@ class Bridge:
     def wait(self, signal, count=1, timeout=5.0, where=None):
         ok = pump(lambda: len([v for v in self.got[signal] if where is None or where(v)]) >= count, timeout)
         assert ok, f"{signal} x{count} never arrived (got {self.got[signal][-3:]})"
-        return self.got[signal][-1]
+        arrived = self.got[signal][-1]
+        # What the bridge says next in the same step may still be on its way: on a busy PC a test that waited for one
+        # message and then looked at another found the one from before
+        done = self._steps.done
+        QMetaObject.invokeMethod(self._steps, "count", Qt.ConnectionType.QueuedConnection)
+        pump(lambda: self._steps.done > done, 1.0)
+        QCoreApplication.processEvents()
+        return arrived
 
     def last(self, signal):
         return self.got[signal][-1]
@@ -202,7 +221,8 @@ def test_a_profiles_own_buffer_size_is_offered_on_the_devices_page(bridge, isola
     devices = bridge.last("devices_changed")
     assert devices["block_size"] == 1024 and devices["block_sizes"] == [128, 256, 512, 1024]
     bridge.call("set_block_size", 256)
-    assert pump(lambda: bridge.obj.config.block_size == 256)
+    assert pump(lambda: bridge.last("devices_changed")["block_size"] == 256) and bridge.obj.config.block_size == 256
+    assert bridge.last("devices_changed")["block_sizes"] == [128, 256, 512, 1024]
     bridge.call("set_block_size", 1024)  # still in the box: back to the profile's size
     assert pump(lambda: bridge.obj.config.block_size == 1024)
     bridge.call("set_block_size", 333)  # never offered: ignored
@@ -257,6 +277,754 @@ def test_hear_myself_on_the_cable_is_refused(bridge):
     bridge.call("toggle_engine")
 
 
+def test_the_loop_through_any_virtual_cable_is_told(bridge, fake_sd):
+    """Only VB-CABLE's own two ends were known; the end of another cable may be fed by another app."""
+    title = "That is not your microphone"
+    first = len(fake_sd.devices)
+    for name, inputs in (("CABLE-A Input (VB-Audio Cable A)", 0), ("CABLE-A Output (VB-Audio Cable A)", 2),
+                         ("My voice (VB-Audio Virtual Cable)", 2), ("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", 0),
+                         ("VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)", 2)):
+        fake_sd.devices.append({"name": name, "hostapi": 0, "max_input_channels": inputs, "max_output_channels": 2 - inputs})
+    bridge.call("rescan_devices")
+    assert pump(lambda: any(i == first + 4 for i, _ in bridge.obj._inputs))
+
+    def told(output, mic):
+        before = len(bridge.notes("warning"))
+        bridge.call("select_device", "input", 0)
+        bridge.call("select_device", "output", output)
+        bridge.call("select_device", "input", mic)
+        pump(timeout=0.1)
+        return [n["text"].split(" is where")[0] for n in bridge.notes("warning")[before:] if n["title"] == title]
+
+    assert told(first, first + 1) == ["CABLE-A Output"]
+    assert told(2, first + 2) == ["My voice"]  # VB-CABLE's, renamed
+    assert told(2, 3) == ["CABLE Output"]
+    assert told(first, 3) == [] and told(2, first + 1) == [] and told(first, 5) == []
+    assert told(first + 3, first + 4) == []  # (VoiceMeeter decides what goes there)
+
+
+def test_a_start_without_a_virtual_cable_says_that_no_game_hears_it(isolated_home, fake_sd, qapp):
+    """The window said Live while the changed voice came out of the speakers and the team heard nothing."""
+    cables = [d for d in fake_sd.devices if "CABLE" in d["name"]]
+    for device in cables:
+        device["name"] = "Line (Mixer)"
+        device["max_input_channels"] = device["max_output_channels"] = 0
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["title"] == "No virtual cable found")
+        assert "Speakers" in note["text"] and "vb-audio.com" in note["text"]
+        assert b.last("engine_state_changed")["state"] == "running"  # it runs all the same: the player can listen to it
+        for _ in range(2):  # said once: from now on it is what the player has
+            b.call("toggle_engine")
+        pump(timeout=0.2)
+        assert len([n for n in b.notes("warning") if n["title"] == "No virtual cable found"]) == 1
+    finally:
+        b.close()
+
+
+def test_the_games_end_of_the_cable_picked_as_the_microphone_is_told(bridge):
+    """CABLE Output is in the microphone list and its name invites it: V-COMMS heard its own output, not the player."""
+    title = "That is not your microphone"
+    bridge.call("select_device", "input", 0)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    pump(timeout=0.1)
+    assert not [n for n in bridge.notes("warning") if n["title"] in (title, "No virtual cable found")]
+    bridge.call("select_device", "input", 3)
+    assert "pick the microphone you talk into" in bridge.wait("notify", where=lambda n: n["title"] == title)["text"]
+    bridge.call("toggle_engine")
+    bridge.call("select_device", "output", 1)  # the speakers: no loop
+    pump(timeout=0.1)
+    assert len([n for n in bridge.notes("warning") if n["title"] == title]) == 1
+    # a buffer size picked while the engine runs: the box changes, the sound does not
+    bridge.call("set_block_size", 128)
+    assert not bridge.notes("info")
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", count=2, where=lambda v: v["state"] == "running")
+    bridge.call("set_block_size", 512)
+    bridge.wait("notify", where=lambda n: n["title"] == "Applies at the next start" and "buffer size" in n["text"])
+    bridge.call("set_block_size", 512)
+    bridge.call("set_block_size", 128)  # what is running
+    pump(timeout=0.1)
+    assert len(bridge.notes("info")) == 1
+    bridge.call("toggle_engine")
+
+
+def test_a_microphone_that_sends_only_silence_is_told(isolated_home, fake_sd, qapp, watched_by_hand, monkeypatch):
+    """Muted in Windows, with its own button, or kept from V-COMMS by Windows' privacy settings, a microphone opens like
+    any other and sends silence: the window said Live, and nobody heard the player."""
+    import engine_bridge
+    import winintegration as wi
+
+    monkeypatch.setattr(engine_bridge, "MIC_SILENT_AFTER_S", 0.05, raising=False)
+    privacy, title = ["ok"], "Nothing comes from your microphone"
+    monkeypatch.setattr(wi, "mic_privacy", lambda: privacy[0])
+    rng = np.random.default_rng(1)
+
+    def listen(b, level):
+        stream = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        for _ in range(3):
+            stream.run_block((level * rng.standard_normal((256, stream.kwargs["channels"][0]))).astype(np.float32))
+            time.sleep(0.03)
+        stream.run_block(np.zeros((256, stream.kwargs["channels"][0]), np.float32))
+        b.call("_check_audio_alive")
+        pump(timeout=0.1)
+        return [n["text"] for n in b.notes("warning") if n["title"] == title]
+
+    def restart(b):
+        starts = len(b.got["engine_state_changed"])
+        b.call("toggle_engine")
+        b.call("toggle_engine")
+        assert pump(lambda: len(b.got["engine_state_changed"]) >= starts + 3 and b.obj.engine.is_running)
+
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert listen(b, 3e-5) == []  # the noise of a quiet, open microphone (-90 dBFS)
+        restart(b)
+        told = listen(b, 0.0)
+        assert len(told) == 1 and "Microphone (Realtek Audio) has sent only silence" in told[0] and "mute button" in told[0]
+        assert len(listen(b, 0.0)) == 1  # once per start
+        assert len(listen(b, 0.1)) == 1  # it sounds after all: one that is silent until somebody talks
+        restart(b)
+        assert len(listen(b, 0.0)) == 1  # ... and is not told about again
+        privacy[0] = "desktop_apps_off"
+        restart(b)
+        told = listen(b, 0.0)
+        assert len(told) == 2 and "Let desktop apps access your microphone" in told[1]
+        b.call("toggle_engine")
+        fake_sd.fail_open = "Error starting stream: Unanticipated host error [PaErrorCode -9999]: 'UNKNOWN ERROR'"
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["title"] == "Couldn't start the audio engine")
+        assert "Let desktop apps access your microphone" in note["text"]
+    finally:
+        fake_sd.fail_open = ""
+        b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_voice_that_breaks_up_is_told_once_with_what_helps(isolated_home, fake_sd, qapp, watched_by_hand, monkeypatch, seed):
+    """A game that takes all of the processor: blocks of the voice come too late, the team hears crackling, and the only
+    sign of it was a number on the Live page. Not told for a few of them, or for one burst (a map being loaded)."""
+    import engine_bridge
+
+    rng = np.random.default_rng(seed)
+    now = [time.monotonic()]
+
+    class Clock:
+        monotonic = staticmethod(lambda: now[0])
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    b = Bridge()
+    try:
+        b.wait("ready")
+        stable, block = bool(seed % 2), int(rng.choice([128, 256, 512]))
+        b.call("set_flag", "stability_buffer", stable)
+        b.call("set_block_size", block)
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        monkeypatch.setattr(engine_bridge, "time", Clock())
+        engine = b.obj.engine
+
+        def seconds(dropouts):
+            for n in dropouts:
+                engine.stalls += int(n)
+                now[0] += 1.0
+                QMetaObject.invokeMethod(b.obj, "_check_audio_alive", Qt.ConnectionType.BlockingQueuedConnection)
+            pump(timeout=0.05)
+            return [n["text"] for n in b.notes("warning") if n["title"] == "Your voice is breaking up"]
+
+        rare = np.zeros(180)
+        rare[rng.integers(0, 10) :: int(rng.integers(9, 20))] = 1  # up to 7 in a minute
+        burst = np.zeros(90)
+        burst[rng.integers(0, 60) :][: rng.integers(1, 6)] = rng.integers(3, 12)
+        assert seconds(rare) == [] and seconds(np.zeros(61)) == [] and seconds(burst) == [] and seconds(np.zeros(61)) == []
+        busy = rng.permutation(np.r_[np.ones(20), np.zeros(25)])
+        told = seconds(busy)
+        assert len(told) == 1 and "crackling" in told[0]
+        wanted = "Stability buffer in Settings" if not stable else "larger buffer size" if block < 512 else "Close programs"
+        assert wanted in told[0], told
+        assert len(seconds(np.ones(100))) == 1  # once per start
+        monkeypatch.setattr(engine_bridge, "time", time)
+        b.call("toggle_engine")
+        b.call("toggle_engine")
+        assert pump(lambda: len([v for v in b.got["engine_state_changed"] if v["state"] == "running"]) == 2)
+        monkeypatch.setattr(engine_bridge, "time", Clock())
+        assert len(seconds(np.zeros(5))) == 1  # (what was counted before the new start is not counted again)
+        assert len(seconds(busy)) == 2
+    finally:
+        monkeypatch.setattr(engine_bridge, "time", time)
+        b.close()
+
+
+def talking(seconds, db, rng, sr=48000, hz=None):
+    """A voice (gliding pitch, harmonics, syllables with pauses between them) at this level, on a microphone's noise."""
+    t = np.arange(int(seconds * sr)) / sr
+    f0 = (hz or rng.uniform(90.0, 230.0)) * 2 ** (0.12 * np.sin(2 * np.pi * rng.uniform(0.3, 0.8) * t + rng.uniform(0, 6)))
+    phase = 2 * np.pi * np.cumsum(f0) / sr
+    x = sum(np.sin(k * phase + rng.uniform(0, 6)) / k for k in range(1, 16))
+    x *= np.clip(1.5 * np.sin(np.pi * rng.uniform(2.0, 3.0) * t) ** 2 - 0.3, 0.0, 1.0)
+    x *= 10 ** (db / 20) / np.sqrt(np.mean(x[np.abs(x) > 0.05 * np.abs(x).max()] ** 2))
+    return (x + 10 ** (-78 / 20) * rng.standard_normal(len(t))).astype(np.float32)
+
+
+@pytest.fixture
+def gate_by_hand(watched_by_hand, monkeypatch):
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "GATE_LOOK_MS", 10_000_000, raising=False)
+
+    def listen(b, sound):
+        """Plays this into the microphone and looks at the gate 10 times a second; returns what the player was told."""
+        stream = [s for s in b.sd.streams if s.kind == "duplex"][-1]
+        at_once = Qt.ConnectionType.BlockingQueuedConnection  # (each look at what was just played, not at what follows)
+        QMetaObject.invokeMethod(b.obj, "_check_audio_alive", at_once)
+        for n, i in enumerate(range(0, len(sound) - 255, 256)):
+            stream.run_block(np.repeat(sound[i : i + 256, None], stream.kwargs["channels"][0], axis=1))
+            if n % 19 == 18:
+                QMetaObject.invokeMethod(b.obj, "_look_at_gate", at_once)
+        pump(timeout=0.05)
+        return [n["text"] for n in b.notes("warning") if n["title"] == "Your microphone is very quiet"]
+
+    return listen
+
+
+def test_a_voice_that_stays_under_the_noise_gate_is_told(isolated_home, fake_sd, qapp, gate_by_hand):
+    """A microphone turned far down in Windows: the input meter moved, the window said Live, and the noise gate took
+    every word for background noise. Only the audio path test ever said so."""
+    rng = np.random.default_rng(3)
+    b = Bridge()
+    b.sd = fake_sd
+
+    def start():
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+
+    try:
+        b.wait("ready")
+        start()
+        told = gate_by_hand(b, talking(16.0, -62.0, rng))
+        assert len(told) == 1 and "Raise the volume of Microphone (Realtek Audio)" in told[0]
+        assert b.obj._gate_through + b.obj._gate_kept >= 40  # it was judged, and is not again at this start
+        b.call("toggle_engine")
+        start()
+        assert len(gate_by_hand(b, talking(16.0, -62.0, rng))) == 1  # they know (same microphone, same gate)
+        b.call("set_param", "gate_threshold_db", -50.0)
+        b.call("toggle_engine")
+        start()
+        assert len(gate_by_hand(b, talking(16.0, -62.0, rng))) == 2
+    finally:
+        b.close()
+
+
+FEMALE = [name for name in eng.TACTICAL_PRESETS if name.startswith("Female")]
+
+
+@pytest.fixture
+def fit_by_hand(watched_by_hand, monkeypatch):
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "FIT_LOOK_MS", 10_000_000, raising=False)
+
+    def talk(b, sound):
+        """Plays this into the microphone while Fit to my voice listens, 20 looks a second."""
+        stream = [s for s in b.sd.streams if s.kind == "duplex"][-1]
+        for n, i in enumerate(range(0, len(sound) - 255, 256)):
+            stream.run_block(np.repeat(sound[i : i + 256, None], stream.kwargs["channels"][0], axis=1))
+            if n % 9 == 8:
+                QMetaObject.invokeMethod(b.obj, "_listen_for_pitch", Qt.ConnectionType.BlockingQueuedConnection)
+                if not b.obj._fit_timer.isActive():
+                    break
+        pump(timeout=0.05)
+
+    return talk
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_the_voices_are_fitted_to_the_players_own_pitch(isolated_home, fake_sd, qapp, fit_by_hand, seed):
+    """The female voices went up by the same step for everybody: a man who talks at 80 Hz came out at 109 Hz on Female
+    Natural, a man's voice with a woman's formants."""
+    rng = np.random.default_rng(seed)
+    hz = float(rng.uniform(80.0, 220.0))
+    t = np.arange(48000 * 8) / 48000
+    glide = 2 ** (0.05 * np.sin(2 * np.pi * rng.uniform(0.4, 0.9) * t))
+    phase = 2 * np.pi * np.cumsum(hz * glide) / 48000
+    x = sum(np.sin(k * phase + rng.uniform(0, 6)) / k for k in range(1, 16))
+    x *= np.clip(1.5 * np.sin(np.pi * 2.5 * t) ** 2 - 0.3, 0.0, 1.0) * 0.05
+    x = (x + 1e-4 * rng.standard_normal(len(t))).astype(np.float32)
+    first = str(rng.choice(FEMALE))
+    b = Bridge()
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        b.call("apply_preset", first)
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        b.call("fit_voice")
+        assert b.wait("fit_state") == {"running": True, "heard": 0.0}
+        fit_by_hand(b, x)
+        assert "You talk at about" in b.wait("notify", where=lambda n: n["title"] == "Fitted to your voice")["text"]
+        assert b.last("fit_state")["running"] is False
+        assert abs(12 * np.log2(b.obj._own_pitch / hz)) < 0.6
+
+        def lands_at():
+            return hz * 2 ** (b.obj.engine.dsp._snapshot.params.pitch_semitones / 12)
+
+        aims = {"Female Natural (Clear)": 200, "Female Bright (Young)": 220, "Female Husky (Low)": 175, "Female Cute (Airy)": 240}
+        for name in [first, *FEMALE]:  # the one it was fitted on, and the others once picked
+            if name != b.obj.config.active_preset:
+                b.call("apply_preset", name)
+                assert pump(lambda: b.last("preset_changed") == name)
+                pump(timeout=0.02)
+            reach = float(np.clip(aims[name], hz * 2 ** (2 / 12), hz * 2))  # (2 to 12 semitones up)
+            assert abs(12 * np.log2(lands_at() / reach)) < 0.7, (name, hz, lands_at())
+            assert b.last("params_changed")["pitch_semitones"] == b.obj.config.current_params.pitch_semitones
+        b.call("apply_preset", "Tactical Comms (Radio)")  # aims at no pitch
+        b.wait("preset_changed", where=lambda v: v.startswith("Tactical"))
+        assert b.obj.config.current_params.pitch_semitones == 0.0
+        b.call("apply_preset", "Female Cute (Airy)")
+        fitted = b.obj._own_pitch
+    finally:
+        b.close()
+    b = Bridge()  # the next launch
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        assert b.obj._own_pitch == pytest.approx(fitted)
+        b.call("reset_to_preset")
+        b.wait("preset_changed", count=2)
+        assert b.obj.config.current_params.pitch_semitones == 8.0 and b.obj._own_pitch is None
+        b.call("apply_preset", "Female Natural (Clear)")
+        b.wait("preset_changed", where=lambda v: v == "Female Natural (Clear)")
+        assert b.obj.config.current_params.pitch_semitones == 5.5
+    finally:
+        b.close()
+
+
+def room_noise(kind, seconds, db, rng, sr=48000):
+    """The noise of a room at this level: hiss, a PC's fan, or mains hum."""
+    n = int(seconds * sr)
+    if kind == "hum":
+        x = sum(np.sin(2 * np.pi * 50 * k * np.arange(n) / sr + k) / k ** 0.7 for k in range(1, 9))
+    else:
+        x = rng.standard_normal(n + 4096)
+        if kind == "fan":
+            spectrum = np.fft.rfft(x)
+            x = np.fft.irfft(spectrum / np.maximum(np.arange(len(spectrum)) * sr / len(x), 60.0), len(x))
+        x = x[2048 : 2048 + n]
+    return (x * 10 ** (db / 20) / np.sqrt(np.mean(x**2))).astype(np.float32)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_the_noise_gate_is_fitted_to_the_players_voice_and_room(isolated_home, fake_sd, qapp, fit_by_hand, seed):
+    """Every voice's gate opens at -52 or -54 dB. The noise of a room over that went out between the words, through the
+    pitch shifter; and of a quiet microphone's words a part did not get through."""
+    rng = np.random.default_rng(seed)
+    voice_db, preset = float(rng.uniform(-50.0, -22.0)), list(eng.TACTICAL_PRESETS)[seed % 8]
+    kind, room_db = ("hiss", "fan", "hum")[seed % 3], voice_db - float(rng.uniform(26.0, 45.0))
+    said, room = talking(9.0, voice_db, rng), room_noise(kind, 9.0, room_db, rng)
+    b = Bridge()
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        b.call("apply_preset", preset)
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        fit_by_hand(b, said + room)
+        told = b.wait("notify", where=lambda n: n["title"] == "Fitted to your voice")
+        params, before = b.obj.config.current_params, eng.TACTICAL_PRESETS[preset].gate_threshold_db
+
+        def gets_through(sound):
+            dsp = eng.RealTimeDSPChain(48000)
+            dsp.update_parameters(params)
+            blocks = sound[: len(sound) // 256 * 256].reshape(-1, 256)
+            opened = [dsp.process_block(block) is not None and dsp._gate_open for block in blocks]
+            return np.array(opened), np.sqrt(np.mean(blocks**2, axis=1))
+
+        opened, level = gets_through(said + room)
+        words = np.sqrt(np.mean(said[: len(opened) * 256].reshape(-1, 256) ** 2, axis=1))
+        words = words > 10 ** ((voice_db - 14.0) / 20)
+        assert words.sum() > 300 and opened[words].mean() > 0.97, (preset, voice_db, kind, room_db, params.gate_threshold_db)
+        assert gets_through(room)[0][8:].mean() < 0.05, (preset, voice_db, kind, room_db, params.gate_threshold_db)
+        gate = params.gate_threshold_db
+        if gate == before:
+            assert "fits your voice and your room as it is" in told["text"] and b.obj._own_gate is None
+        else:
+            assert f"The noise gate went from {before:.0f} to {gate:.0f} dB, {'over' if gate > before else 'so that'}" in told["text"]
+            assert b.last("params_changed")["gate_threshold_db"] == gate == b.obj._own_gate
+            other = list(eng.TACTICAL_PRESETS)[(seed + 3) % 8]
+            b.call("apply_preset", other)  # the player's room, whichever voice they pick
+            assert pump(lambda: b.obj.config.active_preset == other) and b.obj.config.current_params.gate_threshold_db == gate
+            b.call("reset_to_preset")
+            assert pump(lambda: b.obj._own_gate is None)
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_quiet_microphone_is_turned_up(isolated_home, fake_sd, qapp, fit_by_hand, seed):
+    """At -45 dBFS a player went out a quarter as loud as the others, however they set the voice, and Radio lost its
+    overdrive. Turned up by Fit to my voice, for that microphone only."""
+    rng = np.random.default_rng(seed)
+    quiet = seed % 4 != 3
+    level = float(rng.uniform(-50.0, -36.0) if quiet else rng.uniform(-27.0, -20.0))
+    preset = list(eng.TACTICAL_PRESETS)[seed % 8]
+    sound = talking(10.0, level, rng)
+    b = Bridge()
+    b.sd = fake_sd
+
+    def goes_out():
+        stream = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        channels = stream.kwargs["channels"][0]
+        out = [stream.run_block(np.repeat(sound[i : i + 256, None], channels, axis=1))[:, 0] for i in range(0, 48000 * 3, 256)]
+        out = np.concatenate(out)
+        return 20 * np.log10(np.sqrt(np.mean(out[np.abs(out) > 0.05 * np.abs(out).max()] ** 2)))
+
+    try:
+        b.wait("ready")
+        b.call("apply_preset", preset)
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        before = goes_out()
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        fit_by_hand(b, sound)
+        told = b.wait("notify", where=lambda n: n["title"] == "Fitted to your voice")["text"]
+        engine, boost = b.obj.engine, 20 * np.log10(b.obj.engine.dsp.boost)
+        assert ("Your microphone is quiet, so your voice is turned up by" in told) == quiet
+        if not quiet:
+            assert boost == 0.0 and abs(goes_out() - before) < 3.0
+            return
+        assert 3.0 < boost < 18.01 and level + boost > -36.0 and level + boost < -20.0
+        assert -36.0 < goes_out() < -14.0, (preset, level, boost)
+        engine.renew_effects()  # (as after a failure)
+        assert 20 * np.log10(engine.dsp.boost) == pytest.approx(boost)
+        b.call("select_device", "input", 5)  # the headset's microphone is not known to be quiet
+        assert pump(lambda: b.obj._selected["input"] == 5 and engine.dsp.boost == 1.0)
+        b.call("select_device", "input", 0)
+        assert pump(lambda: engine.dsp.boost > 1.4)
+    finally:
+        b.close()
+    b = Bridge()  # the next launch, which starts the engine by itself
+    try:
+        b.wait("ready")
+        assert pump(lambda: b.obj.engine.is_running)
+        assert 20 * np.log10(b.obj.engine.dsp.boost) == pytest.approx(boost)
+        b.call("reset_to_preset")
+        assert pump(lambda: b.obj.engine.dsp.boost == 1.0)
+        b.call("toggle_engine")
+        b.call("toggle_engine")
+        assert pump(lambda: len([v for v in b.got["engine_state_changed"] if v["state"] == "running"]) >= 2)
+        assert b.obj.engine.dsp.boost == 1.0
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_microphone_turned_up_later_is_not_turned_up_twice(isolated_home, fake_sd, qapp, gate_by_hand, monkeypatch, seed):
+    """The player raised the quiet microphone's volume in Windows after Fit to my voice had turned their voice up (the
+    message about it names both): the team heard them up to 15 dB louder than the others from then on."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "LOUD_LOOKS", 60)  # (10 s of talking instead of a minute)
+    rng = np.random.default_rng(seed)
+    level = float(rng.uniform(-48.0, -40.0))
+    raised = float(rng.uniform(14.0, 20.0))
+    b = Bridge()
+    b.sd = fake_sd
+    calm, shout = talking(5.0, level, rng, hz=130.0), talking(2.0, level + 10.0, rng, hz=190.0)
+    loud = talking(11.0, level + raised, rng, hz=130.0)
+    try:
+        b.wait("ready")
+        boost = eng.fitted_boost(level)
+        b.obj._own_boost = (b.obj._label_for("input"), boost)  # Fit to my voice, some time ago
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        engine = b.obj.engine
+        for sound in (calm, shout, calm):
+            gate_by_hand(b, sound)
+        assert len(b.obj._loud_looks) == 60
+        assert 20 * np.log10(engine.dsp.boost) == pytest.approx(boost)  # some shouting is no louder microphone
+        gate_by_hand(b, loud)
+        gate_by_hand(b, loud)
+        now = 20 * np.log10(engine.dsp.boost)
+        assert level + raised + now < -20.0 and now <= boost - 8.0, (level, raised, now)
+        kept = json.loads(b.obj._settings.value("voice/own_boost") or "[\"\", 0.0]")
+        assert kept[1] == pytest.approx(now, abs=0.06)
+    finally:
+        b.close()
+
+
+def test_a_fit_in_too_much_noise_says_so(isolated_home, fake_sd, qapp, fit_by_hand):
+    rng = np.random.default_rng(5)
+    b = Bridge()
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        sound = talking(12.0, -25.0, rng) + room_noise("fan", 12.0, -36.0, rng)
+        fit_by_hand(b, sound[: 48000 * 2])
+        b.call("set_flag", "mic_muted", True)  # muted for a moment meanwhile: that silence is not the room's
+        assert pump(lambda: b.obj.config.mic_muted)
+        fit_by_hand(b, sound[48000 * 2 : 48000 * 3])
+        b.call("set_flag", "mic_muted", False)
+        assert pump(lambda: not b.obj.config.mic_muted)
+        fit_by_hand(b, sound[48000 * 3 :])
+        told = b.wait("notify", where=lambda n: n["title"] == "Fitted to your voice")
+        assert told["level"] == "warning" and "a lot of noise in your room" in told["text"]
+        assert -45.0 <= b.obj.config.current_params.gate_threshold_db <= -32.0
+    finally:
+        b.close()
+
+
+def test_with_the_ai_voice_on_only_the_gate_is_fitted(isolated_home, fake_sd, qapp, fit_by_hand, onnx_models):
+    rng = np.random.default_rng(6)
+    b = Bridge()
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        b.call("apply_preset", "Female Natural (Clear)")
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        b.call("load_onnx_model", str(onnx_models["direct"]))
+        b.wait("onnx_changed", where=lambda v: v["enabled"], timeout=20)
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        fit_by_hand(b, talking(9.0, -25.0, rng) + room_noise("fan", 9.0, -52.0, rng))
+        told = b.wait("notify", where=lambda n: n["title"] == "Fitted to your voice")["text"]
+        assert told.startswith("The noise gate went from -54 to -4") and "Hz" not in told
+        assert b.obj.config.current_params.pitch_semitones == 5.5 and b.obj._own_pitch is None
+    finally:
+        b.close()
+
+
+def test_fit_to_my_voice_says_what_it_needs(isolated_home, fake_sd, qapp, fit_by_hand, monkeypatch):
+    import engine_bridge
+
+    b = Bridge()
+    b.sd = fake_sd
+    silence = np.zeros(48000, np.float32)
+    try:
+        b.wait("ready")
+        b.call("apply_preset", "Deep Shadow (Omen)")
+        b.call("fit_voice")
+        b.wait("notify", where=lambda n: n["title"] == "Start the audio engine first")
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        b.call("set_flag", "mic_muted", True)
+        b.call("fit_voice")
+        b.wait("notify", where=lambda n: n["title"] == "Your microphone is muted")
+        b.call("set_flag", "mic_muted", False)
+        assert b.got["fit_state"] == []
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        b.call("fit_voice")  # pressed again: stops listening
+        b.wait("fit_state", where=lambda v: v["running"] is False)
+        assert not b.obj._fit_timer.isActive()
+        monkeypatch.setattr(engine_bridge, "FIT_WAIT_S", 0.05)
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        time.sleep(0.06)
+        fit_by_hand(b, silence)
+        b.wait("notify", where=lambda n: n["title"] == "Didn't hear enough of you")
+        monkeypatch.setattr(engine_bridge, "FIT_WAIT_S", 20.0)
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        b.call("toggle_engine")  # stopped meanwhile
+        assert pump(lambda: not b.obj.engine.is_running)
+        QMetaObject.invokeMethod(b.obj, "_listen_for_pitch", Qt.ConnectionType.BlockingQueuedConnection)
+        assert not b.obj._fit_timer.isActive() and b.obj._own_pitch is None
+        assert b.obj.config.current_params.pitch_semitones == -4.2
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_only_a_voice_that_stays_under_the_noise_gate_is_told(isolated_home, fake_sd, qapp, gate_by_hand, seed):
+    """Not for a voice that gets through, and not for breath, keys, hum or hiss under the gate while nobody talks."""
+    rng = np.random.default_rng(seed)
+    n = 48000 * 12
+    t, quiet = np.arange(n) / 48000, 10 ** (rng.uniform(-70.0, -60.0) / 20)
+    noise = rng.standard_normal(n)
+    kind = ("voice", "breath", "keys", "hum", "muted")[seed % 5]
+    if kind == "voice":
+        sound = talking(12.0, float(rng.uniform(-46.0, -15.0)), rng)
+    elif kind == "breath":
+        sound = quiet * 3 * np.convolve(noise, np.hanning(40) / 20, "same") * np.maximum(0.0, np.sin(2 * np.pi * 0.25 * t)) ** 2
+    elif kind == "keys":
+        sound = quiet * 3 * noise * np.exp(-np.modf(t * rng.uniform(4, 9))[0] * 60)
+    elif kind == "hum":
+        sound = quiet * (np.sin(2 * np.pi * rng.choice([100, 120, 150]) * t) + 0.5 * np.sin(2 * np.pi * 50 * t)) + quiet / 30 * noise
+    else:
+        sound = talking(12.0, -62.0, rng)
+    b = Bridge()
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        if kind == "muted":
+            b.call("set_flag", str(rng.choice(["mic_muted", "bypass_effects"])), True)
+        assert gate_by_hand(b, (sound + 1e-5 * noise).astype(np.float32)) == []
+        assert (b.obj._gate_through + b.obj._gate_kept >= 40) == (kind == "voice")  # (else still waiting to hear one)
+        assert b.obj._gate_timer.isActive()  # (nobody was quiet for long, or nobody talked)
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_player_is_told_once_that_a_voice_can_suit_them_better(isolated_home, fake_sd, qapp, gate_by_hand, seed):
+    """A man who talks at 100 Hz came out at 137 Hz on Female Natural, a man's pitch on a woman's voice, and Fit to my voice
+    was a button on another page that nothing led to."""
+    rng = np.random.default_rng(seed)
+    hz, preset = float(rng.uniform(80.0, 220.0)), str(rng.choice(list(eng.TACTICAL_PRESETS)))
+    params = eng.TACTICAL_PRESETS[preset]
+    fitted = eng.fitted_pitch(params, hz)
+    off = 0.0 if fitted is None else abs(fitted - params.pitch_semitones)
+    if 1.0 < off < 3.0:  # (too close to the 2 semitones for the glides in this voice)
+        hz *= 0.8
+        off = abs(eng.fitted_pitch(params, hz) - params.pitch_semitones)
+    first = ("start on it", "pick it later", "pitch by hand", "already fitted")[seed % 4]
+    b = Bridge()
+    b.sd = fake_sd
+
+    def told():
+        return [n["text"] for n in b.notes("info") if n["title"].endswith("can suit you better")]
+
+    try:
+        b.wait("ready")
+        b.call("apply_preset", "Tactical Comms (Radio)" if first == "pick it later" else preset)
+        if first == "pitch by hand":
+            b.call("set_param", "pitch_semitones", params.pitch_semitones + 0.4)
+            assert pump(lambda: not b.obj._pending and b.obj.config.current_params.pitch_semitones != params.pitch_semitones)
+        elif first == "already fitted":
+            b.obj._own_pitch = hz
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        gate_by_hand(b, talking(10.0, -24.0, rng, hz=hz))
+        assert abs(12 * np.log2(b.obj._talks_at / hz)) < 0.8
+        if first == "pick it later":
+            assert told() == []
+            b.call("apply_preset", preset)
+            b.wait("preset_changed", where=lambda v: v == preset)
+        wanted = first in ("start on it", "pick it later") and off > 2.0
+        assert len(told()) == wanted, (preset, hz, off)
+        if wanted:
+            assert f"You talk at about {b.obj._talks_at:.0f} Hz" in told()[0] and "press Fit to my voice" in told()[0]
+            b.call("apply_preset", "Tactical Comms (Radio)")
+            b.call("apply_preset", preset)
+            b.wait("preset_changed", where=lambda v: v == preset, count=2)
+            assert len(told()) == 1
+    finally:
+        b.close()
+    if wanted:
+        b = Bridge()  # the next launch
+        b.sd = fake_sd
+        try:
+            b.wait("ready")
+            assert pump(lambda: b.obj.engine.is_running)
+            gate_by_hand(b, talking(10.0, -24.0, rng, hz=hz))
+            assert b.obj._talks_at and told() == []
+        finally:
+            b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_microphone_that_cuts_the_voice_off_is_told(isolated_home, fake_sd, qapp, gate_by_hand, seed):
+    """Turned up too far in Windows, a microphone cuts the top off every loud word, and all voices sounded rough for it,
+    with nothing to say why. A loud voice that stays just under full scale is fine."""
+    rng = np.random.default_rng(seed)
+    over = float(rng.uniform(7.0, 16.0) if seed % 2 else rng.uniform(-9.0, -0.3))  # its loudest peak over full scale (dB)
+    sound = talking(11.0, -20.0, rng, hz=145.0)
+    sound = np.clip(sound / np.abs(sound).max() * 10 ** (over / 20), -1.0, 1.0).astype(np.float32)
+    b = Bridge()
+    b.sd = fake_sd
+
+    def told():
+        return [n["text"] for n in b.notes("warning") if n["title"] == "Your microphone is too loud"]
+
+    try:
+        b.wait("ready")
+        b.call("apply_preset", str(rng.choice(list(eng.TACTICAL_PRESETS))))
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        gate_by_hand(b, sound)
+        assert b.obj._talks_at  # it was judged
+        assert len(told()) == seed % 2, (over, b.obj._gate_cut_off)
+        if seed % 2:
+            assert told()[0].startswith("Microphone (Realtek Audio) is turned up so far")
+            b.call("toggle_engine")
+            b.call("toggle_engine")
+            assert pump(lambda: len([s for s in fake_sd.streams if s.kind == "duplex"]) == 2 and b.obj.engine.is_running)
+            gate_by_hand(b, sound)
+            assert len(told()) == 1  # they know
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_room_that_is_louder_than_the_noise_gate_is_told(isolated_home, fake_sd, qapp, gate_by_hand, seed):
+    """A fan at -48 dBFS went out all the time, through the pitch shifter, and only the team knew. Not told for a room
+    under the gate, nor for what is no steady noise."""
+    rng = np.random.default_rng(seed)
+    kind, loud = ("hiss", "fan", "hum")[seed % 3], seed % 4 != 3
+    room = room_noise(kind, 10.8, float(rng.uniform(-46.0, -36.0) if loud else rng.uniform(-75.0, -64.0)), rng)
+    title = "Your team hears the noise of your room"
+    b = Bridge()
+    b.sd = fake_sd
+
+    def start():
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+
+    def told():
+        return [n["text"] for n in b.notes("warning") if n["title"] == title]
+
+    try:
+        b.wait("ready")
+        start()
+        gate_by_hand(b, talking(10.0, -24.0, rng) + room[: 48000 * 10])  # the pauses between the words are not enough
+        assert told() == [] and b.obj._gate_timer.isActive()
+        gate_by_hand(b, room)
+        assert len(told()) == loud
+        assert not b.obj._gate_timer.isActive()  # both judged
+        if loud:
+            assert "Microphone (Realtek Audio) picks up a steady noise" in told()[0] and "Fit to my voice" in told()[0]
+        if seed >= 8:
+            return
+        b.call("toggle_engine")
+        start()
+        gate_by_hand(b, room)
+        assert len(told()) == loud  # they know
+    finally:
+        b.close()
+    b = Bridge()  # the next launch starts the engine by itself
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        assert pump(lambda: b.obj.engine.is_running)
+        gate_by_hand(b, room)
+        assert told() == []
+        b.call("set_param", "gate_threshold_db", -60.0)  # moved, and still under the noise
+        b.call("toggle_engine")
+        start()
+        gate_by_hand(b, room)
+        assert len(told()) == loud
+    finally:
+        b.close()
+
+
 def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_sd):
     """Picking the cable or headphones that will not open, while Hear Myself plays, used to go silent with no word."""
     bridge.call("set_flag", "hear_myself", True)
@@ -268,12 +1036,42 @@ def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_s
     assert bridge.obj.engine.monitor_stream is None
     fake_sd.fail_open = "Device in use"
     bridge.call("select_device", "monitor", 4)  # headphones that refuse to open
-    bridge.wait("notify", where=lambda n: n["title"] == "Couldn't open monitor")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Hear Myself couldn't open your headphones")
+    assert "Headphones" in note["text"] and "still hears you" in note["text"]
     fake_sd.fail_open = ""
+    fake_sd.busy = {4}  # a music program holds them on its own: say that, not to plug them in
+    bridge.call("set_flag", "hear_myself", False)
+    bridge.call("set_flag", "hear_myself", True)
+    note = bridge.wait("notify", count=2, where=lambda n: n["title"] == "Hear Myself couldn't open your headphones")
+    assert "Another program is using this device" in note["text"]
+    fake_sd.busy = set()
     bridge.call("select_device", "monitor", 4)
     assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
     assert bridge.obj.engine.monitor_stream.kwargs["device"] == 4
     bridge.call("toggle_engine")
+
+
+def test_hear_myself_on_the_device_the_running_engine_still_plays_to_says_what_helps(bridge, tmp_path):
+    """A profile's devices apply at the next start. Its headphones, until then the output, "couldn't be opened": check that
+    they are plugged in."""
+    profile = str(tmp_path / "cable.json")
+    bridge.call("select_device", "monitor", 1)
+    bridge.call("set_flag", "hear_myself", True)
+    bridge.call("save_profile", profile)  # the cable is the output, the speakers are for Hear Myself
+    bridge.wait("notify", where=lambda n: n["title"] == "Profile saved")
+    bridge.call("select_device", "output", 1)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    assert bridge.obj.engine.primary_stream.kwargs["device"][1] == 1
+    bridge.call("load_profile", profile)
+    note = bridge.wait("notify", where=lambda n: "needs a restart" in n["title"])
+    assert "Speakers" in note["text"] and "Stop and start the engine" in note["text"]
+    assert not any("couldn't open" in n["title"] for n in bridge.got["notify"])
+    bridge.call("toggle_engine")
+    bridge.call("toggle_engine")
+    assert pump(lambda: bridge.obj.engine.monitor_stream is not None)
+    streams = bridge.obj.engine.primary_stream, bridge.obj.engine.monitor_stream
+    assert streams[0].kwargs["device"][1] == 2 and streams[1].kwargs["device"] == 1
 
 
 def test_switching_hear_myself_off_lets_the_fade_out_play(bridge):
@@ -391,6 +1189,74 @@ def test_the_engine_starts_again_by_itself_once_its_device_is_back(isolated_home
         b.close()
 
 
+def test_a_launch_without_the_windows_audio_service_says_so_and_recovers(isolated_home, qapp, monkeypatch):
+    """The service stopped or still starting at launch: the window opens, says why there are no devices, and Rescan or
+    Start look again."""
+    from fakes import FakeSoundDevice
+
+    why = "Windows' sound system does not answer. The Windows Audio service is not running. Restart the PC."
+    sd, up = FakeSoundDevice(), []
+
+    def load():
+        if up and not eng.SOUNDDEVICE_AVAILABLE:
+            eng.sd, eng.SOUNDDEVICE_AVAILABLE, eng.sound_system_error = sd, True, ""
+        return eng.SOUNDDEVICE_AVAILABLE
+
+    for name, value in (("sd", None), ("SOUNDDEVICE_AVAILABLE", False), ("sound_system_error", why),
+                        ("load_sound_system", load)):
+        monkeypatch.setattr(eng, name, value)
+    b = Bridge()
+    try:
+        assert b.wait("notify", where=lambda n: n["title"] == "No sound devices")["text"] == why
+        assert b.last("devices_changed")["inputs"] == []
+        b.call("toggle_engine")
+        assert b.wait("notify", where=lambda n: n["title"] == "Couldn't start the audio engine")["text"] == why
+        b.call("rescan_devices")
+        b.wait("notify", count=2, where=lambda n: n["title"] == "No sound devices")
+        assert not b.notes("info")
+        up.append(True)  # the service is back
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        assert sd.streams[-1].kwargs["device"] == (0, 2)
+        b.call("toggle_engine")
+        assert pump(lambda: b.last("engine_state_changed")["state"] == "stopped")
+    finally:
+        b.close()
+
+
+def test_a_sound_system_that_does_not_come_back_is_no_error_at_every_look(bridge, fake_sd, watched_by_hand, monkeypatch):
+    """PortAudio is restarted to find a device again. With the Windows Audio service down it stayed shut down, and asking
+    it for the devices raised: "Something went wrong" at every try, and Start and Rescan did nothing."""
+    down = [True]
+
+    def initialize():
+        if down:
+            raise RuntimeError("Error initializing PortAudio: 'AUDCLNT_E_SERVICE_NOT_RUNNING' [WASAPI error]")
+        fake_sd.initialized = True
+
+    def query_devices(device=None, _real=fake_sd.query_devices):
+        assert fake_sd.initialized, "PortAudio not initialized [PaErrorCode -10000]"
+        return _real(device)
+
+    monkeypatch.setattr(fake_sd, "_initialize", initialize)
+    monkeypatch.setattr(fake_sd, "query_devices", query_devices)
+    bridge.call("toggle_engine")
+    bridge.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    _lose_the_device(bridge, fake_sd)
+    for _ in range(3):
+        bridge.call("_check_audio_alive")
+    assert pump(lambda: bridge.last("devices_changed")["inputs"] == [])
+    assert bridge.last("engine_state_changed")["state"] == "waiting"
+    assert [n["title"] for n in bridge.notes("error")] == ["Your audio device stopped"]
+    bridge.call("rescan_devices")
+    note = bridge.wait("notify", where=lambda n: n["title"] == "No sound devices")
+    assert "Windows Audio service is not running" in note["text"]
+    down.clear()  # the service is back
+    bridge.call("_check_audio_alive")
+    bridge.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+    assert bridge.last("engine_state_changed")["state"] == "running" and len(bridge.last("devices_changed")["inputs"]) > 1
+
+
 def test_the_other_of_two_same_microphones_is_not_taken_for_the_unplugged_one(isolated_home, fake_sd, qapp, watched_by_hand):
     """Two USB sound chips with the same name, a webcam and the headset: with the headset unplugged, its name without the
     number is the webcam's, and the voice went out on that one, for good."""
@@ -435,7 +1301,7 @@ def test_a_device_that_does_not_open_leaves_the_old_one_running(bridge, fake_sd,
     engine = bridge.obj.engine
     assert engine.is_running and engine.primary_stream.started
     assert engine.primary_stream.kwargs["device"][0 if role == "input" else 1] == start
-    assert bridge.wait("devices_changed", count=2)["selected"][role] == start  # the box goes back too
+    assert bridge.wait("devices_changed", count=3)["selected"][role] == start  # the box goes back too
     assert getattr(bridge.obj.config, f"{role}_device_name") == now  # and the next launch
     assert bridge.obj._settings.value(f"devices/{role}") == now
     assert bridge.last("engine_state_changed")["state"] == "running"
@@ -635,6 +1501,29 @@ def _add_device(fake_sd, like, name):
 
 def _mic_in_use(fake_sd):
     return [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"][0]
+
+
+def test_start_without_an_output_leaves_the_box_with_what_is_waited_for(isolated_home, fake_sd, qapp, watched_by_hand):
+    """Start while V-COMMS waits for the headset, with no output device there: it goes on waiting, and the Devices page
+    showed another microphone from then on, as if that one were in use."""
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("select_device", "input", 5)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        _lose_the_device(b, fake_sd)
+        fake_sd.devices[5]["max_input_channels"] = 0
+        for device in fake_sd.devices:
+            device["max_output_channels"] = 0
+        b.call("_check_audio_alive")
+        assert pump(lambda: b.last("engine_state_changed")["state"] == "waiting")
+        b.call("toggle_engine")
+        b.wait("notify", where=lambda n: n["title"] == "No output device found")
+        shown = b.last("devices_changed")
+        assert shown["selected"]["input"] is None and shown["missing"]["input"] == HEADSET_MIC_LABEL
+    finally:
+        b.close()
 
 
 @pytest.mark.parametrize("when", ["before", "while waiting"])
@@ -884,6 +1773,119 @@ def test_a_device_picked_while_waiting_is_tried_at_once_and_a_reset_ends_the_wai
         b.close()
 
 
+def test_a_profile_brings_its_devices_at_once(isolated_home, fake_sd, qapp, watched_by_hand, monkeypatch):
+    """A profile loaded while V-COMMS waits for an unplugged headset was tried with the next try, up to 30 s later; and
+    with a headset plugged in since the launch, the profile that names it showed and started another microphone."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_RETRY_S", (60.0,))
+    listed = [dict(d) for d in fake_sd.devices]  # PortAudio lists what was there when it started
+
+    def initialize():
+        fake_sd.initialized = True
+        listed[:] = [dict(d) for d in fake_sd.devices]
+
+    monkeypatch.setattr(fake_sd, "_initialize", initialize)
+    monkeypatch.setattr(fake_sd, "query_devices", lambda device=None: listed if device is None else listed[device])
+    path, headset = isolated_home / "desk.json", isolated_home / "headset.json"
+    b = Bridge()
+    try:
+        names = {i: label for i, label in b.obj._inputs}
+        eng.save_profile(eng.AppConfig(input_device_name=names[0]), path)
+        eng.save_profile(eng.AppConfig(input_device_name=names[5]), headset)
+        b.call("select_device", "input", 5)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        fake_sd.devices[5]["max_input_channels"] = 0  # unplugged
+        _lose_the_device(b, fake_sd)
+        b.call("load_profile", str(path))
+        b.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (0, 2)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+        fake_sd.devices[5]["max_input_channels"] = 1  # plugged in again, after the last look at the devices
+        b.call("load_profile", str(headset))
+        b.wait("notify", count=2, where=lambda n: n["title"] == "Profile loaded")
+        assert b.obj._selected["input"] == 5 and b.obj._label_for("input") == names[5]
+    finally:
+        fake_sd.devices[5]["max_input_channels"] = 1
+        b.close()
+
+
+def test_a_reset_fades_the_ai_voice_out(isolated_home, fake_sd, qapp, onnx_models):
+    """The reset took the model away under the voice that was playing: cut off mid-word instead of faded over a block."""
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("load_onnx_model", str(onnx_models["direct"]))
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        stream = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        streamer, had_a_model = b.obj.engine.dsp.onnx_streamer, []
+        process = streamer.process_into
+
+        def spy(x):  # each block of the AI voice: did it still have its model?
+            had_a_model.append(streamer.active)
+            return process(x)
+
+        streamer.process_into = spy
+        silence = np.zeros((256, stream.kwargs["channels"][0]), np.float32)
+        for _ in range(4):
+            stream.run_block(silence)
+        b.call("reset_all", False)
+        assert pump(lambda: not b.obj.config.enable_onnx)
+        time.sleep(0.03)  # (the callback's next block comes a little later, as with any buffer of the driver)
+        deadline = time.monotonic() + 5.0
+        while not any(n["title"] == "Settings reset" for n in b.notes("success")) and time.monotonic() < deadline:
+            stream.run_block(silence)
+            pump(timeout=0.005)
+        assert b.notes("success") and not streamer.active and not b.obj.config.enable_onnx
+        assert len(had_a_model) >= 5 and all(had_a_model), had_a_model
+    finally:
+        b.close()
+
+
+def test_start_with_no_microphone_at_all_goes_on_waiting_for_it(isolated_home, fake_sd, qapp, watched_by_hand):
+    """The headset was the only microphone. Start while V-COMMS waited for it ended the wait with "Please select valid
+    input and output devices.": the window still said waiting, and plugging the headset in started nothing."""
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        name = b.obj._label_for("input").split(" [")[0]
+        plugged_in = [dict(d) for d in fake_sd.devices]
+        _lose_the_device(b, fake_sd)
+        for device in fake_sd.devices:
+            device["max_input_channels"] = 0
+        b.call("_check_audio_alive")
+        b.call("toggle_engine")
+        note = b.wait("notify", where=lambda n: n["title"] == "No microphone found")
+        assert name in note["text"] and "starts by itself" in note["text"]
+        b.call("run_path_test")
+        note = b.wait("notify", count=2, where=lambda n: n["title"] == "No microphone found")
+        assert "Rescan devices" in note["text"]
+        assert b.last("engine_state_changed")["state"] == "waiting"
+        fake_sd.devices[:] = plugged_in
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert b.last("engine_state_changed")["state"] == "running"
+        # stopped by hand and unplugged again: nothing waits, and the message says to press Start
+        b.call("toggle_engine")
+        for device in fake_sd.devices:
+            device["max_input_channels"] = 0
+        b.call("rescan_devices")
+        b.call("toggle_engine")
+        note = b.wait("notify", count=3, where=lambda n: n["title"] == "No microphone found")
+        assert "press Start again" in note["text"] and b.last("engine_state_changed")["state"] == "stopped"
+        assert not b.obj._recovering
+    finally:
+        b.close()
+
+
 def test_a_start_by_hand_while_waiting_for_the_device_ends_the_wait(isolated_home, fake_sd, qapp, watched_by_hand):
     b = Bridge()
     try:
@@ -1021,6 +2023,11 @@ def test_profile_save_and_load(bridge, isolated_home):
     path.write_text("{ broken")
     bridge.call("load_profile", str(path))
     bridge.wait("notify", where=lambda n: n["title"] == "Couldn't load the profile")
+    exported = isolated_home / "Mine.json"  # the other file V-COMMS writes: say what it is and where it goes
+    exported.write_text(pr.export_text("Mine", eng.VoiceParameters()), encoding="utf-8")
+    bridge.call("load_profile", str(exported))
+    note = bridge.wait("notify", count=2, where=lambda n: n["title"] == "Couldn't load the profile")
+    assert "is a single preset" in note["text"] and "Voice page" in note["text"]
 
 
 def test_a_profile_that_turns_hear_myself_on_opens_the_headphones(bridge, isolated_home):
@@ -1076,6 +2083,45 @@ def test_reset_closes_the_hear_myself_headphones(bridge):
     assert pump(lambda: monitor.closed and bridge.obj.engine.monitor_stream is None)
     assert bridge.obj.engine.is_running  # the main streams keep going
     bridge.call("toggle_engine")
+
+
+def test_presets_that_cannot_be_read_are_told_and_kept_in_a_copy(isolated_home, fake_sd, qapp):
+    """Single damaged entries of the library were left out without a word, and erased at the next save."""
+    path = appdata.profile_path().with_name(pr.LIBRARY_FILENAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entries = [{"name": "Good", "params": {"pitch_semitones": 2}}, {"name": "Broken", "params": {"pitch_semitones": "x"}}]
+    text = json.dumps({"format": pr.LIBRARY_FORMAT, "version": 1, "presets": entries})
+    path.write_text(text, encoding="utf-8")
+    b = Bridge()
+    try:
+        note = b.wait("notify", where=lambda n: n["title"] == "Custom presets could not be loaded")
+        assert note["text"].startswith("1 of the presets in custom_presets.json is damaged") and ".bad" in note["text"]
+        assert b.obj._library.names() == ["Good"]
+        b.call("save_preset", "New")
+        assert pump(lambda: b.obj._library.names() == ["Good", "New"])
+        assert "Broken" not in path.read_text(encoding="utf-8")
+        assert path.with_name(path.name + ".bad").read_text(encoding="utf-8") == text
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("content", ["{ cut off", "{}", None])
+def test_a_startup_profile_that_cannot_be_read_is_told(isolated_home, fake_sd, qapp, content):
+    """V-COMMS started with other devices, hotkeys and another voice than the profile's, without a word."""
+    path = appdata.profile_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    b = Bridge()
+    try:
+        b.wait("ready")
+        pump(timeout=0.2)
+        titles = [n["title"] for n in b.notes("warning")]
+        assert titles == (["Your startup profile could not be read"] if content is not None else [])
+        assert b.last("profile_changed")["autoloaded"] is False
+        assert content is None or path.read_text(encoding="utf-8") == content  # left as it is, for the player to look at
+    finally:
+        b.close()
 
 
 def test_startup_profile_is_autoloaded(isolated_home, fake_sd, qapp):
@@ -1738,6 +2784,30 @@ def slow_models(monkeypatch):
     models.go.set()
 
 
+def test_a_hotkey_in_use_by_another_program_is_tried_again(bridge, monkeypatch):
+    table = hk.to_table(bridge.obj.config.hotkeys)
+    mute, tries = eng.Win32HotkeyListener.HK_MUTE, []
+    monkeypatch.setattr(bridge.obj._hotkeys, "retry", lambda: tries.append(1), raising=False)
+
+    def answer(kind, free):
+        bridge.obj._hotkey_result.emit({"token": None, "kind": kind, "suspended": False, "table": table, "errors": {mute: 1409},
+                                        "registered": {i: i != mute or free for i, c in table.items() if c},
+                                        "reverted": [], "error": ""})
+
+    bridge.call("_retry_hotkeys")
+    answer("startup", free=False)
+    bridge.wait("notify", where=lambda n: n["title"] == "Some hotkeys are unavailable")
+    assert not tries
+    bridge.call("_retry_hotkeys")
+    assert pump(lambda: len(tries) == 1)
+    answer("retry", free=True)
+    note = bridge.wait("notify", where=lambda n: n["title"] == "Ctrl + Alt + F10 works now")
+    assert note["level"] == "info" and len(bridge.notes("info")) == 1
+    bridge.call("_retry_hotkeys")  # all of them work: nothing to try
+    pump(timeout=0.1)
+    assert len(tries) == 1
+
+
 def test_the_mute_hotkey_works_while_an_ai_voice_model_loads(bridge, onnx_models, slow_models):
     """The model loaded on the bridge's own thread: for those seconds every hotkey waited, so a player who pressed the
     mute key while the AI voice was coming on went on being heard until it had loaded."""
@@ -1827,7 +2897,7 @@ def test_a_profile_loaded_during_a_load_wins(bridge, onnx_models, slow_models, i
     bridge.call("load_profile", str(path))
     bridge.wait("profile_changed", count=2)
     slow_models.go.set()
-    assert pump(lambda: bridge.obj._ai_load is None, timeout=20)
+    assert pump(lambda: bridge.obj._ai_load is None and not bridge.last("onnx_changed")["loading"], timeout=20)
     pump(timeout=0.05)
     cfg = bridge.obj.config
     assert (cfg.onnx_model_path, cfg.enable_onnx) == (named, on)
@@ -1863,6 +2933,47 @@ def test_a_model_still_loading_is_in_a_saved_profile_and_kept_at_quit(isolated_h
         b.wait("onnx_changed", where=lambda v: v["enabled"] and v["path"] == model, timeout=20)
     finally:
         b.close()
+
+
+def test_effects_that_fail_for_good_are_started_afresh(bridge, fake_sd):
+    """The team heard nothing until the next start, and only a number on the Live page changed."""
+    b, block = bridge, np.repeat(0.3 * np.sin(np.arange(256) * 0.03)[:, None], 2, axis=1).astype(np.float32)
+    b.call("toggle_engine")
+    b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    QMetaObject.invokeMethod(b.obj._audio_watchdog, "stop", Qt.ConnectionType.BlockingQueuedConnection)  # by hand below
+    engine, stream = b.obj.engine, fake_sd.streams[-1]
+    titles = lambda: [n["title"] for n in b.got["notify"]]
+    for i in range(ITERATIONS):
+        for _ in range(20):
+            stream.run_block(block)
+        b.call("_check_audio_alive")
+        pump(timeout=0.01)
+        assert titles().count("Your voice was gone for a moment") == i, "nothing is wrong"
+        broken = engine.dsp
+        broken.band_zi[...] = np.nan
+        b.obj._effects_renewed_at = -1e9  # (long ago)
+        sent = [stream.run_block(block).any() for _ in range(150)]
+        assert not any(sent[30:])  # (what the pitch shifter still had plays first)
+        b.call("_check_audio_alive")
+        assert pump(lambda: titles().count("Your voice was gone for a moment") == i + 1)
+        assert engine.dsp is not broken and np.abs(np.concatenate([stream.run_block(block) for _ in range(20)])).max() > 0.01
+    # it does not help: said once, and what to do
+    for _ in range(3):
+        engine.dsp.process_block = lambda *a, **k: 1 / 0
+        for _ in range(100):
+            stream.run_block(block)
+        before = engine.dsp
+        b.call("_check_audio_alive")
+        assert pump(lambda: engine.dsp is not before)
+    assert titles().count("Your voice does not go out") == 1
+    # ... and with the AI voice on, that is what gives way
+    b.obj.config.enable_onnx = True
+    engine.dsp.process_block = lambda *a, **k: 1 / 0
+    for _ in range(100):
+        stream.run_block(block)
+    b.call("_check_audio_alive")
+    b.wait("notify", where=lambda n: n["title"] == "The AI voice stopped working")
+    assert not b.obj.config.enable_onnx
 
 
 def test_an_ai_voice_whose_process_dies_comes_back_by_itself(bridge, onnx_models):
@@ -2070,6 +3181,37 @@ def test_path_test(bridge, fake_sd, seed):
     assert result["passed"] is bool(seed % 2) is result["cable_checked"], result["steps"]
     assert [s["stage"] for s in result["steps"]] == ["Mic", "DSP", "Cable"]
     assert bridge.last("path_test_state") == {"running": False}
+
+
+def test_the_path_test_looks_for_a_microphone_plugged_in_since(isolated_home, fake_sd, qapp):
+    """It tested another microphone in place of the chosen one, without a word, and said that everything works; one plugged
+    in after the start was not seen until Rescan."""
+    settings = appdata.qsettings()
+    settings.setValue("devices/input", "Headset Microphone (USB Headset) [Windows WASAPI]")
+    settings.sync()
+    used = []
+    real_rec = fake_sd.rec
+    fake_sd.rec = lambda *a, device=None, **k: used.append(device) or real_rec(*a, device=device, **k)
+    fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+    fake_sd.playrec_fn = lambda sent: sent * 0.9
+    fake_sd.devices[5]["max_input_channels"] = 0
+    b = Bridge()
+    title = "Your microphone isn't connected"
+    try:
+        for i in range(3):
+            b.call("run_path_test")
+            b.wait("path_test_finished", count=2 * i + 1, timeout=20)
+            told = [n for n in b.notes("warning") if n["title"] == title]
+            assert len(told) == i + 1 and "uses Microphone (Realtek Audio) instead of Headset" in told[-1]["text"]
+            fake_sd.devices[5]["max_input_channels"] = 1  # plugged in
+            b.call("run_path_test")
+            result = b.wait("path_test_finished", count=2 * i + 2, timeout=20)
+            assert result["passed"] and used[-2:] == [0, 5] and result["heard_on"] == "CABLE Output"
+            assert len([n for n in b.notes("warning") if n["title"] == title]) == i + 1
+            fake_sd.devices[5]["max_input_channels"] = 0
+            b.call("rescan_devices")
+    finally:
+        b.close()
 
 
 def test_the_path_test_says_when_the_cable_was_not_checked(bridge, fake_sd):

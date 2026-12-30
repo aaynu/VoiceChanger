@@ -58,9 +58,14 @@ ROWS_PER_TICK = 2       # a preset change moves the sliders two at a time, 4 ms 
 ROW_TICK_MS = 4         # ... so no single stretch of Python painting is long enough to hold up the audio thread
 
 
+FIT_TIP = ("Talk for a few seconds: the pitch is set to where this voice sounds natural, from your own, "
+           "the noise gate between your words and your room, and a quiet microphone is turned up")
+
+
 class VoiceView(PageBase):
     paramChanged = pyqtSignal(str, float)   # voice parameter name, new value
     resetRequested = pyqtSignal()           # re-apply the active preset
+    fitRequested = pyqtSignal()             # fit the pitch and the gate to the player's voice and room (again: stop)
     presetRequested = pyqtSignal(str)       # switch to this built-in preset
     presetSaveRequested = pyqtSignal(str)   # save the current settings under this name
     presetImportRequested = pyqtSignal(str)     # path of a preset file
@@ -72,6 +77,8 @@ class VoiceView(PageBase):
         self._custom_names: List[str] = []
         self._reserved: List[str] = []
         self._row_queue: List[tuple] = []
+        self._moves = 0                         # slider moves sent to the bridge so far ...
+        self._last_move: Dict[str, int] = {}    # ... and the number of each slider's last one
         self._row_timer = QTimer(self)
         self._row_timer.setSingleShot(True)
         self._row_timer.setInterval(ROW_TICK_MS)
@@ -93,8 +100,12 @@ class VoiceView(PageBase):
         menu.addAction(Action(FluentIcon.SHARE, "Export current settings…", triggered=self._export_current))
         self.presetsButton.setMenu(menu)
         self.resetButton = PushButton(FluentIcon.SYNC, "Reset to preset")
-        self.resetButton.setToolTip("Every slider back to the preset's own, the noise gate too")
+        self.resetButton.setToolTip("Every slider back to the preset's own, and all that Fit to my voice set")
         self.resetButton.clicked.connect(self.resetRequested)
+        self.fitButton = PushButton(FluentIcon.MICROPHONE, "Fit to my voice")
+        self.fitButton.setToolTip(FIT_TIP)
+        self.fitButton.clicked.connect(self.fitRequested)
+        self.actions.addWidget(self.fitButton)
         self.actions.addWidget(self.presetsButton)
         self.actions.addWidget(self.resetButton)
 
@@ -174,11 +185,21 @@ class VoiceView(PageBase):
             "preset", lambda: self.captionLabel.setText(f"Fine-tune the active preset: {name}. Changes apply instantly.")
         )
 
+    def apply_fit_state(self, data: dict) -> None:
+        listening = data["running"]
+        self.fitButton.setText(f"Listening… {data['heard'] * 100:.0f}%" if listening else "Fit to my voice")
+        self.fitButton.setToolTip("Talk as you do in a match. Click to stop." if listening else
+                                  FIT_TIP)
+
     def apply_params(self, params: dict) -> None:
         self.update_when_shown("params", lambda: self._queue_rows(params))
 
     def _queue_rows(self, params: dict) -> None:
-        self._row_queue = [(n, float(params[n])) for n in ROW_ORDER if n in params and self.rows[n].differs(float(params[n]))]
+        # A slider moved right after Reset to preset (or a preset hotkey) went back to the preset's value, and the voice
+        # used the player's: the bridge had written the update before it got the move
+        heard = getattr(params, "moves", self._moves)
+        self._row_queue = [(n, float(params[n])) for n in ROW_ORDER if n in params
+                           and self._last_move.get(n, 0) <= heard and self.rows[n].differs(float(params[n]))]
         self._drain_rows()
 
     def _drain_rows(self) -> None:
@@ -192,4 +213,6 @@ class VoiceView(PageBase):
 
     def _on_row_changed(self, name: str, value: float) -> None:
         self._row_queue = [(n, v) for n, v in self._row_queue if n != name]  # the player's hand wins over a pending update
+        self._moves += 1
+        self._last_move[name] = self._moves
         self.paramChanged.emit(name, value)

@@ -13,6 +13,7 @@ import threading
 import time
 from dataclasses import asdict, fields
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -20,7 +21,7 @@ import pytest
 import engine as eng
 import hotkeys as hk
 from conftest import ITERATIONS, SEEDS
-from fakes import CABLE_IN, CABLE_OUT, HEADPHONES, MIC, SPEAKERS
+from fakes import CABLE_IN, CABLE_OUT, HEADPHONES, HEADSET_MIC, MIC, SPEAKERS
 
 
 def tone(n, f=440.0, amp=0.3, sr=48000):
@@ -84,6 +85,51 @@ def test_pick_device_targets(seed):
     # results are always valid positions, even for empty or one-entry lists
     assert eng.pick_device_targets(eng.AppConfig(), [], []) == (0, 0, 0)
     assert eng.pick_device_targets(eng.AppConfig(), ins[:1], outs[:1]) == (0, 0, 0)
+
+
+def _sounddevice_that_does_not_start(tmp_path, monkeypatch, error):
+    """A sounddevice module whose import raises, like the real one's when Pa_Initialize fails."""
+    import sys
+
+    folder = tmp_path / "broken"
+    folder.mkdir()
+    (folder / "sounddevice.py").write_text(
+        f"class PortAudioError(Exception):\n    pass\nraise {error}\n", encoding="utf-8")
+    monkeypatch.delitem(sys.modules, "sounddevice", raising=False)
+    monkeypatch.syspath_prepend(str(folder))
+    return folder
+
+
+SERVICE_DOWN = ('PortAudioError("Error initializing PortAudio: Unanticipated host error [PaErrorCode -9999]: '
+                "'AUDCLNT_E_SERVICE_NOT_RUNNING' [WASAPI error -2004287472]\")")
+
+
+def test_v_comms_loads_while_the_windows_audio_service_is_down(tmp_path, monkeypatch):
+    """Importing sounddevice starts PortAudio, and raises PortAudio's own error when that fails: V-COMMS ended at launch
+    without a window. It loads, says why there are no devices, and finds them once the service is back."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    folder = _sounddevice_that_does_not_start(tmp_path, monkeypatch, SERVICE_DOWN)
+    code = ("import engine as e; assert not e.SOUNDDEVICE_AVAILABLE; "
+            "assert e.AudioEngineManager.list_audio_devices() == ([], []); print(e.sound_system_error)")
+    run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+                         cwd=Path(eng.__file__).parent, env={**os.environ, "PYTHONPATH": str(folder)})
+    assert run.returncode == 0, run.stderr[-600:]
+    assert "The Windows Audio service is not running" in run.stdout and "AUDCLNT_E_SERVICE_NOT_RUNNING" in run.stdout
+
+    monkeypatch.setattr(eng, "sd", None)
+    monkeypatch.setattr(eng, "SOUNDDEVICE_AVAILABLE", False)
+    monkeypatch.setattr(eng, "sound_system_error", "")
+    assert eng.load_sound_system() is False
+    engine = eng.AudioEngineManager(eng.AppConfig())
+    assert engine.start_engine(0, 1, None) is False and "Windows Audio service" in engine.last_error
+    passed, lines = eng.run_audio_path_test(0, 1, eng.VoiceParameters())
+    assert not passed and "Windows Audio service" in lines[0]
+    (folder / "sounddevice.py").write_text("WORKS = True\n", encoding="utf-8")  # the service is back
+    __import__("importlib").invalidate_caches()
+    assert eng.load_sound_system() is True and eng.sd.WORKS and eng.sound_system_error == ""
 
 
 def test_audio_errors_are_explained_in_plain_words(fake_sd):
@@ -848,6 +894,68 @@ def test_audio_path_test(fake_sd, seed):
     assert abs(ms - delay / 48) < 2
 
 
+CABLES = {
+    "CABLE Input (VB-Audio Virtual Cable)": "CABLE Output (VB-Audio Virtual Cable)",
+    "CABLE In 16ch (VB-Audio Virtual Cable)": "CABLE Output (VB-Audio Virtual Cable)",
+    "CABLE-A Input (VB-Audio Cable A)": "CABLE-A Output (VB-Audio Cable A)",
+    "CABLE-B Input (VB-Audio Cable B)": "CABLE-B Output (VB-Audio Cable B)",
+    "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)": "Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)",
+    "To the game (VB-Audio Virtual Cable)": "CABLE Output (VB-Audio Virtual Cable)",  # renamed in Windows
+}
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_path_test_listens_to_the_other_end_of_the_same_cable(fake_sd, seed):
+    """Every cable of VB-Audio's was listened to on "CABLE Output": with VB-CABLE A+B the test failed on a setup that
+    worked, and with both installed it recorded the wrong one."""
+    rng = np.random.default_rng(seed)
+    name = list(CABLES)[seed % len(CABLES)]
+    ends = sorted(set(CABLES.values()))
+    rng.shuffle(ends)
+    fake_sd.devices[CABLE_IN]["name"] = name
+    fake_sd.devices[CABLE_OUT]["name"] = "Stereo Mix (Realtek Audio)"
+    first = len(fake_sd.devices)
+    fake_sd.devices += [{"name": end, "hostapi": 0, "max_input_channels": 2, "max_output_channels": 0} for end in ends]
+    heard = []
+
+    def playrec(data, device=None, **kwargs):
+        heard.append(fake_sd.devices[device[0]]["name"])
+        return np.asarray(data)[:, :1] * 0.9
+
+    fake_sd.playrec = playrec
+    fake_sd.rec_result = mic_take(0.3)
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
+    assert passed and heard == [CABLES[name]], lines
+    assert f"reached '{CABLES[name].split(' (')[0]}'" in lines[-1]
+    fake_sd.devices[first + ends.index(CABLES[name])]["max_input_channels"] = 0  # that end switched off in Windows
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
+    assert not passed and "could not find" in lines[-1] and name in lines[-1] and len(heard) == 1  # and no other in its place
+
+
+def test_the_path_test_does_not_call_voicemeeter_a_mistake(fake_sd):
+    fake_sd.devices[CABLE_IN]["name"] = "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"
+    fake_sd.rec_result = mic_take(0.3)
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
+    assert passed and lines[-1].startswith("[SKIP]") and "VoiceMeeter output" in lines[-1] and "not VB-CABLE" not in lines[-1]
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_any_virtual_cable_is_found_as_the_output(seed):
+    """With only CABLE-A or VoiceMeeter installed the output was the speakers."""
+    rng = np.random.default_rng(seed)
+    order = ["CABLE Input (VB-Audio Virtual Cable)", "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)",
+             "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"]
+    outputs = ["Speakers (Realtek Audio)", "Headphones (USB)", "Speakers (Virtual Desktop Audio)"] + order[seed % 4:]
+    rng.shuffle(outputs)
+    entries = [(i, f"{name} [Windows WASAPI]") for i, name in enumerate(outputs)]
+    speakers = outputs.index("Speakers (Realtek Audio)")
+    _, out, mon = eng.pick_device_targets(eng.AppConfig(), [(9, "Mic")], entries, 9, speakers)
+    assert out == (outputs.index(order[seed % 4]) if seed % 4 < 3 else 0) and (mon == speakers or out == speakers)
+    entries.append((9, "To the game (VB-Audio Virtual Cable) [Windows WASAPI]"))  # renamed in Windows
+    _, out, mon = eng.pick_device_targets(eng.AppConfig(), [(9, "Mic")], entries, 9, speakers)
+    assert out == (outputs.index(order[seed % 4]) if seed % 4 < 2 else len(outputs)) and mon == speakers
+
+
 def test_the_path_test_times_the_dsp_as_the_engine_runs_it(fake_sd, monkeypatch):
     """Before the first Start other threads could keep the GIL for 5 ms at a time, and an ordinary thread also waits for
     a game on its CPU: the path test measured those, not the DSP, and announced crackling on a PC with none."""
@@ -880,7 +988,33 @@ def test_the_path_test_times_the_dsp_as_the_engine_runs_it(fake_sd, monkeypatch)
         eng.run_audio_path_test(MIC, SPEAKERS, eng.VoiceParameters())
     finally:
         sys.setswitchinterval(before)
-    assert len(intervals) == 375 and not boosted and max(intervals) <= eng.AUDIO_SWITCH_INTERVAL_S + 1e-9
+    assert len(intervals) in (375, 750, 1125) and not boosted and max(intervals) <= eng.AUDIO_SWITCH_INTERVAL_S + 1e-9
+
+
+def test_one_busy_moment_does_not_fail_the_path_test(fake_sd, monkeypatch):
+    """The timing takes a tenth of a second. A virus scan or a game loading just then, and the test announced crackling
+    and advised a larger buffer. A PC that is too slow every time still fails."""
+    process, blocks, slow = eng.RealTimeDSPChain.process_block, [], []
+
+    def timed(dsp, block):
+        blocks.append(1)
+        if any(at <= len(blocks) < at + 8 for at in slow):  # 8 blocks of 375: more than the 1% that may be late
+            time.sleep(0.02)  # (four times the 5.3 ms of a block)
+        return process(dsp, block)
+
+    monkeypatch.setattr(eng.RealTimeDSPChain, "process_block", timed)
+    monkeypatch.setattr(eng.time, "sleep", lambda s, real=time.sleep: real(min(s, 0.02)))  # (no half a second in between)
+    fake_sd.rec_result = mic_take(0.3)
+    fake_sd.playrec_fn = lambda sent: sent * 0.9
+    for i in range(ITERATIONS):
+        blocks.clear()
+        slow[:] = [1 + 17 * i % 360] if i % 2 else [1 + 17 * i % 360, 376 + 19 * i % 360]  # busy once, or twice
+        passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
+        assert passed and lines[1].startswith("[PASS] DSP"), lines
+    blocks.clear()
+    slow[:] = [10, 385, 760]
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
+    assert not passed and "over the 5.33 ms budget" in lines[1] and len(blocks) == 1125, lines
 
 
 def test_audio_path_test_failures(fake_sd):
@@ -901,6 +1035,88 @@ def test_audio_path_test_failures(fake_sd):
     fake_sd.devices[CABLE_OUT]["max_input_channels"] = 0
     passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
     assert not passed and "could not find" in lines[-1]
+
+
+@pytest.mark.parametrize("stuck, stage", [(1, "Mic"), (2, "Cable")])
+@pytest.mark.parametrize("lets_go", [True, False])
+def test_a_device_that_delivers_no_sound_does_not_hold_the_path_test_forever(fake_sd, monkeypatch, stuck, stage, lets_go):
+    """The streams open and are never called back (a headset between two devices, a driver just updated). sounddevice
+    waits for the last sample without a time limit: the test never ended, and Start only said to wait for it."""
+    takes, waited, stopped = [], [], []
+
+    def start(real):
+        def run(*args, **kwargs):
+            takes.append(threading.Event())
+            fake_sd._last_callback = SimpleNamespace(event=takes[-1])
+            if len(takes) != stuck:
+                takes[-1].set()
+            return real(*args, **kwargs)
+        return run
+
+    def stop():
+        stopped.append(len(takes))
+        if not lets_go:
+            threading.Event().wait(30)
+
+    monkeypatch.setattr(eng, "PATH_TEST_GRACE_S", -1.4, raising=False)
+    monkeypatch.setattr(fake_sd, "rec", start(fake_sd.rec))
+    monkeypatch.setattr(fake_sd, "playrec", start(fake_sd.playrec))
+    monkeypatch.setattr(fake_sd, "wait", lambda: waited.append(takes[-1].wait()))
+    monkeypatch.setattr(fake_sd, "stop", stop, raising=False)
+    fake_sd.rec_result = mic_take(0.3)
+    result = []
+    test = threading.Thread(target=lambda: result.append(
+        eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())), daemon=True)
+    test.start()
+    test.join(20)
+    assert result, "the test still waits for the device"
+    passed, lines = result[0]
+    assert not passed and lines[-1].startswith(f"[FAIL] {stage}: it opened, but") and len(lines) == (1 if stuck == 1 else 3)
+    assert stopped == [stuck] and len(waited) == stuck - 1  # the stream is given back; the good take was waited for
+
+
+@pytest.mark.parametrize("bypass", [True, False])
+def test_the_voice_fades_in_at_the_start_and_out_at_the_stop(fake_sd, bypass):
+    """Start, Stop and every change of the microphone or the cable cut the voice in and off mid-wave: a click for the
+    whole team."""
+    engine = eng.AudioEngineManager(eng.AppConfig(bypass_effects=bypass))
+    engine.config.current_params.gate_threshold_db = -90.0
+    voice = tone(256 * 4000, f=187.5, amp=0.4)  # 256 samples a wave: every block edge is at the same point of it
+    voice = np.roll(voice, 64)  # ... its peak
+    heard, stop = [], threading.Event()
+
+    def run(stream):
+        for k in range(4000):
+            block = np.repeat(voice[k * 256 : (k + 1) * 256, None], 2, axis=1)
+            with stream.calling_back:  # (no stop between the look and the block)
+                if stop.is_set() or stream.closed or not stream.started:
+                    break
+                heard.append(stream.run_block(block)[:, 0].copy())
+            time.sleep(0.002)
+
+    try:
+        assert engine.start_engine(MIC, CABLE_IN, None)
+        first = threading.Thread(target=run, args=(fake_sd.streams[-1],), daemon=True)
+        first.start()
+        time.sleep(0.3)
+        t0 = time.perf_counter()
+        assert engine.start_engine(HEADSET_MIC, CABLE_IN, None)  # another microphone picked
+        assert time.perf_counter() - t0 < 1.0
+        first.join(5)
+        out = np.concatenate(heard)
+        assert np.abs(out).max() > 0.1  # it was talking
+        steady = np.abs(np.diff(out[len(out) // 2 : len(out) // 2 + 4096])).max()
+        edges = np.concatenate([[0.0], out, [0.0]])  # silence before the start and after the stop
+        assert np.abs(np.diff(edges)).max() < 1.5 * steady + 1e-3
+        assert not np.any(heard[-1])  # the last blocks are silent, though the player goes on talking
+        # muted, or with a device that no longer calls back, a stop waits for nothing
+        engine._last_cb_t0 = time.perf_counter() - 5.0
+        t0 = time.perf_counter()
+        engine.stop_engine()
+        assert time.perf_counter() - t0 < 0.1 and not engine._closing
+    finally:
+        stop.set()
+        engine.stop_engine()
 
 
 def spoken_take(peak, n=96000, sr=48000):
@@ -975,6 +1191,33 @@ def listener(monkeypatch):
     lst._owner = threading.get_ident()
     lst._user32 = FakeUser32()
     return lst, results
+
+
+def test_a_hotkey_that_another_program_lets_go_of_works_again(listener):
+    """Taken when V-COMMS started, it stayed dead until a restart, also long after the other program was gone."""
+    lst, results = listener
+    user32, wanted = lst._user32, eng.Win32HotkeyListener.default_table()
+    first, second = eng.Win32HotkeyListener.HK_PRESET_1, eng.Win32HotkeyListener.HK_MUTE
+    user32.taken |= {wanted[first], wanted[second]}
+    assert set(lst._sync()) == {first, second}
+    lst._add_held()
+    held, mine = list(lst._held), dict(user32.mine)
+    unregistered = []
+    user32.UnregisterHotKey = lambda hwnd, hk_id: unregistered.append(hk_id) or type(user32).UnregisterHotKey(user32, hwnd, hk_id)
+    lst.retry()
+    lst._run_commands()
+    assert not results and user32.mine == mine and not unregistered  # still taken: nothing said, nothing touched
+    user32.taken.remove(wanted[first])
+    lst.retry()
+    lst._run_commands()
+    assert user32.mine[first] == wanted[first] and len(results) == 1 and not set(unregistered) - set(held)
+    assert results[0]["kind"] == "retry" and results[0]["registered"][first] and not results[0]["registered"][second]
+    assert any(i % lst.HELD_ID == first and i != first for i in user32.mine)  # also while walking
+    lst.suspend()  # while the player picks a new combination nothing is registered
+    user32.taken.clear()
+    lst.retry()
+    lst._run_commands()
+    assert not user32.mine and len(results) == 2
 
 
 def combos_of(table):
@@ -1220,6 +1463,41 @@ def test_unreadable_profiles_change_nothing(tmp_path, content):
     assert eng.load_profile_into(cfg, tmp_path / "missing.json") is False
 
 
+def test_a_file_that_is_no_profile_is_not_loaded_as_one(tmp_path, monkeypatch):
+    """Any JSON object passed for a profile: "Profile loaded", and nothing had changed."""
+    import presets as pr
+
+    path = tmp_path / "file.json"
+    for data in (json.loads(pr.export_text("Mine", eng.VoiceParameters())), {}, {"name": "package", "version": "1.0.0"}):
+        path.write_text(json.dumps(data), encoding="utf-8")
+        cfg = eng.AppConfig()
+        assert eng.load_profile_into(cfg, path) is False, data
+        assert asdict(cfg) == asdict(eng.AppConfig())
+    path.write_text(json.dumps({"lite_mode": True}), encoding="utf-8")  # one setting of ours is enough
+    assert eng.load_profile_into(cfg, path) and cfg.lite_mode
+    # a damaged file of any size is refused without being read whole
+    read = []
+    real = open
+
+    class Watched:
+        def __init__(self, f):
+            self.f = f
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.f.close()
+
+        def read(self, size=-1):
+            read.append(size)
+            return self.f.read(size)
+
+    path.write_bytes(b'{"lite_mode": true, "x": "' + b"a" * eng.PROFILE_MAX_BYTES + b'"}')
+    monkeypatch.setattr("builtins.open", lambda f, *a, **k: Watched(real(f, *a, **k)) if f == path else real(f, *a, **k))
+    assert eng.load_profile_into(eng.AppConfig(), path) is False and read == [eng.PROFILE_MAX_BYTES + 1]
+
+
 def test_profile_with_bom_and_old_hotkeyless_format(tmp_path):
     path = tmp_path / "old.json"
     path.write_text(json.dumps({"active_preset": "Tactical Comms (Radio)", "block_size": 512}), encoding="utf-8-sig")
@@ -1393,7 +1671,7 @@ def test_callback_silence_is_measured_from_the_last_callback(fake_sd):
     assert manager.callback_silence_s() == 0.0 and not manager.has_called_back
 
 
-@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf, 1e15, -1e4])
 def test_invalid_mic_samples_are_taken_as_silence(fake_sd, bad):
     """One NaN or inf sample from the driver used to poison every filter, delay line and the reverb for good: the voice
     stayed silent (or noise) until a restart. The bad block now counts as silence, and the voice carries on as if the
@@ -1434,6 +1712,54 @@ def test_invalid_effect_output_never_reaches_the_game(fake_sd, monkeypatch):
     assert manager.callback_errors == 1 and "effects produced invalid samples" in manager.last_callback_error
     assert np.all(np.isfinite(manager.monitor_ring._buf))
     manager.stop_engine()
+
+
+def test_the_voice_fades_in_again_after_a_failed_block(fake_sd, monkeypatch):
+    """A block the effects failed on is silence. The next one started at full level in the middle of a wave: a click."""
+    manager, stream, _ = started_engine(fake_sd)
+    real, wave = manager.dsp.process_block, tone(256 * 40, 200.0, amp=0.5)
+    for how in ("raises", "nan") * 10:
+        for i in range(4):
+            stream.run_block(np.repeat(wave[256 * i: 256 * (i + 1), None], 2, axis=1))
+        with monkeypatch.context() as m:
+            if how == "raises":
+                m.setattr(manager.dsp, "process_block", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+            else:
+                m.setattr(manager.dsp, "process_block", lambda *a, **k: np.full(256, np.nan, np.float32))
+            assert not stream.run_block(np.full((256, 2), 0.3, np.float32)).any()
+        m = 0.5 * np.ones(256, np.float32)  # whatever the effects give next, it comes in from silence
+        monkeypatch.setattr(manager.dsp, "process_block", lambda *a, **k: m)
+        back = stream.run_block(np.full((256, 2), 0.3, np.float32))[:, 0]
+        assert abs(back[0]) < 0.01 and back[-1] == pytest.approx(0.5) and np.diff(back).max() < 0.01, how
+        assert np.allclose(stream.run_block(np.full((256, 2), 0.3, np.float32)), 0.5)
+        monkeypatch.setattr(manager.dsp, "process_block", real)
+    manager.stop_engine()
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_effects_that_fail_for_good_are_renewed(fake_sd, seed):
+    """An invalid number caught in a filter's memory feeds itself: every block was silence until the next start."""
+    rng = np.random.default_rng(seed)
+    manager, stream, _ = started_engine(fake_sd)
+    manager.config.current_params = eng.preset_parameters(list(eng.TACTICAL_PRESETS)[seed % len(eng.TACTICAL_PRESETS)])
+    manager.dsp.update_parameters(manager.config.current_params)
+    voice = [np.repeat(tone(256, float(rng.uniform(100, 250)), amp=0.3)[:, None], 2, axis=1) for _ in range(30)]
+    for block in voice:
+        stream.run_block(block)
+    assert manager.effects_silent_for_s() == 0.0
+    streamer, broken = manager.dsp.onnx_streamer, manager.dsp
+    broken.band_zi[...] = np.nan
+    for block in voice:
+        stream.run_block(block)  # (what the pitch shifter still had plays first)
+    for block in voice:
+        assert not stream.run_block(block).any()
+    assert 30 * 256 / 48000 < manager.effects_silent_for_s() <= 60 * 256 / 48000
+    manager.renew_effects()
+    assert manager.effects_silent_for_s() == 0.0 and manager.dsp is not broken and manager.dsp.onnx_streamer is streamer
+    out = np.concatenate([stream.run_block(block)[:, 0] for block in voice])
+    assert np.abs(out[-2048:]).max() > 0.01 and np.isfinite(out).all() and manager.effects_silent_for_s() == 0.0
+    manager.stop_engine()
+    assert manager.effects_silent_for_s() == 0.0
 
 
 def test_stereo_mic_channel_choice_does_not_flap(fake_sd):
@@ -1535,7 +1861,8 @@ def test_one_sided_mic_keeps_its_channel_through_digital_silence(fake_sd):
 def test_meters_are_plain_floats_in_dbfs(fake_sd):
     manager, stream, _ = started_engine(fake_sd, bypass_effects=True)
     mono = tone(256, 1000.0, amp=0.5)
-    stream.run_block(np.stack([mono, mono], axis=1))
+    for _ in range(2):  # (the first block after a start fades in)
+        stream.run_block(np.stack([mono, mono], axis=1))
     rms = float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
     assert type(manager.latest_in_db) is float and type(manager.latest_out_db) is float
     assert abs(manager.latest_in_db - 20 * np.log10(rms)) < 1e-3 and abs(manager.latest_out_db - manager.latest_in_db) < 1e-3
@@ -1546,10 +1873,11 @@ def test_meters_are_plain_floats_in_dbfs(fake_sd):
 
 def test_mute_fades_instead_of_cutting(fake_sd):
     """Muting used to zero the output mid-waveform (a click everyone in the channel hears); it now fades over one
-    block, then is exact silence, and unmuting fades back in. An engine started muted begins silent, with no fade."""
+    block, then is exact silence, and unmuting fades back in, as does a start. An engine started muted begins silent."""
     manager, stream, _ = started_engine(fake_sd, bypass_effects=True)  # bypass: output = input, easy to compare
     mono = tone(256, 300.0, amp=0.5)
     indata = np.stack([mono, mono], axis=1)
+    assert np.allclose(stream.run_block(indata)[:, 0], mono * (np.arange(1, 257, dtype=np.float32) / 256), atol=1e-6)
     assert np.allclose(stream.run_block(indata)[:, 0], mono)
     manager.config.mic_muted = True
     fade = stream.run_block(indata)[:, 0]
@@ -1642,3 +1970,34 @@ def test_effects_stay_current_while_bypassed(fake_sd, monkeypatch):
     out = stream.run_block(np.stack([mono, mono], axis=1))  # a failing effect while bypassed: the raw voice still goes
     assert np.allclose(out[:, 0], mono) and manager.callback_errors == 1
     manager.stop_engine()
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_voice_is_told_from_the_other_sounds_of_a_room(fake_sd, seed):
+    """What the check of the noise gate goes by: a voice at any pitch and level, not breath, keys or hiss."""
+    rng = np.random.default_rng(seed)
+    engine, stream, _ = started_engine(fake_sd)
+    rate = engine._stream_rate
+    t = np.arange(int(rate * 0.2)) / rate
+    level = 10 ** (rng.uniform(-70.0, -10.0) / 20)
+    f0 = rng.uniform(75.0, 390.0)
+    voice = sum(np.sin(2 * np.pi * k * f0 * t + rng.uniform(0, 6)) / k ** rng.uniform(0.5, 1.5) for k in range(1, 12))
+    hiss = rng.standard_normal(len(t))
+
+    def heard(x):
+        x = (x * level / np.sqrt(np.mean(x * x))).astype(np.float32)
+        for i in range(0, len(x) - 255, 256):
+            stream.run_block(np.repeat(x[i : i + 256, None], stream.kwargs["channels"][0], axis=1))
+        return engine.voice_at_the_gate(0.5 * level), engine.voice_at_the_gate(4.0 * level)
+
+    (loud, is_voice, is_open), (_, over, _) = heard(voice + 0.2 * hiss)
+    assert is_voice and not over and abs(20 * np.log10(loud / level)) < 3.0
+    threshold = 20 * np.log10(engine.dsp._snapshot.thresh_lin)
+    if abs(20 * np.log10(level) - threshold) > 4.0:
+        assert is_open == (20 * np.log10(level) > threshold)
+    assert not heard(hiss)[0][1]
+    keys = 1e-3 * hiss
+    for start in rng.integers(0, len(t) - 400, 3):
+        keys[start : start + 400] += rng.standard_normal(400) * np.exp(-np.arange(400) / 90)
+    assert not heard(keys)[0][1]
+    engine.stop_engine()

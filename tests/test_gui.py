@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import random
 import sys
 import threading
 import time
@@ -10,7 +11,7 @@ import types
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QCoreApplication, QEvent, QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QRect, Q_ARG, Qt, pyqtSignal, qInstallMessageHandler
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QGraphicsOpacityEffect
 
@@ -86,6 +87,16 @@ def window(isolated_home, fake_sd, qapp):
     close_window(w)
 
 
+@pytest.fixture
+def in_front(window, monkeypatch):
+    """The player is in the window (offscreen, and on a test PC with another window in front, Qt says otherwise)."""
+    import main_window
+
+    monkeypatch.setattr(main_window.QApplication, "activeWindow", staticmethod(lambda: window))
+    monkeypatch.setattr(window, "isActiveWindow", lambda: True)
+    return window
+
+
 def key(widget, qt_key, mods=Qt.KeyboardModifier.NoModifier, vk=0, release=False):
     event = QKeyEvent(QEvent.Type.KeyRelease if release else QEvent.Type.KeyPress, qt_key, mods, 0, vk, 0)
     QCoreApplication.sendEvent(widget, event)
@@ -127,6 +138,36 @@ def test_close_hides_to_tray_and_restores(window):
     window.restore_from_tray()
     pump(lambda: window.isVisible())
     assert window.isVisible()
+
+
+def test_a_maximized_window_comes_back_maximized(window):
+    """showNormal() shrank it each time it came back from the tray, and at a click on the tray icon while it was open."""
+    window.showMaximized()
+    pump(lambda: window.isMaximized())
+    window.restore_from_tray()  # a click on the tray icon, or a second start of V-COMMS
+    assert window.isMaximized()
+    window.close()
+    window.restore_from_tray()
+    assert window.isVisible() and window.isMaximized()
+    window.showMinimized()
+    pump(lambda: window.isMinimized())
+    window.restore_from_tray()
+    pump(timeout=0.05)
+    assert window.isVisible() and not window.isMinimized() and window.isMaximized()
+    window.showNormal()
+    window.close()
+    window.restore_from_tray()
+    assert window.isVisible() and not window.isMaximized()
+
+
+def test_the_place_of_the_window_is_kept_when_windows_shuts_down(window):
+    """It was only written down when the window was closed or V-COMMS was left, not at a shutdown with it open."""
+    window.resize(1003, 707)
+    window.on_session_end()
+    window.close()
+    other = appdata.qsettings()
+    other.sync()
+    assert bytes(window.settings.value("window/geometry")) == bytes(window.saveGeometry())
 
 
 # ------------------------------------------------------------------------------------------------ live page
@@ -262,6 +303,38 @@ def test_sliders(window, seed):
     assert pump(lambda: row.slider.value() == int(round(preset_value * row.scale)))
 
 
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_slider_moved_right_after_a_preset_change_stays_where_it_was_put(window, seed):
+    """The preset's values had not reached the window yet when the slider was moved: they put it back, and the voice went
+    on with the value the player gave it, until the slider was touched again."""
+    rnd = random.Random(seed)
+    voice, bridge = window.voiceView, window.bridge
+
+    def differ():
+        return [name for name, row in voice.rows.items() if row.differs(getattr(bridge.config.current_params, name))]
+
+    assert pump(lambda: not voice._row_queue and not differ())
+    for _ in range(6):
+        QMetaObject.invokeMethod(bridge, "apply_preset", Qt.ConnectionType.BlockingQueuedConnection,
+                                 Q_ARG(str, rnd.choice(list(eng.TACTICAL_PRESETS))))  # its values now wait for the window
+        moved = rnd.sample(list(voice.rows), rnd.randint(1, 3))
+        for name in moved:
+            slider = voice.rows[name].slider
+            slider.setValue(rnd.choice([v for v in (slider.minimum(), slider.maximum()) if v != slider.value()]))
+        put = {name: voice.rows[name].slider.value() for name in moved}
+        if rnd.random() < 0.5:
+            pump(timeout=0.03)
+            assert {name: voice.rows[name].slider.value() for name in moved} == put
+    QMetaObject.invokeMethod(bridge, "_look_at_gate", Qt.ConnectionType.BlockingQueuedConnection)  # (it has every move)
+    assert pump(lambda: not bridge._pending and not voice._row_queue)
+    pump(timeout=0.05)
+    assert differ() == [] and {name: voice.rows[name].slider.value() for name in moved} == put
+    voice.resetButton.click()  # an update that was written after the last move puts every slider where it says
+    preset = eng.TACTICAL_PRESETS[bridge.config.active_preset]
+    assert pump(lambda: not any(row.differs(getattr(preset, name)) for name, row in voice.rows.items()))
+    assert differ() == []
+
+
 # ------------------------------------------------------------------------------------------------ devices page
 @pytest.mark.parametrize("seed", SEEDS)
 def test_device_boxes(window, seed):
@@ -275,6 +348,203 @@ def test_device_boxes(window, seed):
     assert pump(lambda: window.bridge.config.block_size == (128, 256, 512)[seed % 3])
     dv.gainSlider.setValue((seed % 21) * 5)
     assert pump(lambda: abs(window.bridge.config.monitor_volume - (seed % 21) * 5 / 100) < 1e-9)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_pick_while_the_devices_are_read_again_is_the_one_shown_and_used(window, fake_sd, monkeypatch, seed):
+    """Picked during Rescan (or while V-COMMS looks for a headset that went away), a microphone was in use from then on,
+    and its box showed the old one. With a device plugged in meanwhile, Windows' numbers had moved too, and the click
+    picked another device than the one in the list."""
+    rng = np.random.default_rng(seed)
+    dv, bridge = window.devicesView, window.bridge
+    role, combo = [("input", dv.inputCombo), ("output", dv.outputCombo), ("monitor", dv.monitorCombo)][seed % 3]
+    scan, reading, go_on = bridge._scan_devices, threading.Event(), threading.Event()
+
+    def slow_scan(refresh=False):
+        reading.set()
+        assert go_on.wait(10)
+        scan(refresh)
+
+    monkeypatch.setattr(bridge, "_scan_devices", slow_scan)
+    if seed % 2:  # two devices change places in Windows' list
+        a, b = [(0, 5), (1, 4), (2, 4)][seed % 3]
+        fake_sd.devices[a], fake_sd.devices[b] = fake_sd.devices[b], fake_sd.devices[a]
+    dv.rescanButton.click()
+    assert reading.wait(5)
+    others = [i for i in range(combo.count()) if i != combo.currentIndex()]
+    picks = [int(rng.choice(others)) for _ in range(rng.integers(1, 4))]
+    for index in picks:
+        combo._onItemClicked(index)
+    names = combo.itemText(picks[-1])
+    size = int(rng.choice([128, 512]))
+    dv.blockCombo.setCurrentIndex(dv.blockCombo.findData(size))
+    go_on.set()
+    assert pump(lambda: bridge.config.block_size == size)
+    QMetaObject.invokeMethod(bridge, "_look_at_gate", Qt.ConnectionType.BlockingQueuedConnection)  # (it is done with all)
+    pump(timeout=0.05)
+    assert bridge._label_for(role) == names == combo.full_text() == combo.currentText()
+    assert combo.currentData() == bridge._selected[role]
+    assert dv.blockCombo.currentData() == size
+
+
+def test_the_volume_moved_right_after_a_switch_stays_where_it_was_put(window):
+    """Hear Myself switched on, and its volume moved while the headphones were still being opened: the slider went back,
+    and the headphones played at the new volume."""
+    dv, bridge = window.devicesView, window.bridge
+    assert pump(lambda: dv.gainSlider.value() == round(bridge.config.monitor_volume * 100))
+    for flag, volume in (("hear_myself", 30), ("mic_muted", 91), ("hear_myself", 5)):
+        QMetaObject.invokeMethod(bridge, "set_flag", Qt.ConnectionType.BlockingQueuedConnection,
+                                 Q_ARG(str, flag), Q_ARG(bool, not getattr(bridge.config, flag)))  # its answer now waits
+        dv.gainSlider.setValue(volume)
+        assert pump(lambda: round(bridge.config.monitor_volume * 100) == volume)
+        pump(timeout=0.05)
+        assert dv.gainSlider.value() == volume and dv.gainLabel.text() == f"{volume}%"
+    assert dv.hearSwitch.isChecked() is bridge.config.hear_myself is False
+    QMetaObject.invokeMethod(bridge, "reset_all", Qt.ConnectionType.BlockingQueuedConnection, Q_ARG(bool, False))
+    assert pump(lambda: dv.gainSlider.value() == round(eng.AppConfig().monitor_volume * 100))  # written after the last move
+
+
+def test_an_open_list_of_devices_closes_when_the_devices_change(window):
+    """A headset came back while the player was choosing: a click in the list still open picked by the place in it."""
+    dv = window.devicesView
+    data = dict(window.bridge._devices_payload())
+    for combo, key in ((dv.inputCombo, "inputs"), (dv.outputCombo, "outputs")):
+        combo._showComboMenu()
+        dv.apply_devices(data)
+        assert combo.dropMenu is not None  # nothing new: it stays open
+        dv.apply_devices({**data, key: [(99, "Headset (USB) [Windows WASAPI]")] + list(data[key])})
+        assert combo.dropMenu is None and combo.itemData(0) == 99
+        assert combo.currentText() == dict(data[key])[data["selected"]["input" if key == "inputs" else "output"]]
+        dv.apply_devices(data)
+
+
+LONG_MESSAGES = [
+    ("Your team hears the noise of your room", "Microphone (Realtek Audio) picks up a steady noise (a fan, the PC, hum) that is "
+     "louder than the noise gate, so it goes out all the time. Press Fit to my voice on the Voice page and talk for a few "
+     "seconds: it sets the gate over the noise."),
+    ("Audio path test: the cable was not checked", "The output device is not VB-CABLE. VALORANT only hears you through a "
+     "virtual cable."),
+    ("Your output device isn't connected", "V-COMMS is using Lautsprecher (High Definition Audio Device) instead of CABLE Input "
+     "(VB-Audio Virtual Cable). Once it is connected, stop and start the audio engine to go back to it."),
+    ("Profile saved", "a.json"),
+    ("Couldn't load the profile", "C:\\Users\\player\\Documents\\" + "a_name_without_any_space_in_it_" * 6 + ".json"),
+]
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_message_fits_into_the_window(window, seed):
+    """Its lines broke after a number of letters: next to a longer title their ends and the close button lay outside a small
+    window. The message could not be read, and stayed in the way."""
+    rng = np.random.default_rng(seed)
+
+    def check():
+        pump(timeout=0.03)
+        for bar in window.toasts._bars:
+            box, label = bar.geometry(), bar.contentLabel
+            assert box.left() > window.navigationInterface.geometry().right(), (window.width(), bar.title, box)
+            assert box.right() < window.width(), (window.width(), bar.title, box)
+            assert bar.rect().contains(bar.closeButton.geometry()) and bar.rect().contains(label.geometry())
+            text = label.fontMetrics().boundingRect(0, 0, label.width(), 5000, Qt.TextFlag.TextWordWrap.value, label.text())
+            assert 0 <= label.height() - text.height() < 5 and label.text().replace("\u200b", "") == bar.content
+            words = label.text().replace("\u200b", " ").split()  # (no line of it goes on past the edge)
+            assert max(label.fontMetrics().horizontalAdvance(word) for word in words) <= label.width()
+            assert label.geometry().left() > bar.titleLabel.geometry().right()
+
+    widths = [window.minimumWidth(), 1100, int(rng.integers(window.minimumWidth(), 1700))]
+    window.resize(int(rng.choice(widths)), 800)
+    pump(timeout=0.03)
+    for i in rng.permutation(len(LONG_MESSAGES))[:4]:
+        window.toasts.show(str(rng.choice(["info", "warning", "error", "success"])), *LONG_MESSAGES[i], 20_000)
+    assert len(window.toasts._bars) == 4
+    check()
+    for width in rng.permutation(widths):  # the window is made smaller or larger while they are up
+        window.resize(int(width), 800)
+        check()
+
+
+def test_a_message_covers_neither_the_navigation_nor_the_page_s_buttons(window):
+    """"Press Fit to my voice on the Voice page" lay over both the way to that page and the button."""
+    seen = set()
+    for size in ((window.minimumWidth(), window.minimumHeight()), (1100, 780)):
+        window.resize(*size)
+        for page in (window.liveView, window.voiceView, window.devicesView, window.settingsView):
+            window.switchTo(page)
+            window.toasts.show("warning", *LONG_MESSAGES[0], 20_000)
+            pump(timeout=0.4)  # (the navigation folds up or opens)
+            places = [QRect(w.mapTo(window, QPoint()), w.size()) for w in (window.navigationInterface, page.titleLabel, *(
+                page.actions.itemAt(i).widget() for i in range(page.actions.count()))) if w is not None and w.isVisible()]
+            seen.add(len(places))
+            bar = window.toasts._bars[-1].geometry()
+            assert not any(bar.intersects(place) for place in places), (page.objectName(), size, bar, places)
+            assert window.rect().contains(bar)
+    assert max(seen) >= 5  # the navigation, the title and the Voice page's three buttons
+
+
+def test_a_message_without_a_text_is_as_large_as_its_title(window):
+    """"Audio path test passed": the empty text was to be -1 px high, which Qt refused with a warning."""
+    said = []
+    before = qInstallMessageHandler(lambda kind, context, text: said.append(text))
+    try:
+        window.toasts.show("success", "Audio path test passed", "")
+        pump(timeout=0.05)
+        window.resize(window.minimumWidth(), 700)
+        pump(timeout=0.05)
+    finally:
+        qInstallMessageHandler(before)
+    assert not [text for text in said if "Negative sizes" in text]
+    bar = window.toasts._bars[-1]
+    title, cross = bar.titleLabel.geometry(), bar.closeButton.geometry()
+    assert title.right() < cross.left() and bar.rect().contains(cross) and bar.width() < 400 and bar.height() < 70
+
+
+def test_a_long_message_stays_long_enough_to_be_read(in_front):
+    """All went after 8 seconds, or 4: also one of 270 letters with what to do in it."""
+    window = in_front
+
+    def stays(level, title, text):
+        window.show_notification({"level": level, "title": title, "text": text})
+        return next(b for b in window.toasts._bars if b.title == title).expiry.interval()
+
+    letters = sum(map(len, LONG_MESSAGES[0]))
+    assert 50 * letters < stays("warning", *LONG_MESSAGES[0]) < 100 * letters
+    assert 50 * letters < stays("info", "I" + LONG_MESSAGES[0][0][1:], LONG_MESSAGES[0][1]) < 100 * letters
+    assert stays("warning", "Short", "x") == 8000 and stays("info", "Shorter", "x") == 4000
+    for bar in list(window.toasts._bars):
+        bar.close()
+    window.showMinimized()  # behind the game: from when the player is back
+    window.show_notification({"level": "warning", "title": LONG_MESSAGES[0][0], "text": LONG_MESSAGES[0][1]})
+    window.show_notification({"level": "warning", "title": "Short", "text": "x"})
+    window.showNormal()
+    window._sync_telemetry()
+    times = {b.title: b.expiry.interval() for b in window.toasts._bars}
+    assert 50 * letters < times[LONG_MESSAGES[0][0]] < 100 * letters and times["Short"] == 8000
+
+
+def test_every_page_fits_into_a_small_window(window):
+    """With the results of an audio path test on it the Devices page was 1060 px wide in any window: the device boxes
+    were out of sight in a small one."""
+    dv = window.devicesView
+    results = {"passed": True, "cable_checked": False, "steps": [
+        {"stage": "Mic", "status": "pass", "text": "peak -12.3 dBFS."},
+        {"stage": "DSP", "status": "warn", "text": LONG_MESSAGES[0][1]},
+        {"stage": "Cable", "status": "skip", "text": LONG_MESSAGES[2][1]}]}
+    window.switchTo(dv)
+    window.resize(1200, 800)
+    dv.show_path_test_result(results)
+    pump(timeout=0.1)
+    for width in (window.minimumWidth(), 1000, window.minimumWidth()):
+        window.resize(width, 800)
+        for page in (window.liveView, window.voiceView, window.settingsView, dv):
+            window.switchTo(page)
+            pump(timeout=0.15)
+            assert page.widget().width() <= page.viewport().width(), (page.objectName(), width)
+        for combo in (dv.inputCombo, dv.outputCombo, dv.monitorCombo, dv.blockCombo):
+            assert combo.mapTo(dv, combo.rect().topRight()).x() < dv.viewport().width()
+        assert dv.resultsLayout.count() == 4
+        for i in range(4):
+            label = dv.resultsLayout.itemAt(i).widget().contentLabel
+            assert label.height() >= label.heightForWidth(label.width()) and label.width() > 150
+        dv.show_path_test_result(results)
 
 
 def test_buffer_box_shows_a_profiles_own_size(window):
@@ -327,6 +597,20 @@ def test_first_run_setup_steps(window, fake_sd, monkeypatch):
         monkeypatch.setattr(wi, "cable_status", lambda: {"input": "ok", "output": "ok"})
         dialog.refresh()
         assert dialog.privacyButton.isHidden() and dialog.cableText.text().startswith("CABLE Input found")
+        assert '"CABLE Output (VB-Audio Virtual Cable)"' in dialog.valorantText.text()
+        here = {"input": "ok", "output": "ok", "input_name": "CABLE-A Input", "output_name": "CABLE-A Output",
+                "output_label": "CABLE-A Output (VB-Audio Cable A)", "voicemeeter": "ok"}
+        monkeypatch.setattr(wi, "cable_status", lambda: here)
+        dialog.refresh()
+        assert dialog.cableText.text().startswith("CABLE-A Input found") and "on CABLE-A Output." in dialog.cableText.text()
+        assert '"CABLE-A Output (VB-Audio Cable A)"' in dialog.valorantText.text()
+        here.update(input="missing", output="missing", input_name="", output_name="", output_label="")
+        dialog.refresh()
+        assert dialog.cableText.text().startswith("VoiceMeeter found") and "VoiceMeeter output" in dialog.valorantText.text()
+        assert dialog.cableButton.text() == "Get VB-CABLE"
+        monkeypatch.setattr(wi, "cable_status", lambda: {"input": "ok", "output": "ok"})
+        dialog.refresh()
+        assert dialog.cableButton.text() == "Check again"
 
         window.liveView.engineButton.click()  # the test needs the devices to itself
         assert pump(lambda: not dialog.testButton.isEnabled())
@@ -334,6 +618,7 @@ def test_first_run_setup_steps(window, fake_sd, monkeypatch):
         assert pump(lambda: window.liveView.engineButton.isEnabled())  # not while it says "Starting…"
         window.liveView.engineButton.click()
         assert pump(lambda: dialog.testButton.isEnabled())
+        assert dialog.testText.text().startswith("Records 2 seconds")  # no longer "Stop the audio engine"
 
         fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
         fake_sd.playrec_fn = lambda sent: sent * 0.9
@@ -347,7 +632,7 @@ def test_first_run_setup_steps(window, fake_sd, monkeypatch):
         assert pump(lambda: not dialog.testButton.isEnabled())
         dialog._run_test()
         pump(timeout=0.3)
-        assert not dialog.testText.text().startswith("Testing")
+        assert dialog.testText.text().startswith("Passed")  # what the last test found is still there
         window.liveView.engineButton.click()
         assert pump(lambda: window.liveView._state == "stopped")
     finally:
@@ -467,6 +752,70 @@ def test_waiting_for_a_lost_device_is_shown(window):
     assert window.engineNavItem.text() == "Start engine" and window.engineNavItem.isEnabled()
 
 
+def test_the_fit_button_shows_that_it_listens(window):
+    button = window.voiceView.fitButton
+    assert button.text() == "Fit to my voice"
+    window.bridge.apply_preset("Female Natural (Clear)")
+    window.bridge.toggle_engine()
+    assert pump(lambda: window.bridge.engine.is_running)
+    button.click()
+    assert pump(lambda: button.text() == "Listening… 0%") and "Click to stop" in button.toolTip()
+    window.bridge.fit_state.emit({"running": True, "heard": 0.35})
+    assert pump(lambda: button.text() == "Listening… 35%")
+    button.click()
+    assert pump(lambda: button.text() == "Fit to my voice") and "Talk for a few seconds" in button.toolTip()
+    window.bridge.toggle_engine()
+
+
+def test_the_tray_icon_tells_that_the_voice_is_off(window):
+    """A hotkey mutes the microphone or sends the player's own voice (the bypass), on purpose or by a slip of the hand: the
+    tray went on saying "live", and the pill on the Live page stayed green."""
+    from views.widgets import success_color, warning_color
+
+    def corner():  # of the tray icon, where the dot is
+        image = window.tray.icon().pixmap(32, 32).toImage()
+        return image.pixelColor(int(image.width() * 0.73), int(image.height() * 0.73)).name()
+
+    pill, plain = window.liveView.statusPill, corner()
+    window.bridge.toggle_engine()
+    assert pump(lambda: window.tray.toolTip().endswith("live") and pill._dot() == success_color())
+    for flag, said, tag in (("mic_muted", "microphone muted", "Muted"), ("bypass_effects", "your own voice", "Bypass")):
+        window.bridge.set_flag(flag, True)
+        assert pump(lambda: said in window.tray.toolTip() and pill._text.endswith(tag)), (window.tray.toolTip(), pill._text)
+        assert pill._dot() == warning_color() and corner() == "#ffaa00" != plain
+        window.bridge.set_flag(flag, False)
+        assert pump(lambda: window.tray.toolTip().endswith("live") and pill._dot() == success_color()) and corner() == plain
+    window.bridge.set_flag("mic_muted", True)
+    window.bridge.toggle_engine()
+    assert pump(lambda: window.tray.toolTip().endswith("stopped")) and corner() == plain  # nothing goes out anyway
+
+
+def test_start_waits_for_the_path_test_whatever_the_engine_says(window):
+    """The test stops the engine first; that message switched Start on again in the navigation, in the middle of the test."""
+    payload = dict(window.bridge._engine_payload(), state="stopped", running=False)
+    window.apply_path_test_state({"running": True})
+    window.apply_engine_state(payload)
+    assert not window.engineNavItem.isEnabled() and not window.trayEngineAction.isEnabled()
+    window.apply_engine_state(dict(payload, state="starting"))
+    window.apply_path_test_state({"running": False})  # (the engine that ran before starts again)
+    assert not window.engineNavItem.isEnabled() and not window.trayEngineAction.isEnabled()
+    window.apply_engine_state(dict(payload, state="running", running=True))
+    assert window.engineNavItem.isEnabled() and window.trayEngineAction.isEnabled()
+
+
+def test_a_failed_start_says_why_as_long_as_it_shows(window, fake_sd):
+    """The reason was in a message that goes after seconds; the pill said "Couldn't start" for good, the tray "stopped"."""
+    fake_sd.fail_open = "Invalid sample rate [PaErrorCode -9997]"
+    window.bridge.toggle_engine()
+    pill = window.liveView.statusPill
+    assert pump(lambda: pill._text == "Couldn't start")
+    assert window.bridge.engine.last_error and "sample rate" in pill.toolTip().lower(), pill.toolTip()
+    assert window.tray.toolTip().endswith("couldn't start")
+    fake_sd.fail_open = ""
+    window.bridge.toggle_engine()
+    assert pump(lambda: pill._text.startswith("Live")) and "sample rate" not in pill.toolTip().lower()
+
+
 def test_ai_note_is_current(window):
     text = window.settingsView.aiNote.text()
     assert "RVC v2" in text and "will not work" not in text
@@ -571,12 +920,13 @@ def test_first_run_setup(isolated_home, fake_sd, qapp):
         close_window(w)
 
 
-def test_hubert_download_hands_the_model_to_the_bridge_thread(window, onnx_models, monkeypatch):
+def test_hubert_download_hands_the_model_to_the_bridge_thread(window, in_front, onnx_models, monkeypatch):
     """After the download the model used to be loaded by calling the bridge directly on the GUI thread."""
     import main_window
 
     class InstantWorker(QObject):
         progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
         finished = pyqtSignal(bool, str)
 
         def __init__(self, parent=None):
@@ -608,7 +958,8 @@ def test_hubert_download_hands_the_model_to_the_bridge_thread(window, onnx_model
     assert load_threads == [False]  # loaded on the bridge thread, not the GUI thread
 
 
-def test_quitting_mid_download_stops_the_download_first(window, monkeypatch):
+@pytest.mark.parametrize("hold", [0.0, 1.5])
+def test_quitting_mid_download_stops_the_download_first(window, in_front, monkeypatch, hold):
     """Quitting during the HuBERT download destroyed the dialog with the download thread still running inside it, and
     Qt aborts the whole process then (a crash on exit). Quitting now cancels the download; one that cannot stop in
     time is detached from the dialog, so destroying the window cannot take it along."""
@@ -617,37 +968,36 @@ def test_quitting_mid_download_stops_the_download_first(window, monkeypatch):
 
     class SlowWorker(QThread):
         progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
         finished = pyqtSignal(bool, str)
-        hold_s = 0.0  # how long a cancel goes unnoticed (a network read that has not returned yet)
 
         def __init__(self, parent=None):
             super().__init__(parent)
-            self.hold, self.cancelled = SlowWorker.hold_s, threading.Event()
+            self.cancelled = threading.Event()
 
         def cancel(self):
             self.cancelled.set()
 
         def run(self):
             self.cancelled.wait()
-            time.sleep(self.hold)
+            time.sleep(hold)  # how long a cancel goes unnoticed (a network read that has not returned yet)
 
     monkeypatch.setattr(main_window, "HuBERTDownloadWorker", SlowWorker)
     monkeypatch.setattr(main_window, "HUBERT_CANCEL_WAIT_MS", 300)
-    workers = []
-    for hold in (0.0, 1.5):
-        SlowWorker.hold_s = hold
-        window.prompt_hubert_download("voice.onnx")
-        window.findChildren(main_window.HuBERTDownloadDialog)[-1].yesButton.click()
-        workers.append(window._hubert_workers[-1])
-    quick, stuck = workers
-    assert quick.isRunning() and stuck.isRunning() and stuck.parent() is not None
+    window.prompt_hubert_download("voice.onnx")
+    window.findChildren(main_window.HuBERTDownloadDialog)[-1].yesButton.click()
+    worker = window._hubert_workers[-1]
+    assert worker.isRunning() and worker.parent() is not None
     window.shutdown_engine()
-    assert quick.cancelled.is_set() and quick.isFinished()
-    assert stuck.cancelled.is_set() and stuck.isRunning() and stuck.parent() is None  # let go, not destroyed
-    assert stuck.wait(5000)  # it ends on its own (and before this test hands the window to the fixture)
+    assert worker.cancelled.is_set()
+    if hold:
+        assert worker.isRunning() and worker.parent() is None  # let go, not destroyed
+        assert worker.wait(5000)  # it ends on its own (and before this test hands the window to the fixture)
+    else:
+        assert worker.isFinished()
 
 
-def test_escape_on_the_download_dialog_cancels_the_download(window, monkeypatch):
+def test_escape_on_the_download_dialog_cancels_the_download(window, in_front, monkeypatch):
     """Esc closed the HuBERT dialog without cancelling the download (only the Cancel button did): ~360 MB went on
     downloading unseen, and when it finished the model loaded and switched the AI voice on by itself."""
     import main_window
@@ -655,6 +1005,7 @@ def test_escape_on_the_download_dialog_cancels_the_download(window, monkeypatch)
 
     class SlowWorker(QThread):
         progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
         finished = pyqtSignal(bool, str)
 
         def __init__(self, parent=None):
@@ -683,6 +1034,83 @@ def test_escape_on_the_download_dialog_cancels_the_download(window, monkeypatch)
         assert worker.cancelled.is_set(), dismiss
         assert worker.wait(5000)
     assert not window.bridge.config.enable_onnx
+
+
+def test_one_hubert_question_however_often_it_is_asked(window, in_front, monkeypatch):
+    """The AI voice's hotkey pressed again (or Start, or another model picked) put a second dialog over the first, and
+    "Download Now" in both had two downloads write the same file. One dialog now, for the model asked for last."""
+    import main_window
+
+    class Worker(QObject):
+        progress = pyqtSignal(int, float, float)
+        interrupted = pyqtSignal(float)
+        finished = pyqtSignal(bool, str)
+        started = []
+
+        def cancel(self):
+            pass
+
+        def isRunning(self):
+            return False
+
+        def start(self):
+            Worker.started.append(self)
+
+    monkeypatch.setattr(main_window, "HuBERTDownloadWorker", lambda parent=None: Worker(parent))
+    loads = []
+    window.onnxModelLoadRequested.disconnect()
+    window.onnxModelLoadRequested.connect(loads.append)
+
+    def questions():
+        return [d for d in window.findChildren(main_window.HuBERTDownloadDialog) if d.isVisible()]
+
+    for i in range(ITERATIONS):
+        Worker.started.clear(), loads.clear()
+        for name in ("a.onnx", "a.onnx", "b <i>.onnx"):
+            window.prompt_hubert_download(name)
+        (dialog,) = questions()
+        assert "('b <i>.onnx')" in dialog.bodyLabel.text()
+        if i % 3 == 0:  # not now: the next time it is asked again
+            dialog.cancelButton.click()
+            assert not questions()
+            continue
+        dialog.yesButton.click()
+        window.prompt_hubert_download("c.onnx")
+        assert questions() == [dialog] and len(Worker.started) == 1 and "Downloading" in dialog.bodyLabel.text()
+        Worker.started[0].finished.emit(i % 3 == 1, "")
+        assert not questions() and loads == (["c.onnx"] if i % 3 == 1 else [])
+
+
+def test_the_hubert_question_does_not_open_over_a_match(window, in_front, monkeypatch):
+    """The AI voice's hotkey, pressed in a match without its base model, opened the download dialog on top of the game
+    (Windows lets the program whose hotkey was pressed come to the front). It waits for the player now."""
+    import main_window
+
+    told = []
+    monkeypatch.setattr(window.tray, "showMessage", lambda title, *a: told.append(title))
+
+    def questions():
+        return [d for d in window.findChildren(main_window.HuBERTDownloadDialog) if d.isVisible()]
+
+    for away in ("tray", "minimized", "behind the game") * 3:
+        told.clear()
+        with monkeypatch.context() as m:
+            if away == "tray":
+                window.hide()
+            elif away == "minimized":
+                window.showMinimized()
+            else:
+                m.setattr(main_window.QApplication, "activeWindow", staticmethod(lambda: None))
+            window.prompt_hubert_download("a.onnx")
+            window.prompt_hubert_download("b.onnx")
+            assert not questions() and told == 2 * ["The AI voice needs a download"]
+        window.restore_from_tray()
+        window._sync_telemetry()  # (what the window's activation does)
+        assert pump(lambda: len(questions()) == 1), away
+        assert "b.onnx" in questions()[0].bodyLabel.text()
+        questions()[0].cancelButton.click()
+        window._sync_telemetry()
+        assert not questions()
 
 
 def test_second_launch_shows_the_window(window):
@@ -761,6 +1189,44 @@ def test_a_warning_nobody_could_see_is_there_when_the_player_is_back(window, mon
     assert titles() == ["The AI voice keeps its usual delay"] and balloons == ["Your audio device stopped"]
 
 
+def test_the_same_message_again_does_not_push_the_others_out(window, monkeypatch):
+    """A headset with a loose plug: "stopped" and "is back" every few minutes of a match filled the four places, and the
+    warning from its start was gone when the player looked. A button pressed again stacked copies of its message."""
+    monkeypatch.setattr(window.tray, "showMessage", lambda *a: None)
+    shown = lambda: [(b.title, b.content) for b in window.toasts._bars]  # noqa: E731
+    notify = lambda level, title: window.show_notification({"level": level, "title": title, "text": "x"})  # noqa: E731
+    want = ["Some hotkeys are taken", "Your audio device stopped", "Your voice is back"]
+
+    def a_match():
+        for bar in list(window.toasts._bars):
+            bar.close()
+        notify("warning", want[0])
+        for _ in range(5):
+            notify("error", want[1])
+            notify("success", want[2])
+
+    a_match()  # with the window open
+    assert shown() == [(title, "x") for title in want]
+    ys = [b.y() for b in window.toasts._bars]
+    assert ys == sorted(set(ys)) and ys[0] == window.toasts.TOP  # (no gap where the copies were)
+    window.toasts.show("error", want[1], "another reason", 4000)
+    assert len(shown()) == 4  # not the same message
+
+    clock = iter(["20:01", *["20:%02d" % m for m in range(2, 40)]])
+    import main_window
+
+    monkeypatch.setattr(main_window.time, "strftime", lambda *a: next(clock))
+    window.showMinimized()
+    pump(timeout=0.05)
+    a_match()
+    assert shown() == []
+    window.showNormal()
+    monkeypatch.setattr(window, "isActiveWindow", lambda: True)
+    window._sync_telemetry()
+    assert [t for t, _ in shown()] == want
+    assert [text for _, text in shown()] == ["x (20:01)", "x (20:10)", "x (20:11)"]  # when it came last
+
+
 def test_a_warning_behind_the_game_waits_for_the_player(window, monkeypatch):
     import main_window
 
@@ -771,13 +1237,15 @@ def test_a_warning_behind_the_game_waits_for_the_player(window, monkeypatch):
     window.show_notification({"level": "warning", "title": "Your audio device stopped", "text": ""})
     window.show_notification({"level": "info", "title": "Applies at the next start", "text": ""})
     assert balloons == ["Your audio device stopped"]
-    left = [b.expiry.remainingTime() for b in window.toasts._bars]
+    # (interval: such a timer may run 5 % late, and remainingTime says so)
+    shown = lambda: [b.expiry.interval() if b.expiry.isActive() else None for b in window.toasts._bars]
+    left = shown()
     assert left[0] > 60_000 and left[1] <= 4000
     active[0] = window
     window._sync_telemetry()  # the player clicks the window
-    assert all(b.expiry.remainingTime() <= 8000 for b in window.toasts._bars)
+    assert len(shown()) == 2 and all(ms <= 8000 for ms in shown())
     window.show_notification({"level": "warning", "title": "Seen at once", "text": ""})
-    assert len(balloons) == 1 and window.toasts._bars[-1].expiry.remainingTime() <= 8000
+    assert len(balloons) == 1 and shown()[-1] <= 8000
 
 
 def test_the_mouse_wheel_scrolls_the_page_and_leaves_the_sliders_alone(window):
@@ -915,6 +1383,34 @@ def test_the_setup_leaves_a_microphone_that_is_waited_for_alone(window):
     finally:
         dialog.done(0)
         dialog.deleteLater()
+
+
+@pytest.mark.parametrize("name, end", [("CABLE-A Input (VB-Audio Cable A)", "CABLE-A Output (VB-Audio Cable A)"),
+                                       ("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)")])
+def test_the_setup_names_the_cable_that_was_tested(isolated_home, fake_sd, qapp, monkeypatch, name, end):
+    """"Your voice reaches CABLE Output" with CABLE-A in use, and with VoiceMeeter that VALORANT would not hear a thing."""
+    import firstrun
+
+    fake_sd.devices[2]["name"], fake_sd.devices[3]["name"] = name, end
+    fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+    fake_sd.playrec_fn = lambda sent: sent * 0.9
+    window = build_window()
+    toasts = []
+    monkeypatch.setattr(window.toasts, "show", lambda level, title, text, ms: toasts.append((level, title)))
+    dialog = firstrun.FirstRunDialog(window)
+    try:
+        assert pump(lambda: name in window.devicesView.outputCombo.full_text())
+        dialog.testButton.click()
+        assert pump(lambda: toasts, timeout=20)
+        top = window.devicesView.resultsLayout.itemAt(0).widget()
+        if "CABLE-A" in name:
+            assert "your voice reaches CABLE-A Output," in dialog.testText.text() and toasts == [("success", "Audio path test passed")]
+        else:
+            assert "VoiceMeeter decides" in dialog.testText.text() and "VoiceMeeter decides" in top.content
+            assert toasts == [("info", "Audio path test passed up to VoiceMeeter")]
+    finally:
+        dialog.close()
+        close_window(window)
 
 
 def test_a_path_test_without_the_cable_never_says_valorant_hears_you(window, fake_sd, monkeypatch):

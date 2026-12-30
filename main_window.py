@@ -12,8 +12,8 @@ import time
 from collections import deque
 from pathlib import Path
 
-from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, QRectF, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPalette, QPixmap
+from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, QEvent, QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPalette, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
 from PyQt6 import sip
 import qfluentwidgets
@@ -37,7 +37,7 @@ from engine_bridge import EngineBridge
 from views import DevicesView, LiveView, SettingsView, VoiceView
 from views.dialogs import HuBERTDownloadDialog, ReportDialog
 from hubert_downloader import HuBERTDownloadWorker
-from views.devices_view import CABLE_NOT_CHECKED
+from views.devices_view import CABLE_NOT_CHECKED, VOICEMEETER_RESULT
 from views.widgets import Toasts
 
 THEME_KEYS = {"auto": Theme.AUTO, "light": Theme.LIGHT, "dark": Theme.DARK}
@@ -140,12 +140,19 @@ class MainWindow(FluentWindow):
         setThemeColor(accent if accent.isValid() and accent.alpha() > 0 else QColor("#0078D4"))
 
         super().__init__()
-        self.toasts = Toasts(self)
+        self.toasts = Toasts(self, self.navigationInterface)
+        self.navigationInterface.installEventFilter(self)
         self.settings = settings
         self._quitting = False
         self._hubert_workers: list = []  # HuBERT downloads started from this window (stopped when it quits)
+        self._hubert_dialog = None       # the one download dialog, while it is open
+        self._hubert_target = ""         # the AI model that is loaded once the base model is there
+        self._hubert_asked = False       # the question waits until the player is back at the window
         self._session_ending = False
         self._engine_live = False
+        self._engine_state = "stopped"
+        self._voice_off = ""             # why the team does not hear the changed voice, for the tray icon
+        self._tray_marked = False
         self._first_show = True
         self._theme_key = saved_theme
         self._mica_pref = settings.value("appearance/mica", True, type=bool)
@@ -224,6 +231,7 @@ class MainWindow(FluentWindow):
         lv.quitRequested.connect(self.quit_app)
         vv.paramChanged.connect(b.set_param)
         vv.resetRequested.connect(b.reset_to_preset)
+        vv.fitRequested.connect(b.fit_voice)
         vv.presetRequested.connect(b.apply_preset)
         vv.presetSaveRequested.connect(b.save_preset)
         vv.presetImportRequested.connect(b.import_preset)
@@ -265,6 +273,7 @@ class MainWindow(FluentWindow):
         b.flags_changed.connect(sv.apply_flags)
         b.flags_changed.connect(self.apply_flags)
         b.devices_changed.connect(dv.apply_devices)
+        b.fit_state.connect(vv.apply_fit_state)
         b.engine_state_changed.connect(lv.apply_engine_state)
         b.engine_state_changed.connect(dv.apply_engine_state)
         b.engine_state_changed.connect(self.apply_engine_state)
@@ -353,6 +362,9 @@ class MainWindow(FluentWindow):
 
     def apply_flags(self, flags: dict) -> None:
         """Lite mode is a window-level matter too: no Mica, no fades, and memory handed back while hidden."""
+        self._voice_off = ("microphone muted" if flags.get("mic_muted") else
+                           "bypass, your own voice goes out" if flags.get("bypass_effects") else "")
+        self._render_engine_state()
         lite = bool(flags.get("lite_mode"))
         if lite == self._lite:
             return
@@ -370,25 +382,55 @@ class MainWindow(FluentWindow):
 
     def apply_engine_state(self, data: dict) -> None:
         running = data["state"] == "running"
+        self._engine_state = data["state"]
         self._engine_live = data["state"] in ("running", "starting")
         self._apply_animation_policy()
         self.engineNavItem.setText("Stop engine" if running else "Start engine")
         self.engineNavItem.setIcon(FluentIcon.PAUSE if running else FluentIcon.POWER_BUTTON)
-        self.engineNavItem.setEnabled(data["state"] != "starting")
         self.trayEngineAction.setText("Stop engine" if running else "Start engine")
         self.trayEngineAction.setIcon(FluentIcon.PAUSE if running else FluentIcon.POWER_BUTTON)
-        self.trayEngineAction.setEnabled(data["state"] != "starting" and not self._path_test_busy)
-        state = {"running": "live", "waiting": "waiting for your audio device"}.get(data["state"], "stopped")
-        self.tray.setToolTip(f"{APP_NAME}  ·  {state}")
+        self._render_engine_state()
 
     def apply_path_test_state(self, data: dict) -> None:
         self._path_test_busy = bool(data["running"])
         self.liveView.set_busy(bool(data["running"]))
-        self.engineNavItem.setEnabled(not data["running"])
-        self.trayEngineAction.setEnabled(not data["running"])
+        self._render_engine_state()
+
+    def _render_engine_state(self) -> None:
+        """Start and Stop in the navigation and the tray, and what the tray icon says and shows. It said "live" while the
+        microphone was muted or the bypass sent the player's own voice, both of which a hotkey does (or a slip of the
+        hand on one); an amber dot on the icon shows it without opening anything."""
+        state = self._engine_state
+        for item in (self.engineNavItem, self.trayEngineAction):
+            item.setEnabled(state != "starting" and not self._path_test_busy)
+        said = {"running": self._voice_off or "live", "waiting": "waiting for your audio device",
+                "starting": "starting", "error": "couldn't start"}.get(state, "stopped")
+        self.tray.setToolTip(f"{APP_NAME}  ·  {said}")
+        marked = state == "running" and bool(self._voice_off)
+        if marked != self._tray_marked:
+            self._tray_marked = marked
+            self.tray.setIcon(self._marked_icon() if marked else self.windowIcon())
+
+    def _marked_icon(self) -> QIcon:
+        icon = QIcon()
+        for size in (16, 20, 24, 32, 48):
+            pixmap = self.windowIcon().pixmap(size, size)
+            ratio = pixmap.devicePixelRatio()
+            side = pixmap.width() / ratio
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor(0, 0, 0, 160), side / 16))
+            painter.setBrush(QColor(255, 170, 0))
+            painter.drawEllipse(QRectF(side * 0.5, side * 0.5, side * 0.46, side * 0.46))
+            painter.end()
+            icon.addPixmap(pixmap)
+        return icon
 
     def on_path_test_finished(self, data: dict) -> None:
-        if data["passed"] and not data["cable_checked"]:
+        if data["passed"] and data.get("voicemeeter"):
+            self.show_notification({"level": "info", "title": "Audio path test passed up to VoiceMeeter",
+                                    "text": VOICEMEETER_RESULT})
+        elif data["passed"] and not data["cable_checked"]:
             self.show_notification({"level": "warning", "title": CABLE_NOT_CHECKED,
                                     "text": "The output device is not VB-CABLE. VALORANT only hears you through a virtual cable."})
         elif data["passed"]:
@@ -398,6 +440,10 @@ class MainWindow(FluentWindow):
                 {"level": "error", "title": "Audio path test failed", "text": "Details are on the Devices page."}
             )
 
+    def _looked_at(self) -> bool:
+        """The window is on screen, and the player is in it and not in the game in front of it."""
+        return self.isVisible() and not self.isMinimized() and QApplication.activeWindow() is not None
+
     def show_notification(self, data: dict) -> None:
         """A toast in the window. A warning that nobody can see there (the window is minimized, in the tray, or behind the
         game) is a tray message too, and is there when the player comes back to the window: "Your audio device stopped"
@@ -405,31 +451,56 @@ class MainWindow(FluentWindow):
         level, title, text = data["level"], data["title"], data.get("text", "")
         important = level in ("error", "warning")
         on_screen = self.isVisible() and not self.isMinimized()
-        looked_at = on_screen and QApplication.activeWindow() is not None
+        looked_at = self._looked_at()
         if important and not looked_at:
             self.tray.showMessage(title, text, QSystemTrayIcon.MessageIcon.Warning, 4000)
         if on_screen:
             self.toasts.show(level, title, text, UNSEEN_TOAST_MS if (important or data.get("keep")) and not looked_at else
-                             WARNING_TOAST_MS if important else 4000)
+                             max(WARNING_TOAST_MS if important else 4000, Toasts.reading_ms(title, text)))
         elif important or data.get("keep") or self._unseen:  # (what follows a warning, "Your voice is back", belongs to it)
-            self._unseen.append((level, title, f"{text} ({time.strftime('%H:%M')})".strip()))
+            # (the same one again: the last time it came is what counts, and it takes no place from the others)
+            for earlier in [m for m in self._unseen if m[:3] == (level, title, text)]:
+                self._unseen.remove(earlier)
+            self._unseen.append((level, title, text, time.strftime("%H:%M")))
 
     def _show_unseen(self) -> None:
         """The player is back at the window: the messages that came meanwhile, for as long as any other toast."""
         unseen, self._unseen = list(self._unseen), deque(maxlen=Toasts.MAX_VISIBLE)
-        for level, title, text in unseen:
-            self.toasts.show(level, title, text, WARNING_TOAST_MS)
+        for level, title, text, when in unseen:
+            self.toasts.show(level, title, f"{text} ({when})".strip(), UNSEEN_TOAST_MS)
         self.toasts.expire_within(WARNING_TOAST_MS)
+        if self._hubert_asked:
+            self._open_hubert_dialog()
 
     # ------------------------------------------------------------------ problem reports
     def request_report(self) -> None:
         versions = f"Qt {QT_VERSION_STR}  |  PyQt {PYQT_VERSION_STR}  |  QFluentWidgets {qfluentwidgets.__version__}"
         self.reportPrepareRequested.emit(versions)
 
-
     def prompt_hubert_download(self, target_model_path: str) -> None:
-        model_name = Path(target_model_path).name
-        dialog = HuBERTDownloadDialog(self, target_model_name=model_name)
+        """The AI voice was asked for and its base model is missing. One question at a time: the hotkey pressed again (or
+        Start) put a second dialog over the first, and with both on "Download Now" two downloads wrote the same file, so
+        that neither passed its check. Asked from inside a match, it waits: a dialog that opens over a fullscreen game
+        takes the player out of it."""
+        self._hubert_target = target_model_path
+        if self._hubert_dialog is not None:
+            self._hubert_dialog.set_model(Path(target_model_path).name)
+        elif self._looked_at():
+            self._open_hubert_dialog()
+        else:
+            self._hubert_asked = True
+            self.show_notification({"level": "warning", "title": "The AI voice needs a download",
+                                    "text": "Its base model (about 360 MB) is missing. Open V-COMMS to download it."})
+
+    def _open_hubert_dialog(self) -> None:
+        self._hubert_asked = False
+        dialog = self._hubert_dialog = HuBERTDownloadDialog(self, target_model_name=Path(self._hubert_target).name)
+
+        def forget(*_args) -> None:
+            if self._hubert_dialog is dialog:
+                self._hubert_dialog = None
+
+        dialog.finished.connect(forget)
 
         def start_download() -> None:
             dialog.set_downloading()
@@ -440,6 +511,7 @@ class MainWindow(FluentWindow):
             # AI voice switched itself on (in the middle of a match, perhaps) for a download the player had cancelled
             dialog.rejected.connect(worker.cancel)
             worker.progress.connect(dialog.update_progress)
+            worker.interrupted.connect(dialog.show_interrupted)
 
             def on_finished(success: bool, msg: str) -> None:
                 dialog.close()
@@ -450,7 +522,7 @@ class MainWindow(FluentWindow):
                         "text": "Loading your voice model now...",
                     })
                     # queued onto the bridge thread: loading takes seconds and must not run on (or freeze) this one
-                    self.onnxModelLoadRequested.emit(target_model_path)
+                    self.onnxModelLoadRequested.emit(self._hubert_target)
                 else:
                     self.show_notification({
                         "level": "error",
@@ -530,7 +602,10 @@ class MainWindow(FluentWindow):
             self.restore_from_tray()
 
     def restore_from_tray(self) -> None:
-        self.showNormal()
+        # Only no longer minimized: showNormal() also shrank a maximized window, each time it came back from the tray,
+        # and at a click on the tray icon or a second start while it was open
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
 
@@ -555,6 +630,11 @@ class MainWindow(FluentWindow):
         if toasts is not None:
             toasts.relayout()
 
+    def eventFilter(self, obj, e) -> bool:
+        if e.type() == QEvent.Type.Resize and obj is getattr(self, "navigationInterface", None):  # (called in __init__, too)
+            self.toasts.relayout()  # they keep clear of it
+        return super().eventFilter(obj, e)
+
     def showEvent(self, e) -> None:
         super().showEvent(e)
         if self._first_show:
@@ -571,12 +651,13 @@ class MainWindow(FluentWindow):
         self._sync_telemetry()
 
     def closeEvent(self, e) -> None:
+        if not self._quitting:  # (quit_app has, before it hid the window) also when Windows shuts down with it open
+            self.settings.setValue("window/geometry", self.saveGeometry())
         if self._quitting or self._session_ending:
             super().closeEvent(e)
             return
         # closing only hides the window: audio and hotkeys keep running from the tray
         e.ignore()
-        self.settings.setValue("window/geometry", self.saveGeometry())
         self.hide()
         self.tray.showMessage(
             f"{APP_NAME} is still running",

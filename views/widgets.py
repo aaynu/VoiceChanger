@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -88,6 +89,11 @@ def plain(label: QLabel) -> QLabel:
     devices: a shared preset named '<img src=...>' put that picture into the window, wherever the picture was."""
     label.setTextFormat(Qt.TextFormat.PlainText)
     return label
+
+
+def breakable(text: str) -> str:
+    """Lets a very long word (a file name, a path) go on in the next line: a label cuts it off at its edge otherwise."""
+    return re.sub(r"\S{24,}", lambda word: "\u200b".join(re.findall(r".{1,8}", word[0])), text)
 
 
 def plain_tip(text: str) -> str:
@@ -373,12 +379,34 @@ class ReflowGrid(QWidget):
 # ======================================================================================================
 
 class PlainInfoBar(InfoBar):
-    """InfoBar for text with names in it (see ``plain``)."""
+    """InfoBar for text with names in it (see ``plain``), which fits into its window."""
+
+    LONGEST_LINE = 800  # px
+    room = 0  # px for all of it, 0: the width of its parent
 
     def _adjustText(self) -> None:  # sets the text of both labels; called by the constructor, too
         plain(self.titleLabel)
-        plain(self.contentLabel)
-        super()._adjustText()
+        plain(self.contentLabel).setWordWrap(True)
+        self.titleLabel.setText(self.title)
+        self.contentLabel.setText(breakable(self.content))
+        self._fit()
+
+    def _fit(self) -> None:
+        """As wide as its text, up to the room there is. (The library breaks the lines after a number of letters that goes
+        by the window's width alone: next to a longer title their ends and the close button lay outside a small window,
+        and the message could be neither read nor closed.)"""
+        label, room = self.contentLabel, self.room or (self.parentWidget() or self).width()
+        if not self.content:  # a title alone (the label is hidden, and has no height)
+            self.adjustSize()
+            return
+        label.ensurePolished()
+        width = min(label.fontMetrics().size(0, self.content).width() + 2, self.LONGEST_LINE)
+        for _ in range(2):
+            label.setMinimumSize(0, 0)  # (heightForWidth counts with, and gives, no less than that)
+            label.setFixedSize(width, label.heightForWidth(width))
+            self.textLayout.invalidate()  # (a layout in a layout keeps the size it had)
+            self.adjustSize()
+            width = max(width - max(self.width() - room, 0), 120)
 
 
 class Toasts:
@@ -386,15 +414,23 @@ class Toasts:
     Transient InfoBars at the window's top-right, without the library's slide and fade animations. Those
     repaint a large part of the window for 200 ms per toast and measurably delay audio blocks while the
     engine is live, so a toast simply appears, stays and disappears.
+
+    They keep clear of the navigation and of the page's header: "press Fit to my voice on the Voice page" lay over
+    both the way to that page and the button, and "couldn't start" over the Start button.
     """
 
-    TOP = 56      # just below the 48 px title bar
+    TOP = 120     # below the title bar and the page's header
     MARGIN = 16
     MAX_VISIBLE = 4   # a burst of messages replaces the oldest instead of covering the window
 
-    def __init__(self, window: QWidget):
-        self._window = window
+    def __init__(self, window: QWidget, navigation: Optional[QWidget] = None):
+        self._window, self._navigation = window, navigation
         self._bars: List[InfoBar] = []
+
+    @staticmethod
+    def reading_ms(title: str, text: str) -> int:
+        """How long it takes to notice a message and to read it, at some 20 letters a second."""
+        return 2000 + 50 * (len(title) + len(text))
 
     def show(self, level: str, title: str, text: str, duration_ms: int = 4000) -> None:
         icon = {
@@ -402,15 +438,17 @@ class Toasts:
             "error": InfoBarIcon.ERROR,
             "warning": InfoBarIcon.WARNING,
         }.get(level, InfoBarIcon.INFORMATION)
+        # The same message again takes the place of the one on screen. A headset with a loose plug, or a button pressed
+        # again, used to fill all four places with one message and push out the others, unread
+        for bar in [b for b in self._bars if (b.icon, b.title, b.content) == (icon, title, text)]:
+            self._drop(bar)
         while len(self._bars) >= self.MAX_VISIBLE:
-            oldest = self._bars[0]
-            oldest.close()
-            self._forget(oldest)  # does nothing when closing it already removed it
+            self._drop(self._bars[0])
         bar = PlainInfoBar(icon, title, text, Qt.Orientation.Horizontal, True, -1, InfoBarPosition.NONE, self._window)
         bar.setGraphicsEffect(None)  # InfoBar keeps an opacity effect attached, which forces offscreen rendering
         bar.closedSignal.connect(lambda b=bar: self._forget(b))
         self._bars.append(bar)
-        bar.show()  # sizes itself to its text
+        bar.show()
         self.relayout()
         bar.raise_()
         # the expiry timer belongs to the toast, so it is gone with it: an ownerless singleShot can fire after the
@@ -422,16 +460,25 @@ class Toasts:
         bar.expiry = expiry
 
     def expire_within(self, duration_ms: int) -> None:
-        """No toast stays longer than this from now on."""
+        """No toast stays longer than this from now on, or than it takes to read it."""
         for bar in self._bars:
-            if bar.expiry.remainingTime() > duration_ms:
-                bar.expiry.start(duration_ms)
+            stay = max(duration_ms, self.reading_ms(bar.title, bar.content))
+            if bar.expiry.remainingTime() > stay:
+                bar.expiry.start(stay)
 
     def relayout(self) -> None:
-        y = self.TOP
+        y, right = self.TOP, self._window.width() - self.MARGIN
+        room = right - self.MARGIN - (self._navigation.width() if self._navigation is not None else 0)
         for bar in self._bars:
-            bar.move(max(self._window.width() - bar.width() - self.MARGIN, 0), y)
+            if bar.room != room:
+                bar.room = room
+                bar._fit()
+            bar.move(max(right - bar.width(), 0), y)
             y += bar.height() + GAP_SM
+
+    def _drop(self, bar: InfoBar) -> None:
+        bar.close()
+        self._forget(bar)  # does nothing when closing it already removed it
 
     def _forget(self, bar: InfoBar) -> None:
         if bar in self._bars:
@@ -686,15 +733,16 @@ class StatusPill(QWidget):
         self._font = getFont(13, QFont.Weight.DemiBold)
         self._text = ""
         self._kind = "idle"
+        self._tip = ""  # what there is to say about it
         self.setFixedHeight(32)
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.set_status("Stopped", "idle")
         qconfig.themeChangedFinished.connect(self.update)
 
-    def set_status(self, text: str, kind: str) -> None:
-        if text == self._text and kind == self._kind:
+    def set_status(self, text: str, kind: str, tip: str = "") -> None:
+        if (text, kind, tip) == (self._text, self._kind, self._tip):
             return
-        self._text, self._kind = text, kind
+        self._text, self._kind, self._tip = text, kind, tip
         self.setAccessibleName(text)
         self.updateGeometry()
         self._fit()
@@ -709,7 +757,7 @@ class StatusPill(QWidget):
     def _fit(self) -> None:
         room = max(self.width() - self.MARGINS + 1, 0)
         self._shown = QFontMetrics(self._font).elidedText(self._text, Qt.TextElideMode.ElideMiddle, room)
-        self.setToolTip(plain_tip(self._text) if self._shown != self._text else "")
+        self.setToolTip(plain_tip(self._tip or self._text) if self._tip or self._shown != self._text else "")
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)
@@ -1001,6 +1049,15 @@ class ElidedComboBox(ComboBox):
 
     def full_text(self) -> str:
         return self._full
+
+    def set_entries(self, entries) -> None:
+        """The entries from now on, [(data, text), ...]. An open list of others is closed: a click in it picks by the place
+        in the list, where another device is now (one was plugged in, or came back, while the player was choosing)."""
+        if [tuple(e) for e in entries] != [(item.userData, item.text) for item in self.items]:
+            self._closeComboMenu()
+            self.clear()
+            for data, text in entries:
+                self.addItem(text, userData=data)
 
     def show_unlisted(self, text: str) -> None:
         """Shows a text that is none of the entries: none is selected, so that each of them can be picked."""

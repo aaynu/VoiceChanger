@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Dict, Optional
@@ -54,7 +55,11 @@ def claim_instance() -> bool:
     kernel32.CreateMutexW.restype = ctypes.c_void_p
     handle = kernel32.CreateMutexW(None, False, APP_MUTEX)
     already = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
-    if handle:
+    if handle and already:
+        # A handle kept here would itself keep the mutex alive: once the other copy has ended, this one could never take
+        # its place, and every further launch would take this one for the running copy
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+    elif handle:
         _mutex_handle = handle
     return not already
 
@@ -70,6 +75,15 @@ def instance_running() -> bool:
         return False
     kernel32.CloseHandle(ctypes.c_void_p(handle))
     return True
+
+
+def message_box(text: str) -> None:
+    """Windows' own message box: for a copy that has no window to show anything in."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(None, text, APP_NAME, 0x00010030)  # MB_ICONWARNING | MB_SETFOREGROUND
+        except Exception:
+            pass
 
 
 def allow_other_to_take_focus() -> None:
@@ -117,6 +131,26 @@ def autostart_enabled() -> bool:
     return True
 
 
+def repair_autostart() -> bool:
+    """Points the Run entry at this copy when the one it names is gone: V-COMMS moved to another folder, or run from a
+    folder that was deleted since. Settings said On, Windows found nothing to start, and the hotkeys and the voice were
+    missing in the next match. An entry whose copy is still there is left alone, and so is Task Manager's own switch.
+    Returns whether the entry was changed."""
+    winreg = _winreg()
+    if winreg is None:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE) as key:
+            command = str(winreg.QueryValueEx(key, APP_NAME)[0])
+            files = re.findall(r'"([^"]+)"', command)  # the exe, and from source the script too
+            if not files or all(os.path.exists(f) for f in files) or command == launch_command():
+                return False
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, launch_command())
+    except OSError:  # no such entry: Start with Windows is off
+        return False
+    return True
+
+
 def set_autostart(enabled: bool) -> bool:
     """Adds or removes the per-user Run entry (no admin needed). Returns whether the change stuck."""
     winreg = _winreg()
@@ -148,13 +182,18 @@ def cable_status() -> Dict[str, str]:
     Whether VB-CABLE's two endpoints exist, read from Windows' own audio device list (no audio API, no admin):
     {"input": ..., "output": ...} with "ok", "disabled", "unplugged" or "missing" ("unknown" off Windows).
     "input" is the playback device V-COMMS writes to; "output" is the recording device VALORANT listens to.
+    "input_name", "output_name" and "output_label" are what Windows calls them, and "voicemeeter" is "ok" when that is
+    there. Any of VB-Audio's cables will do, under any name: with CABLE-A or the Hi-Fi Cable, or a CABLE Output that the
+    player had given a name of their own, a setup that worked was told to install VB-CABLE.
     """
     winreg = _winreg()
     if winreg is None:
         return {"input": "unknown", "output": "unknown"}
     states = {1: "ok", 2: "disabled", 4: "missing", 8: "unplugged"}
-    result = {"input": "missing", "output": "missing"}
-    for flow, role, wanted in (("Render", "input", "CABLE Input"), ("Capture", "output", "CABLE Output")):
+    rank = {"ok": 2, "disabled": 1, "unplugged": 1, "missing": 0}
+    cables: Dict[str, dict] = {}  # by driver: each end's (rank, has its usual name, state, name)
+    voicemeeter = "missing"
+    for flow, role, usual in (("Render", "input", "input"), ("Capture", "output", "output")):
         try:
             root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"{MMDEVICES}\{flow}")
         except OSError:
@@ -174,11 +213,23 @@ def cable_status() -> Dict[str, str]:
                         state = int(winreg.QueryValueEx(dev, "DeviceState")[0])
                 except OSError:
                     continue
-                if name == wanted and "VB-Audio" in str(iface):
-                    found = states.get(state, "disabled")
-                    if result[role] != "ok":  # an active copy wins over a disabled one
-                        result[role] = found
-    return result
+                name, driver, found = str(name), str(iface), states.get(state, "disabled")
+                if "VB-Audio" not in driver:
+                    continue
+                if "voicemeeter" in driver.lower():
+                    voicemeeter = "ok" if found == "ok" and role == "input" else voicemeeter
+                elif "cable" in driver.lower():
+                    # (an active copy wins over a disabled one, and "CABLE Input" over its "CABLE In 16ch")
+                    end = (rank[found], usual in name.lower(), found, name)
+                    ends = cables.setdefault(driver, {})
+                    ends[role] = max(end, ends.get(role, end))
+    none = (0, False, "missing", "")
+    best = max(cables, default="", key=lambda driver: (
+        sum(cables[driver].get(role, none)[0] for role in ("input", "output")), driver == "VB-Audio Virtual Cable", driver))
+    ends = cables.get(best, {})
+    into, out_of = ends.get("input", none), ends.get("output", none)
+    return {"input": into[2], "output": out_of[2], "input_name": into[3], "output_name": out_of[3],
+            "output_label": f"{out_of[3]} ({best})" if out_of[3] else "", "voicemeeter": voicemeeter}
 
 
 def mic_privacy() -> str:

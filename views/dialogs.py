@@ -338,14 +338,10 @@ class HuBERTDownloadDialog(FastMessageBox):
     def __init__(self, parent: QWidget, target_model_name: str = ""):
         super().__init__(parent)
         self.viewLayout.addWidget(SubtitleLabel("AI Neural Voice Base Model Required"))
-        desc = (
-            f"The selected model ('{target_model_name}') is an RVC neural voice model.\n\n"
-            "It requires the HuBERT ContentVec neural base model (~360 MB) for hardware-accelerated "
-            "RTX / DirectML GPU conversion.\n\n"
-            "Would you like V-COMMS to download it automatically now?"
-        )
-        self.bodyLabel = BodyLabel(desc)
+        self._downloading = False
+        self.bodyLabel = plain(BodyLabel())
         self.bodyLabel.setWordWrap(True)
+        self.set_model(target_model_name)
         self.viewLayout.addWidget(self.bodyLabel)
 
         self.progressBar = ProgressBar(self)
@@ -366,11 +362,26 @@ class HuBERTDownloadDialog(FastMessageBox):
         except Exception:
             pass
 
+    def set_model(self, name: str) -> None:
+        """The AI model that is waiting for the base model (another one may be picked while the question is open)."""
+        if not self._downloading:
+            self.bodyLabel.setText(
+                f"The selected model ('{name}') is an RVC neural voice model.\n\n"
+                "It requires the HuBERT ContentVec neural base model (~360 MB) for hardware-accelerated "
+                "RTX / DirectML GPU conversion.\n\n"
+                "Would you like V-COMMS to download it automatically now?"
+            )
+
     def set_downloading(self) -> None:
+        self._downloading = True
         self.bodyLabel.setText("Downloading HuBERT ContentVec neural base model (vec-768-layer-12.onnx)...\nThis is a one-time download.")
         self.yesButton.setEnabled(False)
         self.progressBar.show()
         self.statusLabel.show()
+
+    def show_interrupted(self, mb: float) -> None:
+        """It stood still at the last number, which looks like a dialog that has crashed."""
+        self.statusLabel.setText(f"The connection was lost at {mb:.1f} MB. Trying again…")
 
     def update_progress(self, pct: int, mb: float, total_mb: float) -> None:
         self.progressBar.setValue(pct)

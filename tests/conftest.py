@@ -67,11 +67,14 @@ def isolated_home(tmp_path, monkeypatch):
 def fake_sd(monkeypatch):
     """engine.sd replaced by a scripted sounddevice (see fakes.FakeSoundDevice)."""
     import engine
+    import winintegration
     from fakes import FakeSoundDevice
 
     sd = FakeSoundDevice()
     monkeypatch.setattr(engine, "sd", sd)
     monkeypatch.setattr(engine, "SOUNDDEVICE_AVAILABLE", True)
+    monkeypatch.setattr(engine, "sound_system_error", "")
+    monkeypatch.setattr(winintegration, "mic_privacy", lambda: "ok")  # (whatever the PC running the tests has set)
     return sd
 
 

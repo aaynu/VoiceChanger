@@ -242,6 +242,7 @@ class AIHost:
         finally:
             theirs.close()  # only the other process holds that end now: this side is told when it ends
         self._closed = False
+        self._gave_up = False  # a call went unanswered: whatever comes through the pipe after that is not an answer
         self._answer_by = 0.0  # time.monotonic() by which the running call must be over (0: none is running)
         self._late = (0.0, 0.0)  # the _answer_by last found to have passed, and when that was
         _live.add(self)
@@ -284,10 +285,15 @@ class AIHost:
         with self._lock:
             if self._closed:
                 raise HostGone("the AI voice's process was closed")
+            if self._gave_up:
+                raise HostGone(f"the AI voice's process ended{self._exit_reason()}")
             self._answer_by = time.monotonic() + timeout
             try:
                 self._conn.send(request)
                 if not self._conn.poll(timeout):
+                    # An answer that comes just before the kill stays in the pipe, and the next call would take it for
+                    # its own: the sound of an older chunk, or another model's names
+                    self._gave_up = True
                     self._proc.kill()  # stuck in the GPU driver: it will not come back
                     raise HostGone(f"the AI voice's process did not answer for {timeout:.0f} s")
                 ok, answer = self._conn.recv()

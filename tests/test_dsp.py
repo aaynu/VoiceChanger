@@ -1757,6 +1757,54 @@ def test_a_splice_moved_for_a_burst_still_lands_in_phase(semitones):
     assert all(quiet or shifter.SPLICE_MIN + 1 < d < shifter.SPLICE_MAX - 1 for d, quiet in landed), max(landed)
 
 
+@pytest.mark.parametrize("block", [64, 128, 256, 512])
+@pytest.mark.parametrize("semitones, at_most_ms", [(1.0, 12.0), (3.0, 12.0), (5.5, 13.0), (8.0, 14.5)])
+def test_a_high_voice_is_no_later_than_it_has_to_be(semitones, at_most_ms, block):
+    """The head always turned back with 330 samples in hand, whatever the pitch and the buffer: the voice was 14 to 17 ms
+    late, 2.5 to 5 ms more than needed. What the splice search compares with must still have been recorded."""
+    shifter = eng.CubicPeriodLockedPitchShifter(SR)
+    find, recorded, delays = shifter._find_period_locked_delay, [], []
+
+    def spy(w, search_dir):
+        recorded.append(shifter._written - (w - shifter.delay_a))  # how much there is from where head A reads on
+        return find(w, search_dir)
+
+    shifter._find_period_locked_delay = spy
+    for freq in (90.0, 120.0, 160.0, 220.0):
+        y = spoken(freq, 1.5, seed=int(freq))
+        for i in range(0, len(y) - block + 1, block):
+            shifter.process_into(y[i : i + block], semitones)
+            if i > SR // 2:
+                delays.append(shifter.delay_a / 48.0)
+    assert np.mean(delays) < at_most_ms - (block < 256) and min(recorded) >= shifter.REF_LEN and len(recorded) > 8
+
+
+@pytest.mark.parametrize("block", [64, 128, 256, 512])
+@pytest.mark.parametrize("semitones", [-2.0, -4.2, -7.0])
+def test_a_deep_voice_is_later_only_for_a_low_speaker(semitones, block):
+    """The head always waited until the longest pitch period there is (46 Hz) fitted into its jump: every voice was 20 ms
+    late, 4 to 5 ms more than one from ~80 Hz up needs. A lower one keeps the room, and all of them jump in phase."""
+    late = {}
+    for freq in (62.0, 100.0, 120.0, 160.0, 220.0):
+        shifter = eng.CubicPeriodLockedPitchShifter(SR)
+        find, match, delays = shifter._find_period_locked_delay, [], []
+
+        def spy(w, search_dir, shifter=shifter, find=find, match=match):
+            delay = find(w, search_dir)
+            match.append(shifter._splice_corr)
+            return delay
+
+        shifter._find_period_locked_delay = spy
+        y = spoken(freq, 2.5, seed=int(freq))
+        for i in range(0, len(y) - block + 1, block):
+            shifter.process_into(y[i : i + block], semitones)
+            if i > SR:
+                delays.append(shifter.delay_a / 48.0)
+        late[freq] = np.mean(delays)
+        assert min(match[2:]) > 0.9 and len(match) > 6, (freq, min(match[2:]))
+    assert max(late[f] for f in (100.0, 120.0, 160.0, 220.0)) < 18.0 and late[62.0] < 21.0, late
+
+
 def chain_output(x, name, block=256):
     """What a preset makes of ``x`` with everything but the shift, the formants and the consonants off."""
     p = eng.VoiceParameters(**{**asdict(eng.TACTICAL_PRESETS[name]), "reverb_mix": 0.0, "drive_db": 0.0, "ring_mod_mix": 0.0,
@@ -1866,3 +1914,173 @@ def test_the_gain_ride_leaves_normal_speech_alone_and_never_steps():
         assert abs(y[-1] / level - chain._ride) < 1e-6 and y[-1] <= 0.8 + 1e-5
     gains = np.concatenate([np.ones(1), *gains])
     assert np.abs(np.diff(gains)).max() < 0.8 / 32 + 1e-6 and chain._ride == 1.0
+
+
+@pytest.mark.parametrize("block", [64, 256, 1024])
+@pytest.mark.parametrize("pitches", [(-12.0, 0.3), (-12.0, -5.0), (-12.0, 0.0), (0.0, -12.0), (12.0, -12.0), (-4.2, 4.5)])
+def test_a_new_pitch_never_gives_a_burst(pitches, block):
+    """The formant filter fitted to the pitch being left faded out over the first 5 ms of the new voice. Fitted to a voice
+    an octave down, with next to nothing above 2-4 kHz, it lifted what the new one had there by up to 26 dB: a crack 15 dB
+    louder than the voice when a preset or the slider went from -12 to any other pitch, 8 dB from -4 to +4.5. And the new
+    filter was made from the old voice still in its window, up to 10 dB too loud for another 20 ms."""
+    before, after = pitches
+    voice = spoken(120.0, 0.9)
+    worst = []
+    for at in range(16384, 16384 + 6 * 1024, 1024):  # (six moments of the voice)
+        chain = eng.RealTimeDSPChain(SR)
+        chain._ride_gain = chain._soft_limit = lambda *a: None  # (they would hide how large it is)
+        base = dict(gate_threshold_db=-70.0, hpf_cutoff_hz=20.0, lpf_cutoff_hz=16000.0)
+        chain.update_parameters(eng.VoiceParameters(pitch_semitones=before, **base))
+        out = []
+        for i in range(0, at + 12288, block):
+            if i == at:
+                chain.update_parameters(eng.VoiceParameters(pitch_semitones=after, **base))
+            out.append(chain.process_block(voice[i : i + block]).copy())
+        y = np.abs(np.concatenate(out))
+        worst.append(y[at : at + 2048].max() / max(y[at - 4096 : at].max(), y[at + 4096 :].max()))
+    assert max(worst) < 1.2, np.round(worst, 2)
+
+
+@pytest.mark.parametrize("n", [32, 256, 1024])
+@pytest.mark.parametrize("pitches", [(-7.0, 5.0), (4.0, 7.0), (5.5, 0.0), (0.0, -4.2)])
+def test_the_shifter_gives_both_voices_when_the_pitch_changes(pitches, n):
+    """What the formant engine crossfades: the block at the pitch being left, exactly as if it had stayed, and the voice
+    at the new pitch, going back in one piece without a jump."""
+    before, after = pitches
+    x = spoken(150.0, 0.6)
+    ps, stayed = eng.CubicPeriodLockedPitchShifter(SR), eng.CubicPeriodLockedPitchShifter(SR)
+    at = 40 * 256
+    for i in range(0, at, n):
+        for s in (ps, stayed):
+            s.process_into(x[i : i + n].copy(), before)
+        assert (ps.change() is None) == (i > 0 or not before)
+    new, old = x[at : at + n].copy(), x[at : at + n].copy()
+    stayed.upper_bound, stayed._lower_extra = 1e9, -1e9  # (the voice being left starts no splice)
+    stayed._burst_needs_delay = lambda *a: False
+    ps.process_into(new, after)
+    stayed.process_into(old, before)
+    left, arrived = ps.change()
+    m = min(n, 256)
+    assert len(left) == m and np.array_equal(left, old[:m])
+    if before and after:
+        assert np.array_equal(arrived[-m:], new[:m])
+    d = np.abs(np.diff(arrived.astype(np.float64)))
+    assert d[-m - 1] <= d.max() and d.max() < 1.6 * np.abs(np.diff(x[at - 4096 : at])).max()
+    if not after:
+        assert np.array_equal(arrived, x[at + m - 1024 : at + m])
+    ps.process_into(x[at + n : at + 2 * n].copy(), after)
+    assert ps.change() is None  # once per change
+    ps.process_into(x[at : at + n].copy(), before)
+    ps.record(x[at : at + n])  # the AI voice takes over: nothing left to fade
+    assert ps.change() is None
+
+
+def test_a_pitch_change_allocates_no_sample_buffers():
+    chain = eng.RealTimeDSPChain(SR)
+    x = spoken(150.0, 0.5)[:256]
+    pitches = [eng.VoiceParameters(pitch_semitones=p) for p in (-5.0, 4.0, 0.0)]
+    for p in pitches * 8:
+        chain.update_parameters(p)
+        chain.process_block(x)
+    snaps = [chain._compile_snapshot(p) for p in pitches]
+    with traced_peak() as m:
+        for i in range(30):
+            chain._snapshot = snaps[i % 3]  # another pitch on every block
+            chain.process_block(x)
+    assert m["peak"] < 24 * 1024, m["peak"]  # (pocketfft's workspace for a splice, as for a steady pitch)
+
+
+def speech_noise(seconds, rng):
+    """Noise with the spectrum that speech has over a long time (Byrne et al. 1994), at an RMS level of 1."""
+    n = int(seconds * SR)
+    hz = np.fft.rfftfreq(n, 1 / SR)
+    third = [38.6, 43.5, 54.4, 57.7, 56.8, 60.2, 60.3, 59.0, 62.1, 62.1, 60.5, 56.8, 53.7, 53.0, 52.0, 48.7, 48.1, 46.8,
+             45.6, 44.5, 44.3, 43.7, 43.4, 41.3, 40.7]
+    centres = np.log10(63.1) + np.arange(25) / 10
+    density = np.interp(np.log10(np.maximum(hz, 1.0)), centres, third - 10 * centres, left=-100.0, right=-100.0)
+    x = np.fft.irfft(np.fft.rfft(rng.standard_normal(n)) * 10 ** (density / 20), n)
+    return x / np.sqrt(np.mean(x * x))
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_noise_gate_opens_for_the_same_voice_whatever_the_band(seed):
+    """The gate looks at the voice after the preset's band filter. On Radio (420 to 2900 Hz) the same voice is 4 dB
+    quieter there and more, and a player with a quiet microphone lost a third of their words on that preset alone."""
+    rng = np.random.default_rng(seed)
+    voice = speech_noise(1.0, rng)
+    threshold = float(rng.uniform(-60.0, -35.0))
+    bands = [(20.0, 16000.0), (420.0, 2900.0), (float(rng.uniform(40, 600)), float(rng.uniform(1800, 16000)))]
+    needs = []
+    for hpf, lpf in bands:
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(eng.VoiceParameters(gate_threshold_db=threshold, hpf_cutoff_hz=hpf, lpf_cutoff_hz=lpf))
+        x = (voice * 10 ** (np.linspace(threshold - 12.0, threshold + 12.0, len(voice)) / 20)).astype(np.float32)
+        opened = None
+        for i in range(0, len(x) - 255, 256):
+            chain.process_block(x[i : i + 256].copy())
+            if chain._gate_open:
+                opened = -12.0 + 24.0 * i / len(x)  # how far the voice's level is from the threshold
+                break
+        needs.append(opened)
+    assert None not in needs and max(needs) - min(needs) < 4.0, (bands, needs)  # (a block's level varies by 2 dB or so)
+
+
+def test_a_narrow_band_never_opens_the_gate_to_everything():
+    assert eng.speech_left_by(20.0, 20000.0) > 0.99
+    cuts = [eng.speech_left_by(hpf, 2900.0) for hpf in range(20, 2000, 20)]
+    assert all(a >= b for a, b in zip(cuts, cuts[1:])) and min(cuts) >= 0.25
+    assert eng.speech_left_by(1500.0, 1600.0) == 0.25
+    for params in eng.TACTICAL_PRESETS.values():
+        kept = 20 * np.log10(eng.speech_left_by(params.hpf_cutoff_hz, params.lpf_cutoff_hz))
+        assert (-5.0 < kept < -3.0) if params.hpf_cutoff_hz == 420.0 else (-0.7 < kept <= 0.0), params.name
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_quiet_voice_turned_up_sounds_like_a_loud_one(seed):
+    """The boost comes after the gate, which hears the microphone as it is, and before everything that goes by the level
+    (Radio's overdrive, the consonants): a voice 6 to 18 dB quieter and turned up by as much gives the same sound."""
+    rng = np.random.default_rng(seed)
+    preset, down = list(eng.TACTICAL_PRESETS)[seed % 8], float(rng.uniform(6.0, 18.0))
+    n = 48000 * 2 // 256 * 256
+    t = np.arange(n) / 48000
+    phase = 2 * np.pi * np.cumsum(rng.uniform(90, 220) * 2 ** (0.1 * np.sin(2 * np.pi * 0.7 * t))) / 48000
+    voice = sum(np.sin(k * phase) / k for k in range(1, 12)) + 0.3 * rng.standard_normal(n)
+    voice = (0.12 * voice * np.clip(1.4 * np.sin(np.pi * 2.3 * t) ** 2 - 0.3, 0.0, 1.0)).astype(np.float32)
+
+    def run(sound, params, boost):
+        chain = eng.RealTimeDSPChain(48000)
+        chain.update_parameters(params)
+        chain.boost = boost
+        return np.concatenate([chain.process_block(sound[i : i + 256].copy()).copy() for i in range(0, n, 256)])
+
+    loud, quiet = eng.preset_parameters(preset), eng.preset_parameters(preset)
+    quiet.gate_threshold_db -= down
+    factor = 10 ** (down / 20)
+    level = lambda out: 20 * np.log10(np.sqrt(np.mean(out**2)))
+    normal, turned_up = run(voice, loud, 1.0), run(voice / np.float32(factor), quiet, factor)
+    assert level(normal) > -40.0 and level(turned_up) == pytest.approx(level(normal), abs=0.3), (preset, down)
+    # The pitch shifter may cut the same wave one period earlier or later for a difference in the 7th digit. Without it
+    # the two are the same, sample by sample
+    loud.pitch_semitones = quiet.pitch_semitones = 0.0
+    normal, turned_up = run(voice, loud, 1.0), run(voice / np.float32(factor), quiet, factor)
+    assert np.abs(turned_up - normal).max() < 2e-3, (preset, down)
+    if preset == "Tactical Comms (Radio)":  # (without the boost its overdrive has nothing to bite on)
+        assert np.abs(run(voice / np.float32(factor), quiet, 1.0) * factor - normal).max() > 0.02
+
+
+def test_turning_the_voice_up_or_down_does_not_click():
+    params = eng.preset_parameters("Female Natural (Clear)")
+    params.pitch_semitones = params.formant_semitones = 0.0
+    chain = eng.RealTimeDSPChain(48000)
+    chain.update_parameters(params)
+    tone = (0.05 * np.sin(2 * np.pi * 300 * np.arange(256 * 200) / 48000)).astype(np.float32)
+    boosts = {60: 4.0, 100: 8.0, 101: 1.0, 130: 5.0}
+    out = []
+    for k in range(200):
+        chain.boost = boosts.get(k, chain.boost)
+        out.append(chain.process_block(tone[k * 256 : (k + 1) * 256].copy()).copy())
+    out = np.concatenate(out)
+    steepest = 2 * np.pi * 300 / 48000 * 0.891  # of this tone at the limiter's ceiling
+    assert np.abs(np.diff(out[256 * 20 :])).max() < 1.6 * steepest
+    level = [np.abs(out[256 * k : 256 * (k + 4)]).max() for k in (50, 90, 120, 190)]
+    assert level[1] == pytest.approx(4 * level[0], rel=0.05) and level[2] == pytest.approx(level[0], rel=0.05)
