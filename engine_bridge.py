@@ -53,6 +53,7 @@ DROPOUT_SECONDS = 8
 GATE_LOOK_MS = 100             # how often the noise gate is looked at after a start, until enough of the voice was heard:
 GATE_LOOKS = 40                # that often a vowel was there (6 to 8 s of talking)
 ROOM_LOOKS = 100               # ... and until the room alone was heard this often (10 s of nobody talking)
+LOUD_LOOKS = 400               # a voice that is turned up is followed, over this many vowels (a minute of talking)
 FIT_LOOK_MS = 50               # Fit to my voice: how often it looks at the pitch,
 FIT_LOOKS = 40                 # until it has heard this many vowels (3 to 5 s of talking),
 FIT_WAIT_S = 20.0              # or for this long
@@ -314,6 +315,7 @@ class EngineBridge(QObject):
         self._own_gate: Optional[float] = None  # the noise gate set by hand, for every built-in preset (dBFS)
         self._own_pitch: Optional[float] = None  # what the player talks at (Hz), see fit_voice
         self._own_boost: Tuple[str, float] = ("", 0.0)  # the quiet microphone, and how much its voice is turned up (dB)
+        self._loud_looks: deque = deque(maxlen=LOUD_LOOKS)  # how loud its last vowels were
         self._fit_timer: Optional[QTimer] = None
         self._fit_heard: List[Tuple[float, float, float]] = []  # (level, level at the gate, pitch or 0) of each look
         self._fit_until, self._fit_floor, self._fit_skip = 0.0, 1.0, 0
@@ -1244,6 +1246,7 @@ class EngineBridge(QObject):
             self._gate_start = engine._stream_opened_at
             self._gate_floor, self._gate_kept, self._gate_through, self._gate_skip = 1.0, 0, 0, 0
             self._gate_room, self._gate_noisy, self._gate_pitches, self._gate_cut_off = 0, 0, [], 0
+            self._loud_looks.clear()
             self._gate_timer.start()
 
     @pyqtSlot()
@@ -1265,6 +1268,9 @@ class EngineBridge(QObject):
         room_alone = level <= 2.0 * self._gate_floor
         self._gate_floor = max(min(level, 1.01 * self._gate_floor), 1e-5)  # the noise between the words
         voice_told, room_told = self._gate_through + self._gate_kept >= GATE_LOOKS, self._gate_room >= ROOM_LOOKS
+        boost = self._boost()
+        if voice and boost:
+            self._follow_the_volume(level, boost)
         if voice and is_open:
             self._gate_through += 1
             if not voice_told:
@@ -1281,8 +1287,23 @@ class EngineBridge(QObject):
         if not room_told and self._gate_room >= ROOM_LOOKS:
             room_told = True
             self._judge_room()
-        if voice_told and room_told:
+        if voice_told and room_told and not boost:
             self._gate_timer.stop()
+
+    def _follow_the_volume(self, level: float, boost: float) -> None:
+        """A microphone that was too quiet, turned up in Windows after all (by the player, or by a chat program that sets
+        the volume by itself): with what V-COMMS adds on top the team heard them 10 to 15 dB louder than everybody else.
+        Goes by the median of a minute of vowels, so that some shouting changes nothing. (As the voice was fitted it
+        comes to -26 to -31 dBFS.)"""
+        self._loud_looks.append(20.0 * math.log10(level))
+        levels = sorted(self._loud_looks)
+        if len(levels) < LOUD_LOOKS or levels[len(levels) // 2] + boost < -21.0:
+            return
+        voice = levels[len(levels) * 3 // 4]  # (up to half of them are from before)
+        self._turn_up(min(boost, eng.fitted_boost(voice)))
+        self._remember_voice()
+        applog.get_logger().info("The microphone is louder now (the voice at %.0f dBFS): turned up by %.1f dB, not %.1f",
+                                 voice, self._boost(), boost)
 
     def _judge_voice(self) -> None:
         mic, threshold = self._label_for("input"), self.config.current_params.gate_threshold_db
@@ -1601,6 +1622,9 @@ class EngineBridge(QObject):
     def _turn_up(self, db: float) -> None:
         self._own_boost = (self._label_for("input"), db) if db else ("", 0.0)
         self.engine.set_boost(db)
+        self._loud_looks.clear()
+        if db:
+            self._gate_timer.start()  # (it stops by itself without an engine)
 
     @pyqtSlot()
     def fit_voice(self) -> None:

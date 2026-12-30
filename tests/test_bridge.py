@@ -728,6 +728,41 @@ def test_a_quiet_microphone_is_turned_up(isolated_home, fake_sd, qapp, fit_by_ha
         b.close()
 
 
+@pytest.mark.parametrize("seed", range(20))
+def test_a_microphone_turned_up_later_is_not_turned_up_twice(isolated_home, fake_sd, qapp, gate_by_hand, monkeypatch, seed):
+    """The player raised the quiet microphone's volume in Windows after Fit to my voice had turned their voice up (the
+    message about it names both): the team heard them up to 15 dB louder than the others from then on."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "LOUD_LOOKS", 60)  # (10 s of talking instead of a minute)
+    rng = np.random.default_rng(seed)
+    level = float(rng.uniform(-48.0, -40.0))
+    raised = float(rng.uniform(14.0, 20.0))
+    b = Bridge()
+    b.sd = fake_sd
+    calm, shout = talking(5.0, level, rng, hz=130.0), talking(2.0, level + 10.0, rng, hz=190.0)
+    loud = talking(11.0, level + raised, rng, hz=130.0)
+    try:
+        b.wait("ready")
+        boost = eng.fitted_boost(level)
+        b.obj._own_boost = (b.obj._label_for("input"), boost)  # Fit to my voice, some time ago
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        engine = b.obj.engine
+        for sound in (calm, shout, calm):
+            gate_by_hand(b, sound)
+        assert len(b.obj._loud_looks) == 60
+        assert 20 * np.log10(engine.dsp.boost) == pytest.approx(boost)  # some shouting is no louder microphone
+        gate_by_hand(b, loud)
+        gate_by_hand(b, loud)
+        now = 20 * np.log10(engine.dsp.boost)
+        assert level + raised + now < -20.0 and now <= boost - 8.0, (level, raised, now)
+        kept = json.loads(b.obj._settings.value("voice/own_boost") or "[\"\", 0.0]")
+        assert kept[1] == pytest.approx(now, abs=0.06)
+    finally:
+        b.close()
+
+
 def test_a_fit_in_too_much_noise_says_so(isolated_home, fake_sd, qapp, fit_by_hand):
     rng = np.random.default_rng(5)
     b = Bridge()
