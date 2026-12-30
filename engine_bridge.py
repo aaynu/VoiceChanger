@@ -1825,6 +1825,7 @@ class EngineBridge(QObject):
         cfg.current_params = eng.preset_parameters(cfg.active_preset)
         self._own_gate = None
         self.engine.dsp.update_parameters(cfg.current_params)
+        self.engine.let_the_ai_voice_fade()  # (its switch is off by now; its model gone at once cut it off mid-word)
         self.engine.dsp.onnx_streamer.unload()
 
         problems = []
@@ -2165,7 +2166,12 @@ class EngineBridge(QObject):
         self._ai_load_next = None
         if self._ai_load is not None:                   # the profile's model and switch win over one still loading
             self._ai_load.done, self._ai_load.wanted = self._ai_load_overtaken, False
-        self._scan_devices()
+        # The profile may name a headset plugged in since V-COMMS started, which the list from then did not have: another
+        # one was shown and started on. And while V-COMMS waits for a device, the profile's are tried at the next check
+        # (as one picked by hand is), not in up to 30 s
+        self._scan_devices(refresh=not self._path_test_running)
+        if self._recovering:
+            self._recover_at = 0.0
         self._adopt_gate()
         self._remember_all()                            # what the profile set is the player's latest choice
         self._apply_lite()

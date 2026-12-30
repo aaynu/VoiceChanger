@@ -4432,6 +4432,13 @@ class AudioEngineManager:
         old.unload()
         return True, message
 
+    def let_the_ai_voice_fade(self) -> None:
+        """The AI voice was just switched off and its model is about to go: waits for the block the callback fades it
+        out over (no longer than AI_SWITCH_WAIT_S, should no block run)."""
+        deadline = time.perf_counter() + self.AI_SWITCH_WAIT_S
+        while self.is_running and self.dsp._onnx_applied and time.perf_counter() < deadline:
+            time.sleep(0.002)
+
     def apply_quick_ai(self) -> None:
         """Hands the switch for the quicker AI voice to the voice that plays, and to one about to take over."""
         for streamer in (self.dsp.onnx_streamer, self.dsp._next_streamer):

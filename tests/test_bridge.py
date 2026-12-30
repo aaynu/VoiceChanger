@@ -1211,6 +1211,81 @@ def test_a_device_picked_while_waiting_is_tried_at_once_and_a_reset_ends_the_wai
         b.close()
 
 
+def test_a_profile_brings_its_devices_at_once(isolated_home, fake_sd, qapp, watched_by_hand, monkeypatch):
+    """A profile loaded while V-COMMS waits for an unplugged headset was tried with the next try, up to 30 s later; and
+    with a headset plugged in since the launch, the profile that names it showed and started another microphone."""
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "AUDIO_RETRY_S", (60.0,))
+    listed = [dict(d) for d in fake_sd.devices]  # PortAudio lists what was there when it started
+
+    def initialize():
+        fake_sd.initialized = True
+        listed[:] = [dict(d) for d in fake_sd.devices]
+
+    monkeypatch.setattr(fake_sd, "_initialize", initialize)
+    monkeypatch.setattr(fake_sd, "query_devices", lambda device=None: listed if device is None else listed[device])
+    path, headset = isolated_home / "desk.json", isolated_home / "headset.json"
+    b = Bridge()
+    try:
+        names = {i: label for i, label in b.obj._inputs}
+        eng.save_profile(eng.AppConfig(input_device_name=names[0]), path)
+        eng.save_profile(eng.AppConfig(input_device_name=names[5]), headset)
+        b.call("select_device", "input", 5)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        fake_sd.devices[5]["max_input_channels"] = 0  # unplugged
+        _lose_the_device(b, fake_sd)
+        b.call("load_profile", str(path))
+        b.wait("notify", where=lambda n: n["title"] == "Profile loaded")
+        b.call("_check_audio_alive")
+        b.wait("notify", where=lambda n: n["title"] == "Your voice is back")
+        assert [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"] == (0, 2)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "stopped")
+        fake_sd.devices[5]["max_input_channels"] = 1  # plugged in again, after the last look at the devices
+        b.call("load_profile", str(headset))
+        b.wait("notify", count=2, where=lambda n: n["title"] == "Profile loaded")
+        assert b.obj._selected["input"] == 5 and b.obj._label_for("input") == names[5]
+    finally:
+        fake_sd.devices[5]["max_input_channels"] = 1
+        b.close()
+
+
+def test_a_reset_fades_the_ai_voice_out(isolated_home, fake_sd, qapp, onnx_models):
+    """The reset took the model away under the voice that was playing: cut off mid-word instead of faded over a block."""
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("load_onnx_model", str(onnx_models["direct"]))
+        b.wait("onnx_changed", where=lambda v: v["enabled"])
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        stream = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        streamer, had_a_model = b.obj.engine.dsp.onnx_streamer, []
+        process = streamer.process_into
+
+        def spy(x):  # each block of the AI voice: did it still have its model?
+            had_a_model.append(streamer.active)
+            return process(x)
+
+        streamer.process_into = spy
+        silence = np.zeros((256, stream.kwargs["channels"][0]), np.float32)
+        for _ in range(4):
+            stream.run_block(silence)
+        b.call("reset_all", False)
+        assert pump(lambda: not b.obj.config.enable_onnx)
+        time.sleep(0.03)  # (the callback's next block comes a little later, as with any buffer of the driver)
+        deadline = time.monotonic() + 5.0
+        while not any(n["title"] == "Settings reset" for n in b.notes("success")) and time.monotonic() < deadline:
+            stream.run_block(silence)
+            pump(timeout=0.005)
+        assert b.notes("success") and not streamer.active and not b.obj.config.enable_onnx
+        assert len(had_a_model) >= 5 and all(had_a_model), had_a_model
+    finally:
+        b.close()
+
+
 def test_start_with_no_microphone_at_all_goes_on_waiting_for_it(isolated_home, fake_sd, qapp, watched_by_hand):
     """The headset was the only microphone. Start while V-COMMS waited for it ended the wait with "Please select valid
     input and output devices.": the window still said waiting, and plugging the headset in started nothing."""
