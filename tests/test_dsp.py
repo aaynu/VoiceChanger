@@ -1988,3 +1988,48 @@ def test_a_pitch_change_allocates_no_sample_buffers():
             chain._snapshot = snaps[i % 3]  # another pitch on every block
             chain.process_block(x)
     assert m["peak"] < 24 * 1024, m["peak"]  # (pocketfft's workspace for a splice, as for a steady pitch)
+
+
+def speech_noise(seconds, rng):
+    """Noise with the spectrum that speech has over a long time (Byrne et al. 1994), at an RMS level of 1."""
+    n = int(seconds * SR)
+    hz = np.fft.rfftfreq(n, 1 / SR)
+    third = [38.6, 43.5, 54.4, 57.7, 56.8, 60.2, 60.3, 59.0, 62.1, 62.1, 60.5, 56.8, 53.7, 53.0, 52.0, 48.7, 48.1, 46.8,
+             45.6, 44.5, 44.3, 43.7, 43.4, 41.3, 40.7]
+    centres = np.log10(63.1) + np.arange(25) / 10
+    density = np.interp(np.log10(np.maximum(hz, 1.0)), centres, third - 10 * centres, left=-100.0, right=-100.0)
+    x = np.fft.irfft(np.fft.rfft(rng.standard_normal(n)) * 10 ** (density / 20), n)
+    return x / np.sqrt(np.mean(x * x))
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_noise_gate_opens_for_the_same_voice_whatever_the_band(seed):
+    """The gate looks at the voice after the preset's band filter. On Radio (420 to 2900 Hz) the same voice is 4 dB
+    quieter there and more, and a player with a quiet microphone lost a third of their words on that preset alone."""
+    rng = np.random.default_rng(seed)
+    voice = speech_noise(1.0, rng)
+    threshold = float(rng.uniform(-60.0, -35.0))
+    bands = [(20.0, 16000.0), (420.0, 2900.0), (float(rng.uniform(40, 600)), float(rng.uniform(1800, 16000)))]
+    needs = []
+    for hpf, lpf in bands:
+        chain = eng.RealTimeDSPChain(SR)
+        chain.update_parameters(eng.VoiceParameters(gate_threshold_db=threshold, hpf_cutoff_hz=hpf, lpf_cutoff_hz=lpf))
+        x = (voice * 10 ** (np.linspace(threshold - 12.0, threshold + 12.0, len(voice)) / 20)).astype(np.float32)
+        opened = None
+        for i in range(0, len(x) - 255, 256):
+            chain.process_block(x[i : i + 256].copy())
+            if chain._gate_open:
+                opened = -12.0 + 24.0 * i / len(x)  # how far the voice's level is from the threshold
+                break
+        needs.append(opened)
+    assert None not in needs and max(needs) - min(needs) < 4.0, (bands, needs)  # (a block's level varies by 2 dB or so)
+
+
+def test_a_narrow_band_never_opens_the_gate_to_everything():
+    assert eng.speech_left_by(20.0, 20000.0) > 0.99
+    cuts = [eng.speech_left_by(hpf, 2900.0) for hpf in range(20, 2000, 20)]
+    assert all(a >= b for a, b in zip(cuts, cuts[1:])) and min(cuts) >= 0.25
+    assert eng.speech_left_by(1500.0, 1600.0) == 0.25
+    for params in eng.TACTICAL_PRESETS.values():
+        kept = 20 * np.log10(eng.speech_left_by(params.hpf_cutoff_hz, params.lpf_cutoff_hz))
+        assert (-5.0 < kept < -3.0) if params.hpf_cutoff_hz == 420.0 else (-0.7 < kept <= 0.0), params.name

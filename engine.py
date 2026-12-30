@@ -3043,6 +3043,24 @@ def biquad_peaking_eq(f0: float, q: float, gain_db: float, sr: int = 48000) -> n
     return signal.tf2sos(b, a)[0].astype(np.float32)
 
 
+# The spectrum of speech over a long time, in dB per third of an octave (Byrne et al. 1994, men and women in 12 languages)
+_SPEECH_HZ = 1000.0 * 10.0 ** (np.arange(-12, 13) / 10.0)  # 63 Hz ... 16 kHz
+_SPEECH_DB = np.array([
+    38.6, 43.5, 54.4, 57.7, 56.8, 60.2, 60.3, 59.0, 62.1, 62.1, 60.5, 56.8, 53.7, 53.0, 52.0, 48.7, 48.1, 46.8, 45.6, 44.5,
+    44.3, 43.7, 43.4, 41.3, 40.7,
+])
+
+
+def speech_left_by(hpf_hz: float, lpf_hz: float) -> float:
+    """How much of speech's level is left between these cutoffs (1.0: all of it), for the noise gate, which looks at the
+    voice after the preset's band filter. Radio's band (420 to 2900 Hz) takes 4 dB of it away (up to 9, by the voice), so
+    the same threshold was that much stricter there: on a microphone at -46 dBFS, whose words the other presets let through
+    whole, Radio cut 17 to 50% of the speech away. A room's noise loses about as much to the filter. Never below -12 dB."""
+    power = 10.0 ** (_SPEECH_DB / 10.0)
+    kept = power / (1.0 + (hpf_hz / _SPEECH_HZ) ** 4) / (1.0 + (_SPEECH_HZ / lpf_hz) ** 4)  # both of 2nd order
+    return min(1.0, max(math.sqrt(float(kept.sum() / power.sum())), 0.25))
+
+
 class RealTimeDSPChain:
     """
     Lock-Free Real-Time Audio Pipeline.
@@ -3215,7 +3233,9 @@ class RealTimeDSPChain:
             pin,
         )
 
-        thresh_lin = float(10.0 ** (params.gate_threshold_db / 20.0))
+        # (cut to a narrow band the voice is quieter, and has to reach that much less to be the same voice)
+        thresh_lin = float(10.0 ** (params.gate_threshold_db / 20.0)) * speech_left_by(
+            hpf_norm * nyq, lpf_norm * nyq)
         drive_gain = float(10.0 ** (params.drive_db / 20.0))
         dg_c = min(max(drive_gain, 1.0), 3.0)
         pade_at_drive = dg_c * (27.0 + dg_c * dg_c) / (27.0 + 9.0 * dg_c * dg_c)
