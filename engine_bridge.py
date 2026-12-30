@@ -25,7 +25,7 @@ import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import QObject, QThread, QTimer, pyqtSignal, pyqtSlot
 
@@ -46,6 +46,8 @@ MONITOR_FADE_OUT_MS = 150      # Hear Myself off: the monitor stream stays open 
 AUDIO_WATCHDOG_INTERVAL_MS = 1000  # how often a running engine is checked for a stream that stopped calling back
 HOTKEY_RETRY_INTERVAL_MS = 20_000  # how often a hotkey that another program had is tried again
 MIC_SILENT_AFTER_S = 15.0      # that long without any sound from the microphone since the start: it is muted, or blocked
+GATE_LOOK_MS = 100             # how often the noise gate is looked at after a start, until enough of the voice was heard:
+GATE_LOOKS = 40                # that often a vowel was there (6 to 8 s of talking)
 EFFECTS_DEAD_S = 0.5           # the voice effects failed on every block for that long: they do not recover by themselves
 EFFECTS_RENEW_S = 60.0         # failing again this soon after a renewal: that did not help
 AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one every ~5 ms): the device is gone
@@ -244,6 +246,10 @@ class EngineBridge(QObject):
         self._mic_silence_told = ""  # the microphone just said to send only silence, until it does send something
         self._effects_renewed_at = -1e9  # when the effects were last started afresh
         self._effects_dead_told = False
+        self._gate_timer: Optional[QTimer] = None  # runs until the noise gate has been judged (see _look_at_gate)
+        self._gate_start = 0.0  # the start of the engine it looks at
+        self._gate_floor, self._gate_kept, self._gate_through, self._gate_skip = 1.0, 0, 0, 0
+        self._gate_told: Optional[Tuple[str, float]] = None  # the microphone and the threshold it told about last
         self._mic_told_at = -1.0  # the start of the engine for which that was said
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
         self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
@@ -340,6 +346,9 @@ class EngineBridge(QObject):
         self._audio_watchdog.setInterval(AUDIO_WATCHDOG_INTERVAL_MS)
         self._audio_watchdog.timeout.connect(self._check_audio_alive)
         self._audio_watchdog.start()
+        self._gate_timer = QTimer(self)
+        self._gate_timer.setInterval(GATE_LOOK_MS)
+        self._gate_timer.timeout.connect(self._look_at_gate)
         self._hk_retry = QTimer(self)
         self._hk_retry.setInterval(HOTKEY_RETRY_INTERVAL_MS)
         self._hk_retry.timeout.connect(self._retry_hotkeys)
@@ -385,7 +394,7 @@ class EngineBridge(QObject):
         if self._pending or (self._voice_timer is not None and self._voice_timer.isActive()):
             self._remember_voice()  # the last slider moves, still waiting for their flush or for the save delay
         for timer in (self._flush_timer, self._telemetry_timer, self._hk_watchdog, self._audio_watchdog, self._hk_retry,
-                      self._voice_timer):
+                      self._voice_timer, self._gate_timer):
             if timer is not None:
                 timer.stop()
         if self._hotkeys is not None:
@@ -1058,6 +1067,7 @@ class EngineBridge(QObject):
                 self._voice_is_back()
             if engine is not None and engine.is_running:
                 self._check_mic_sound(engine)
+                self._watch_gate(engine)
                 self._check_effects(engine)
             return
         # Twice in a row: the first check after the PC wakes from sleep can come before the stream has resumed
@@ -1123,6 +1133,49 @@ class EngineBridge(QObject):
         self._notify("warning", "Nothing comes from your microphone", blocked or
                      f"{_short_device_name(mic)} has sent only silence since the start. If you have been talking, it is "
                      "muted: look at its own mute button, and at its volume in Windows' Sound settings.")
+
+    def _watch_gate(self, engine) -> None:
+        """Every start: does the voice get through the noise gate?"""
+        if engine._stream_opened_at != self._gate_start:
+            self._gate_start = engine._stream_opened_at
+            self._gate_floor, self._gate_kept, self._gate_through, self._gate_skip = 1.0, 0, 0, 0
+            self._gate_timer.start()
+
+    @pyqtSlot()
+    def _look_at_gate(self) -> None:
+        """With a microphone so quiet that the noise gate takes the voice for background noise, the input meter moved, the
+        window said Live, and the team heard scraps of words, or nothing: only the audio path test said why. The gate is
+        looked at whenever there is a voice, until enough of it was heard to tell."""
+        engine, cfg = self.engine, self.config
+        if engine is None or not engine.is_running:
+            self._gate_timer.stop()
+            return
+        if cfg.mic_muted or cfg.bypass_effects:
+            self._gate_skip = 2  # (the effects heard silence while muted: that is no noise floor)
+            return
+        if self._gate_skip:
+            self._gate_skip -= 1
+            return
+        level, voice, is_open = engine.voice_at_the_gate(2.0 * self._gate_floor)
+        self._gate_floor = max(min(level, 1.01 * self._gate_floor), 1e-5)  # the noise between the words
+        if voice and is_open:
+            self._gate_through += 1
+        elif voice:
+            self._gate_kept += 1
+        looks = self._gate_through + self._gate_kept
+        if looks < GATE_LOOKS:
+            return
+        self._gate_timer.stop()
+        mic, threshold = self._label_for("input"), cfg.current_params.gate_threshold_db
+        if self._gate_through >= 0.5 * looks or self._gate_told == (mic, threshold):
+            return
+        self._gate_told = (mic, threshold)
+        applog.get_logger().warning("The noise gate (%.0f dB) lets only %.0f%% of the voice through", threshold,
+                                    100.0 * self._gate_through / looks)
+        self._notify("warning", "Your microphone is very quiet",
+                     "If you have been talking, your team heard little of it: the noise gate takes your voice for background "
+                     f"noise. Raise the volume of {_short_device_name(mic)} in Windows' Sound settings, or lower the noise "
+                     "gate on the Voice page.")
 
     @staticmethod
     def _mic_blocked() -> str:

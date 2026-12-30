@@ -1940,3 +1940,34 @@ def test_effects_stay_current_while_bypassed(fake_sd, monkeypatch):
     out = stream.run_block(np.stack([mono, mono], axis=1))  # a failing effect while bypassed: the raw voice still goes
     assert np.allclose(out[:, 0], mono) and manager.callback_errors == 1
     manager.stop_engine()
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_voice_is_told_from_the_other_sounds_of_a_room(fake_sd, seed):
+    """What the check of the noise gate goes by: a voice at any pitch and level, not breath, keys or hiss."""
+    rng = np.random.default_rng(seed)
+    engine, stream, _ = started_engine(fake_sd)
+    rate = engine._stream_rate
+    t = np.arange(int(rate * 0.2)) / rate
+    level = 10 ** (rng.uniform(-70.0, -10.0) / 20)
+    f0 = rng.uniform(75.0, 390.0)
+    voice = sum(np.sin(2 * np.pi * k * f0 * t + rng.uniform(0, 6)) / k ** rng.uniform(0.5, 1.5) for k in range(1, 12))
+    hiss = rng.standard_normal(len(t))
+
+    def heard(x):
+        x = (x * level / np.sqrt(np.mean(x * x))).astype(np.float32)
+        for i in range(0, len(x) - 255, 256):
+            stream.run_block(np.repeat(x[i : i + 256, None], stream.kwargs["channels"][0], axis=1))
+        return engine.voice_at_the_gate(0.5 * level), engine.voice_at_the_gate(4.0 * level)
+
+    (loud, is_voice, is_open), (_, over, _) = heard(voice + 0.2 * hiss)
+    assert is_voice and not over and abs(20 * np.log10(loud / level)) < 3.0
+    threshold = 20 * np.log10(engine.dsp._snapshot.thresh_lin)
+    if abs(20 * np.log10(level) - threshold) > 4.0:
+        assert is_open == (20 * np.log10(level) > threshold)
+    assert not heard(hiss)[0][1]
+    keys = 1e-3 * hiss
+    for start in rng.integers(0, len(t) - 400, 3):
+        keys[start : start + 400] += rng.standard_normal(400) * np.exp(-np.arange(400) / 90)
+    assert not heard(keys)[0][1]
+    engine.stop_engine()

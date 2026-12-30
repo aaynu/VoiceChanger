@@ -3732,6 +3732,11 @@ class RealTimeDSPChain:
 # 4. WASAPI DUAL-STREAM AUDIO ENGINE MANAGER
 # ============================================================================
 
+# (for AudioEngineManager.voice_at_the_gate: its window, and how much of itself that overlaps at each lag)
+_VOICE_WINDOW = np.hanning(3072)
+_VOICE_WINDOW_REPEATS = np.maximum(np.fft.irfft(np.abs(np.fft.rfft(_VOICE_WINDOW, 6144)) ** 2), 1e-3)
+
+
 class AudioEngineManager:
     """
     Owns the two WASAPI streams (mic -> DSP -> cable, plus the optional "Hear Myself" monitor).
@@ -3892,6 +3897,25 @@ class AudioEngineManager:
         if self._mic_heard or not self.has_called_back:
             return 0.0
         return max(0.0, time.perf_counter() - self._stream_opened_at)
+
+    def voice_at_the_gate(self, above: float) -> Tuple[float, bool, bool]:
+        """What the microphone has just picked up (the last 64 ms): its level, whether that is a voice louder than
+        ``above``, and whether the noise gate is open. A voice repeats at its pitch (70 to 400 Hz); breath, keys and hiss
+        do not. For the bridge, now and then: it reads the band filter's history, which the callback keeps anyway."""
+        dsp = self.dsp
+        pos, history = dsp._band_hist_pos, dsp._band_hist
+        x = np.concatenate((history[pos:], history[:pos]))[-len(_VOICE_WINDOW) :]
+        x = (x - x.mean()) * _VOICE_WINDOW
+        level, is_open = math.sqrt(float(np.dot(x, x) / np.dot(_VOICE_WINDOW, _VOICE_WINDOW))), dsp._gate_open
+        if not level > above:
+            return level, False, is_open
+        power = np.abs(np.fft.rfft(x, 6144)) ** 2
+        hz = self._stream_rate / 6144.0
+        power[: int(80.0 / hz)] = 0.0  # (rumble and mains hum, and what lies over the voice's first harmonics)
+        power[int(1000.0 / hz) :] = 0.0
+        repeats = np.fft.irfft(power) / _VOICE_WINDOW_REPEATS
+        lags = repeats[int(self._stream_rate / 400.0) : int(self._stream_rate / 70.0)]
+        return level, bool(lags.max() > 0.6 * repeats[0] > 0.0), is_open
 
     @property
     def has_called_back(self) -> bool:

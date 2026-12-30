@@ -360,6 +360,98 @@ def test_a_microphone_that_sends_only_silence_is_told(isolated_home, fake_sd, qa
         b.close()
 
 
+def talking(seconds, db, rng, sr=48000):
+    """A voice (gliding pitch, harmonics, syllables with pauses between them) at this level, on a microphone's noise."""
+    t = np.arange(int(seconds * sr)) / sr
+    f0 = rng.uniform(90.0, 230.0) * 2 ** (0.12 * np.sin(2 * np.pi * rng.uniform(0.3, 0.8) * t + rng.uniform(0, 6)))
+    phase = 2 * np.pi * np.cumsum(f0) / sr
+    x = sum(np.sin(k * phase + rng.uniform(0, 6)) / k for k in range(1, 16))
+    x *= np.clip(1.5 * np.sin(np.pi * rng.uniform(2.0, 3.0) * t) ** 2 - 0.3, 0.0, 1.0)
+    x *= 10 ** (db / 20) / np.sqrt(np.mean(x[np.abs(x) > 0.05 * np.abs(x).max()] ** 2))
+    return (x + 10 ** (-78 / 20) * rng.standard_normal(len(t))).astype(np.float32)
+
+
+@pytest.fixture
+def gate_by_hand(watched_by_hand, monkeypatch):
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "GATE_LOOK_MS", 10_000_000, raising=False)
+
+    def listen(b, sound):
+        """Plays this into the microphone and looks at the gate 10 times a second; returns what the player was told."""
+        stream = [s for s in b.sd.streams if s.kind == "duplex"][-1]
+        at_once = Qt.ConnectionType.BlockingQueuedConnection  # (each look at what was just played, not at what follows)
+        QMetaObject.invokeMethod(b.obj, "_check_audio_alive", at_once)
+        for n, i in enumerate(range(0, len(sound) - 255, 256)):
+            stream.run_block(np.repeat(sound[i : i + 256, None], stream.kwargs["channels"][0], axis=1))
+            if n % 19 == 18:
+                QMetaObject.invokeMethod(b.obj, "_look_at_gate", at_once)
+        pump(timeout=0.05)
+        return [n["text"] for n in b.notes("warning") if n["title"] == "Your microphone is very quiet"]
+
+    return listen
+
+
+def test_a_voice_that_stays_under_the_noise_gate_is_told(isolated_home, fake_sd, qapp, gate_by_hand):
+    """A microphone turned far down in Windows: the input meter moved, the window said Live, and the noise gate took
+    every word for background noise. Only the audio path test ever said so."""
+    rng = np.random.default_rng(3)
+    b = Bridge()
+    b.sd = fake_sd
+
+    def start():
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+
+    try:
+        b.wait("ready")
+        start()
+        told = gate_by_hand(b, talking(16.0, -62.0, rng))
+        assert len(told) == 1 and "Raise the volume of Microphone (Realtek Audio)" in told[0]
+        assert not b.obj._gate_timer.isActive()  # it was judged: no more looks at this start
+        b.call("toggle_engine")
+        start()
+        assert len(gate_by_hand(b, talking(16.0, -62.0, rng))) == 1  # they know (same microphone, same gate)
+        b.call("set_param", "gate_threshold_db", -50.0)
+        b.call("toggle_engine")
+        start()
+        assert len(gate_by_hand(b, talking(16.0, -62.0, rng))) == 2
+    finally:
+        b.close()
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_only_a_voice_that_stays_under_the_noise_gate_is_told(isolated_home, fake_sd, qapp, gate_by_hand, seed):
+    """Not for a voice that gets through, and not for breath, keys, hum or hiss under the gate while nobody talks."""
+    rng = np.random.default_rng(seed)
+    n = 48000 * 12
+    t, quiet = np.arange(n) / 48000, 10 ** (rng.uniform(-70.0, -60.0) / 20)
+    noise = rng.standard_normal(n)
+    kind = ("voice", "breath", "keys", "hum", "muted")[seed % 5]
+    if kind == "voice":
+        sound = talking(12.0, float(rng.uniform(-46.0, -15.0)), rng)
+    elif kind == "breath":
+        sound = quiet * 3 * np.convolve(noise, np.hanning(40) / 20, "same") * np.maximum(0.0, np.sin(2 * np.pi * 0.25 * t)) ** 2
+    elif kind == "keys":
+        sound = quiet * 3 * noise * np.exp(-np.modf(t * rng.uniform(4, 9))[0] * 60)
+    elif kind == "hum":
+        sound = quiet * (np.sin(2 * np.pi * rng.choice([100, 120, 150]) * t) + 0.5 * np.sin(2 * np.pi * 50 * t)) + quiet / 30 * noise
+    else:
+        sound = talking(12.0, -62.0, rng)
+    b = Bridge()
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        if kind == "muted":
+            b.call("set_flag", str(rng.choice(["mic_muted", "bypass_effects"])), True)
+        assert gate_by_hand(b, (sound + 1e-5 * noise).astype(np.float32)) == []
+        assert b.obj._gate_timer.isActive() == (kind != "voice")  # (still waiting to hear the player)
+    finally:
+        b.close()
+
+
 def test_moving_hear_myself_to_another_device_says_when_it_cannot(bridge, fake_sd):
     """Picking the cable or headphones that will not open, while Hear Myself plays, used to go silent with no word."""
     bridge.call("set_flag", "hear_myself", True)
@@ -2111,7 +2203,7 @@ def test_a_profile_loaded_during_a_load_wins(bridge, onnx_models, slow_models, i
     bridge.call("load_profile", str(path))
     bridge.wait("profile_changed", count=2)
     slow_models.go.set()
-    assert pump(lambda: bridge.obj._ai_load is None, timeout=20)
+    assert pump(lambda: bridge.obj._ai_load is None and not bridge.last("onnx_changed")["loading"], timeout=20)
     pump(timeout=0.05)
     cfg = bridge.obj.config
     assert (cfg.onnx_model_path, cfg.enable_onnx) == (named, on)
