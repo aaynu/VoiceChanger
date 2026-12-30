@@ -396,6 +396,9 @@ class PlainInfoBar(InfoBar):
         by the window's width alone: next to a longer title their ends and the close button lay outside a small window,
         and the message could be neither read nor closed.)"""
         label, room = self.contentLabel, self.room or (self.parentWidget() or self).width()
+        if not self.content:  # a title alone (the label is hidden, and has no height)
+            self.adjustSize()
+            return
         label.ensurePolished()
         width = min(label.fontMetrics().size(0, self.content).width() + 2, self.LONGEST_LINE)
         for _ in range(2):

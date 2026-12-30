@@ -10,7 +10,7 @@ import types
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QRect, Qt, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, QPoint, QRect, Qt, pyqtSignal, qInstallMessageHandler
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QGraphicsOpacityEffect
 
@@ -428,6 +428,23 @@ def test_a_message_covers_neither_the_navigation_nor_the_page_s_buttons(window):
             assert not any(bar.intersects(place) for place in places), (page.objectName(), size, bar, places)
             assert window.rect().contains(bar)
     assert max(seen) >= 5  # the navigation, the title and the Voice page's three buttons
+
+
+def test_a_message_without_a_text_is_as_large_as_its_title(window):
+    """"Audio path test passed": the empty text was to be -1 px high, which Qt refused with a warning."""
+    said = []
+    before = qInstallMessageHandler(lambda kind, context, text: said.append(text))
+    try:
+        window.toasts.show("success", "Audio path test passed", "")
+        pump(timeout=0.05)
+        window.resize(window.minimumWidth(), 700)
+        pump(timeout=0.05)
+    finally:
+        qInstallMessageHandler(before)
+    assert not [text for text in said if "Negative sizes" in text]
+    bar = window.toasts._bars[-1]
+    title, cross = bar.titleLabel.geometry(), bar.closeButton.geometry()
+    assert title.right() < cross.left() and bar.rect().contains(cross) and bar.width() < 400 and bar.height() < 70
 
 
 def test_a_long_message_stays_long_enough_to_be_read(in_front):
