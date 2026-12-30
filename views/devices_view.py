@@ -48,7 +48,7 @@ class InlineInfoBar(PlainInfoBar):
 
 
 class DevicesView(PageBase):
-    deviceSelected = pyqtSignal(str, int)       # role ("input" | "output" | "monitor"), device id
+    deviceSelected = pyqtSignal(str, int, str)  # role ("input" | "output" | "monitor"), device id, its name
     blockSizeSelected = pyqtSignal(int)         # samples
     rescanRequested = pyqtSignal()
     flagToggled = pyqtSignal(str, bool)         # "hear_myself", new value
@@ -186,7 +186,7 @@ class DevicesView(PageBase):
             return
         device_id = combo.itemData(index)
         if device_id is not None:
-            self.deviceSelected.emit(role, int(device_id))
+            self.deviceSelected.emit(role, int(device_id), combo.itemText(index))
 
     def _block_chosen(self, index: int) -> None:
         if self._applying or index < 0:
@@ -209,16 +209,14 @@ class DevicesView(PageBase):
                 ("output", self.outputCombo, "outputs"),
                 ("monitor", self.monitorCombo, "outputs"),
             ):
-                combo.clear()
-                for device_id, label in data[key]:
-                    combo.addItem(label, userData=device_id)
+                combo.set_entries(data[key])
                 wanted = data["selected"].get(role)
                 index = combo.findData(wanted) if wanted is not None else -1
                 missing = data.get("missing", {}).get(role)
-                if missing:
-                    combo.show_unlisted(f"{missing} (not connected)")
+                if missing or not combo.count():
+                    combo.show_unlisted(f"{missing} (not connected)" if missing else "")
                 else:
-                    combo.setCurrentIndex(index if index >= 0 else (0 if combo.count() else -1))
+                    combo.setCurrentIndex(max(index, 0))
 
             self.blockCombo.clear()
             for samples in data["block_sizes"]:

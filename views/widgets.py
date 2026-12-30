@@ -1009,6 +1009,15 @@ class ElidedComboBox(ComboBox):
     def full_text(self) -> str:
         return self._full
 
+    def set_entries(self, entries) -> None:
+        """The entries from now on, [(data, text), ...]. An open list of others is closed: a click in it picks by the place
+        in the list, where another device is now (one was plugged in, or came back, while the player was choosing)."""
+        if [tuple(e) for e in entries] != [(item.userData, item.text) for item in self.items]:
+            self._closeComboMenu()
+            self.clear()
+            for data, text in entries:
+                self.addItem(text, userData=data)
+
     def show_unlisted(self, text: str) -> None:
         """Shows a text that is none of the entries: none is selected, so that each of them can be picked."""
         self._currentIndex = -1

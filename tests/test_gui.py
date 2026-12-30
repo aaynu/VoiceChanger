@@ -317,6 +317,56 @@ def test_device_boxes(window, seed):
     assert pump(lambda: abs(window.bridge.config.monitor_volume - (seed % 21) * 5 / 100) < 1e-9)
 
 
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_pick_while_the_devices_are_read_again_is_the_one_shown_and_used(window, fake_sd, monkeypatch, seed):
+    """Picked during Rescan (or while V-COMMS looks for a headset that went away), a microphone was in use from then on,
+    and its box showed the old one. With a device plugged in meanwhile, Windows' numbers had moved too, and the click
+    picked another device than the one in the list."""
+    rng = np.random.default_rng(seed)
+    dv, bridge = window.devicesView, window.bridge
+    role, combo = [("input", dv.inputCombo), ("output", dv.outputCombo), ("monitor", dv.monitorCombo)][seed % 3]
+    scan, reading, go_on = bridge._scan_devices, threading.Event(), threading.Event()
+
+    def slow_scan(refresh=False):
+        reading.set()
+        assert go_on.wait(10)
+        scan(refresh)
+
+    monkeypatch.setattr(bridge, "_scan_devices", slow_scan)
+    if seed % 2:  # two devices change places in Windows' list
+        a, b = [(0, 5), (1, 4), (2, 4)][seed % 3]
+        fake_sd.devices[a], fake_sd.devices[b] = fake_sd.devices[b], fake_sd.devices[a]
+    dv.rescanButton.click()
+    assert reading.wait(5)
+    others = [i for i in range(combo.count()) if i != combo.currentIndex()]
+    picks = [int(rng.choice(others)) for _ in range(rng.integers(1, 4))]
+    for index in picks:
+        combo._onItemClicked(index)
+    names = combo.itemText(picks[-1])
+    size = int(rng.choice([128, 512]))
+    dv.blockCombo.setCurrentIndex(dv.blockCombo.findData(size))
+    go_on.set()
+    assert pump(lambda: bridge.config.block_size == size)
+    pump(timeout=0.05)
+    assert bridge._label_for(role) == names == combo.full_text() == combo.currentText()
+    assert combo.currentData() == bridge._selected[role]
+    assert dv.blockCombo.currentData() == size
+
+
+def test_an_open_list_of_devices_closes_when_the_devices_change(window):
+    """A headset came back while the player was choosing: a click in the list still open picked by the place in it."""
+    dv = window.devicesView
+    data = dict(window.bridge._devices_payload())
+    for combo, key in ((dv.inputCombo, "inputs"), (dv.outputCombo, "outputs")):
+        combo._showComboMenu()
+        dv.apply_devices(data)
+        assert combo.dropMenu is not None  # nothing new: it stays open
+        dv.apply_devices({**data, key: [(99, "Headset (USB) [Windows WASAPI]")] + list(data[key])})
+        assert combo.dropMenu is None and combo.itemData(0) == 99
+        assert combo.currentText() == dict(data[key])[data["selected"]["input" if key == "inputs" else "output"]]
+        dv.apply_devices(data)
+
+
 def test_buffer_box_shows_a_profiles_own_size(window):
     """For a profile's 1024-sample buffer the box fell back to showing 256 while the engine used 1024."""
     dv = window.devicesView

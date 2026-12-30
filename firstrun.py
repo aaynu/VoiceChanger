@@ -210,11 +210,8 @@ class FirstRunDialog(FastMessageBox):
     def _fill_mics(self) -> None:
         source = self._devices.inputCombo
         self.micCombo.blockSignals(True)
-        self.micCombo.clear()
-        for i in range(source.count()):
-            label = source.itemText(i)
-            if not _is_cable(label):  # CABLE Output is what VALORANT listens to, never the player's mic
-                self.micCombo.addItem(label, userData=i)
+        # (CABLE Output is what VALORANT listens to, never the player's mic)
+        self.micCombo.set_entries([(i, source.itemText(i)) for i in range(source.count()) if not _is_cable(source.itemText(i))])
         if source.count() and source.currentIndex() < 0:  # the engine waits for the player's own one: no other in its place
             self.micCombo.show_unlisted(source.full_text())
             self.micCombo.blockSignals(False)

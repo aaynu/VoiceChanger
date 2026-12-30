@@ -6,7 +6,9 @@ from __future__ import annotations
 import itertools
 import json
 import random
+import re
 import string
+from pathlib import Path
 
 import pytest
 
@@ -448,3 +450,18 @@ def test_held_variants_never_take_a_combination_in_daily_use():
         if action.default:
             mods, vk = hk.parse(action.default).pair
             assert hk.held_variants((mods, vk)) == ((mods | hk.MOD_SHIFT, vk),)
+
+
+def test_the_texts_about_the_presets_name_their_real_numbers():
+    """The Live page and the README said 58 Hz for KAY/O's ring modulator, which runs at 52."""
+    from engine_bridge import PRESET_META
+
+    readme = (Path(eng.__file__).parent / "README.md").read_text(encoding="utf-8").splitlines()
+    checked = 0
+    for name, preset in eng.TACTICAL_PRESETS.items():
+        numbers = {preset.hpf_cutoff_hz, preset.lpf_cutoff_hz, preset.ring_mod_hz}
+        for text in [PRESET_META[name][0]] + [line for line in readme if line.startswith("|") and f"**{name}**" in line]:
+            for value, unit in re.findall(r"([\d.]+) ?(k?Hz)", text):
+                assert float(value) * (1000 if unit == "kHz" else 1) in numbers, text
+                checked += 1
+    assert checked >= 6

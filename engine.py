@@ -702,7 +702,7 @@ class CubicPeriodLockedPitchShifter:
     DELAY_FLOOR = 8.0     # head delay limits (a backstop: see _safe_delay)
     DELAY_CEIL = 4096.0
     # Where the heads run. Pitch down, the delay grows to about UPPER_BOUND, then a splice jumps it back by a few pitch
-    # periods; pitch up, it shrinks to about LOWER_BOUND and jumps forward. The shifted voice is as late as the delay:
+    # periods; pitch up, it shrinks to its lower bound and jumps forward. The shifted voice is as late as the delay:
     # with 1700 / 500 it ran 28 ms behind at -4.2 semitones (the delay never came below ~670) and 19-20 ms at +5.5 / +8.
     # 1300 / 330 took ~8.5 and ~3.4 ms off that with the same splices (same jumps, same rate, the same in-phase match on
     # speech), now that a splice can only pick a jump that lands inside [SPLICE_MIN, SPLICE_MAX].
@@ -1136,8 +1136,8 @@ class CubicPeriodLockedPitchShifter:
             self.delay_a = self._safe_delay(next_da)
 
     def _safe_delay(self, d: float) -> float:
-        # Only a backstop (normal splicing keeps the heads between ~170 and ~2000 samples at any pitch): a head must
-        # stay behind the write position, and inside the delay line
+        # Only a backstop (normal splicing keeps the heads well inside it at any pitch): a head must stay behind the write
+        # position, and inside the delay line
         return min(max(d, self.DELAY_FLOOR), self.DELAY_CEIL)
 
 
@@ -3849,7 +3849,7 @@ class AudioEngineManager:
         return {
             # the AI voice's own buffering, when it is the voice going out (it adds ~0.25 s or more to the round trip)
             "ai_delay_ms": streamer.delay_ms() if streamer is not None and self.config.enable_onnx else 0.0,
-            # a pitched preset's own delay (15-20 ms on average: as much again as the buffers, which the readout left out)
+            # a pitched preset's own delay (10-16 ms on average: as much again as the buffers, which the readout left out)
             "fx_delay_ms": self._pitch_shift_delay_ms(),
             "in_db": self.latest_in_db,
             "out_db": self.latest_out_db,

@@ -76,7 +76,7 @@ PARAM_NAMES = tuple(f for f in eng.VoiceParameters.__dataclass_fields__ if f != 
 PRESET_META = {
     "Deep Shadow (Omen)": ("Sub-harmonic pitch and formant drop with a dark, roomy tail.", "QUIET_HOURS"),
     "Tactical Comms (Radio)": ("Tight 420 Hz to 2.9 kHz band-pass with an overdriven comms crunch.", "MEGAPHONE"),
-    "Cybernetic Agent (KAY/O)": ("Phase-continuous 58 Hz ring modulator with a shifted vocal tract.", "ROBOT"),
+    "Cybernetic Agent (KAY/O)": ("Phase-continuous 52 Hz ring modulator with a shifted vocal tract.", "ROBOT"),
     "Pitch Clean (Up / Helium-Lite)": ("Clean upward pitch and formant shift. No grit.", "UP"),
     "Female Natural (Clear)": ("Everyday female pitch with a clean, slightly warm top.", "PEOPLE"),
     "Female Bright (Young)": ("Higher and brighter, with a lifted vocal tract.", "BRIGHTNESS"),
@@ -792,8 +792,8 @@ class EngineBridge(QObject):
     def _devices_payload(self) -> dict:
         # A profile may set any buffer size from 32 to 2048 samples. Offered only 128 / 256 / 512, the Devices page fell
         # back to showing 256 for a profile's 1024 (the engine then started at 1024, unlike what the box said). Its own
-        # size is offered too, and picking it again is accepted.
-        self._offered_block_sizes = tuple(sorted(set(BLOCK_SIZES) | {int(self.config.block_size)}))
+        # size is offered too, also once another was picked, until the next profile or Reset all.
+        self._offered_block_sizes = tuple(sorted({*self._offered_block_sizes, int(self.config.block_size)}))
         missing = {role: self._gone(role) for role in DEVICE_ROLES if self._gone(role) and self._selected[role] is None}
         if self._recovering:
             # The box showed the microphone Windows offers meanwhile, as if it were in use, and clicking it did nothing:
@@ -847,6 +847,7 @@ class EngineBridge(QObject):
         }
 
     def _publish_everything(self) -> None:
+        self._offered_block_sizes = tuple(BLOCK_SIZES)
         self.presets_changed.emit(self._presets_payload())
         self.preset_changed.emit(self.config.active_preset)
         self.params_changed.emit(self._params_payload())
@@ -915,8 +916,13 @@ class EngineBridge(QObject):
         self._seen_outputs = [label for _, label in self._outputs]
 
     @pyqtSlot(str, int)
-    def select_device(self, role: str, device_index: int) -> None:
+    @pyqtSlot(str, int, str)
+    def select_device(self, role: str, device_index: int, label: str = "") -> None:
         devices = self._inputs if role == "input" else self._outputs
+        if label and (device_index, label) not in devices:
+            # The devices were read again after the list on the page: Windows' numbers had moved, and a click on one
+            # microphone picked another. The one of that name is meant
+            device_index = next((i for i, name in devices if name == label), -1)
         if role not in DEVICE_ROLES or all(i != device_index for i, _ in devices):
             return
         before = self._selected[role]
@@ -931,6 +937,9 @@ class EngineBridge(QObject):
             self._warn_of_a_loop()
         if self._recovering:
             self._recover_at = 0.0  # waiting for the old device: try the one just picked at the next check, not in 30 s
+        # Picked while the devices were being read or the engine started, the box went back to the old device with that
+        # answer, which was older than the pick, and showed it from then on while V-COMMS used the new one
+        self.devices_changed.emit(self._devices_payload())
         if self.engine and self.engine.is_running:
             if role == "monitor":
                 if self.config.hear_myself:
@@ -1002,6 +1011,7 @@ class EngineBridge(QObject):
             changed = samples != self.config.block_size
             self.config.block_size = int(samples)
             self._remember("block_size")
+            self.devices_changed.emit(self._devices_payload())  # (see select_device)
             if changed and self.engine and self.engine.is_running and samples != self._running_block_size:
                 # as for the stability buffer: the box changed, the delay and the crackling did not, and nothing said why
                 self._notify("info", "Applies at the next start", "Restart the audio engine to use the new buffer size.")
@@ -1063,6 +1073,8 @@ class EngineBridge(QObject):
             # There is nothing to start on, so a wait goes on: Start ended it here, the window still said that V-COMMS
             # waits for the device, and plugging the headset in started nothing any more
             self._recovering = waiting
+            if waiting:
+                self.devices_changed.emit(self._devices_payload())  # (the box showed a device it does not wait for)
             if eng.sound_system_error:
                 applog.get_logger().warning("Audio engine could not start: %s", eng.sound_system_error)
                 self._notify("error", "Couldn't start the audio engine", eng.sound_system_error)

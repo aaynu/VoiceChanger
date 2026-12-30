@@ -221,7 +221,8 @@ def test_a_profiles_own_buffer_size_is_offered_on_the_devices_page(bridge, isola
     devices = bridge.last("devices_changed")
     assert devices["block_size"] == 1024 and devices["block_sizes"] == [128, 256, 512, 1024]
     bridge.call("set_block_size", 256)
-    assert pump(lambda: bridge.obj.config.block_size == 256)
+    assert pump(lambda: bridge.last("devices_changed")["block_size"] == 256) and bridge.obj.config.block_size == 256
+    assert bridge.last("devices_changed")["block_sizes"] == [128, 256, 512, 1024]
     bridge.call("set_block_size", 1024)  # still in the box: back to the profile's size
     assert pump(lambda: bridge.obj.config.block_size == 1024)
     bridge.call("set_block_size", 333)  # never offered: ignored
@@ -1241,7 +1242,7 @@ def test_a_device_that_does_not_open_leaves_the_old_one_running(bridge, fake_sd,
     engine = bridge.obj.engine
     assert engine.is_running and engine.primary_stream.started
     assert engine.primary_stream.kwargs["device"][0 if role == "input" else 1] == start
-    assert bridge.wait("devices_changed", count=2)["selected"][role] == start  # the box goes back too
+    assert bridge.wait("devices_changed", count=3)["selected"][role] == start  # the box goes back too
     assert getattr(bridge.obj.config, f"{role}_device_name") == now  # and the next launch
     assert bridge.obj._settings.value(f"devices/{role}") == now
     assert bridge.last("engine_state_changed")["state"] == "running"
@@ -1441,6 +1442,29 @@ def _add_device(fake_sd, like, name):
 
 def _mic_in_use(fake_sd):
     return [s for s in fake_sd.streams if s.kind == "duplex"][-1].kwargs["device"][0]
+
+
+def test_start_without_an_output_leaves_the_box_with_what_is_waited_for(isolated_home, fake_sd, qapp, watched_by_hand):
+    """Start while V-COMMS waits for the headset, with no output device there: it goes on waiting, and the Devices page
+    showed another microphone from then on, as if that one were in use."""
+    b = Bridge()
+    try:
+        b.wait("ready")
+        b.call("select_device", "input", 5)
+        b.call("toggle_engine")
+        b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+        _lose_the_device(b, fake_sd)
+        fake_sd.devices[5]["max_input_channels"] = 0
+        for device in fake_sd.devices:
+            device["max_output_channels"] = 0
+        b.call("_check_audio_alive")
+        assert pump(lambda: b.last("engine_state_changed")["state"] == "waiting")
+        b.call("toggle_engine")
+        b.wait("notify", where=lambda n: n["title"] == "No output device found")
+        shown = b.last("devices_changed")
+        assert shown["selected"]["input"] is None and shown["missing"]["input"] == HEADSET_MIC_LABEL
+    finally:
+        b.close()
 
 
 @pytest.mark.parametrize("when", ["before", "while waiting"])

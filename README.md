@@ -113,7 +113,7 @@ All hotkeys work in fullscreen VALORANT with zero hook injection, also while you
 | :--- | :--- |
 | `Ctrl + Alt + F1` | **Deep Shadow (Omen)** — Sub-harmonic pitch/formant drop + dark spatializer |
 | `Ctrl + Alt + F2` | **Tactical Comms (Radio)** — Tight band-pass (420Hz–2.9kHz) + Pade overdrive crunch |
-| `Ctrl + Alt + F3` | **Cybernetic Agent (KAY/O)** — Phase-continuous 58Hz ring modulator + vocal tract shift |
+| `Ctrl + Alt + F3` | **Cybernetic Agent (KAY/O)** — Phase-continuous 52Hz ring modulator + vocal tract shift |
 | `Ctrl + Alt + F4` | **Pitch Clean (Up / Helium-Lite)** — Clean upward pitch & formant shift |
 | `Ctrl + Alt + F9` | **Bypass Toggle** — Instant passthrough to your raw natural voice |
 | `Ctrl + Alt + F10` | **Hardware Mute Toggle** — Zero-fill output buffer instantly |
@@ -125,7 +125,7 @@ These are the defaults. Change any of them in **Settings > Global hotkeys**: pre
 ## Presets, Reset, Performance and Support
 
 * **Fit to my voice** (Voice page): talk for a few seconds and V-COMMS sets the pitch so that the voice you picked lands where it sounds natural (about 200 Hz for Female Natural), whatever pitch you talk at, and the noise gate so that your words get through and the noise of your room does not. A microphone that is too quiet is turned up. The other female voices and Deep Shadow follow when you pick them; *Reset to preset* undoes it.
-* **Custom presets:** **Voice > Presets > Save as preset** keeps your current sliders under your own name (up to 24). They sit next to the four built-in voices on the **Live** page, each with a `...` menu to rename, export or delete it; the four hotkeys (`Ctrl + Alt + F1`-`F4` by default) stay on the built-ins. Presets are shared as small `.json` files (*Import preset*): the file is read as plain data, limited to 64 KB, and every value is clamped to its slider's range. They are stored in `custom_presets.json` next to the profile file.
+* **Custom presets:** **Voice > Presets > Save as preset** keeps your current sliders under your own name (up to 24). They sit next to the eight built-in voices on the **Live** page, each with a `...` menu to rename, export or delete it; the four hotkeys (`Ctrl + Alt + F1`-`F4` by default) stay on the built-ins. Presets are shared as small `.json` files (*Import preset*): the file is read as plain data, limited to 64 KB, and every value is clamped to its slider's range. They are stored in `custom_presets.json` next to the profile file.
 * **Reset all settings** (Settings > Reset) restores the first-launch effects, switches, devices, buffer size, hotkeys and theme and rewrites the auto-loaded profile. Custom presets are kept unless you tick *Also delete my custom presets*.
 * **Quicker AI voice** (Settings > AI voice conversion): RVC voices are converted 80 ms at a time instead of 160, so they come out about 80 ms sooner, for more work on the graphics card. A PC that cannot keep up goes back to the usual delay by itself.
 * **Lite mode** and **Stability buffer** (Settings > Performance) are for older or busy PCs: Lite mode uses slower meters, no fades or Mica, and hands memory back to Windows while the window is hidden; the Stability buffer asks the audio drivers for a bigger buffer (fewer dropouts, a little more delay; Settings shows how many ms on your devices).
