@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
@@ -35,16 +35,18 @@ STEP_ICONS = {
 
 
 class InlineInfoBar(PlainInfoBar):
-    """InfoBar that sits in a layout. The stock one shrinks to its text, so ask for the full row width instead."""
+    """InfoBar that sits in a layout: as wide as its row, and its text breaks where that ends. (The stock one is as wide as
+    its text. With the results of a path test on it the page was 1060 px wide in any window, and in a smaller one the
+    device boxes were out of sight.)"""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.setGraphicsEffect(None)  # the always-on opacity effect would make every repaint go through an offscreen buffer
+        self.textLayout.setStretchFactor(self.titleLabel, 0)
+        self.textLayout.setAlignment(Qt.AlignmentFlag(0))  # (aligned, it takes no more lines than its size hint has)
 
-    def sizeHint(self) -> QSize:
-        hint = super().sizeHint()
-        parent = self.parentWidget()
-        return QSize(max(hint.width(), parent.width() if parent else 0), hint.height())
+    def _fit(self) -> None:
+        pass  # (the layout does)
 
 
 class DevicesView(PageBase):

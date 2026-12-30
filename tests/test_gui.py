@@ -10,7 +10,7 @@ import types
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QCoreApplication, QEvent, QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QCoreApplication, QEvent, QMetaObject, QObject, Qt, pyqtSignal
 from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import QGraphicsOpacityEffect
 
@@ -347,6 +347,7 @@ def test_a_pick_while_the_devices_are_read_again_is_the_one_shown_and_used(windo
     dv.blockCombo.setCurrentIndex(dv.blockCombo.findData(size))
     go_on.set()
     assert pump(lambda: bridge.config.block_size == size)
+    QMetaObject.invokeMethod(bridge, "_look_at_gate", Qt.ConnectionType.BlockingQueuedConnection)  # (it is done with all)
     pump(timeout=0.05)
     assert bridge._label_for(role) == names == combo.full_text() == combo.currentText()
     assert combo.currentData() == bridge._selected[role]
@@ -365,6 +366,75 @@ def test_an_open_list_of_devices_closes_when_the_devices_change(window):
         assert combo.dropMenu is None and combo.itemData(0) == 99
         assert combo.currentText() == dict(data[key])[data["selected"]["input" if key == "inputs" else "output"]]
         dv.apply_devices(data)
+
+
+LONG_MESSAGES = [
+    ("Your team hears the noise of your room", "Microphone (Realtek Audio) picks up a steady noise (a fan, the PC, hum) that is "
+     "louder than the noise gate, so it goes out all the time. Press Fit to my voice on the Voice page and talk for a few "
+     "seconds: it sets the gate over the noise."),
+    ("Audio path test: the cable was not checked", "The output device is not VB-CABLE. VALORANT only hears you through a "
+     "virtual cable."),
+    ("Your output device isn't connected", "V-COMMS is using Lautsprecher (High Definition Audio Device) instead of CABLE Input "
+     "(VB-Audio Virtual Cable). Once it is connected, stop and start the audio engine to go back to it."),
+    ("Profile saved", "a.json"),
+    ("Couldn't load the profile", "C:\\Users\\player\\Documents\\" + "a_name_without_any_space_in_it_" * 6 + ".json"),
+]
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_message_fits_into_the_window(window, seed):
+    """Its lines broke after a number of letters: next to a longer title their ends and the close button lay outside a small
+    window. The message could not be read, and stayed in the way."""
+    rng = np.random.default_rng(seed)
+
+    def check():
+        pump(timeout=0.03)
+        for bar in window.toasts._bars:
+            box, label = bar.geometry(), bar.contentLabel
+            assert box.left() >= 0 and box.right() < window.width(), (window.width(), bar.title, box)
+            assert bar.rect().contains(bar.closeButton.geometry()) and bar.rect().contains(label.geometry())
+            assert label.height() >= label.heightForWidth(label.width()) and label.text().replace("\u200b", "") == bar.content
+            words = label.text().replace("\u200b", " ").split()  # (no line of it goes on past the edge)
+            assert max(label.fontMetrics().horizontalAdvance(word) for word in words) <= label.width()
+            assert label.geometry().left() > bar.titleLabel.geometry().right()
+
+    widths = [window.minimumWidth(), 1100, int(rng.integers(window.minimumWidth(), 1700))]
+    window.resize(int(rng.choice(widths)), 800)
+    pump(timeout=0.03)
+    for i in rng.permutation(len(LONG_MESSAGES))[:4]:
+        window.toasts.show(str(rng.choice(["info", "warning", "error", "success"])), *LONG_MESSAGES[i], 20_000)
+    assert len(window.toasts._bars) == 4
+    check()
+    for width in rng.permutation(widths):  # the window is made smaller or larger while they are up
+        window.resize(int(width), 800)
+        check()
+
+
+def test_every_page_fits_into_a_small_window(window):
+    """With the results of an audio path test on it the Devices page was 1060 px wide in any window: the device boxes
+    were out of sight in a small one."""
+    dv = window.devicesView
+    results = {"passed": True, "cable_checked": False, "steps": [
+        {"stage": "Mic", "status": "pass", "text": "peak -12.3 dBFS."},
+        {"stage": "DSP", "status": "warn", "text": LONG_MESSAGES[0][1]},
+        {"stage": "Cable", "status": "skip", "text": LONG_MESSAGES[2][1]}]}
+    window.switchTo(dv)
+    window.resize(1200, 800)
+    dv.show_path_test_result(results)
+    pump(timeout=0.1)
+    for width in (window.minimumWidth(), 1000, window.minimumWidth()):
+        window.resize(width, 800)
+        for page in (window.liveView, window.voiceView, window.settingsView, dv):
+            window.switchTo(page)
+            pump(timeout=0.15)
+            assert page.widget().width() <= page.viewport().width(), (page.objectName(), width)
+        for combo in (dv.inputCombo, dv.outputCombo, dv.monitorCombo, dv.blockCombo):
+            assert combo.mapTo(dv, combo.rect().topRight()).x() < dv.viewport().width()
+        assert dv.resultsLayout.count() == 4
+        for i in range(4):
+            label = dv.resultsLayout.itemAt(i).widget().contentLabel
+            assert label.height() >= label.heightForWidth(label.width()) and label.width() > 150
+        dv.show_path_test_result(results)
 
 
 def test_buffer_box_shows_a_profiles_own_size(window):

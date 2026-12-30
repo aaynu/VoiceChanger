@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -88,6 +89,11 @@ def plain(label: QLabel) -> QLabel:
     devices: a shared preset named '<img src=...>' put that picture into the window, wherever the picture was."""
     label.setTextFormat(Qt.TextFormat.PlainText)
     return label
+
+
+def breakable(text: str) -> str:
+    """Lets a very long word (a file name, a path) go on in the next line: a label cuts it off at its edge otherwise."""
+    return re.sub(r"\S{24,}", lambda word: "\u200b".join(re.findall(r".{1,8}", word[0])), text)
 
 
 def plain_tip(text: str) -> str:
@@ -373,12 +379,31 @@ class ReflowGrid(QWidget):
 # ======================================================================================================
 
 class PlainInfoBar(InfoBar):
-    """InfoBar for text with names in it (see ``plain``)."""
+    """InfoBar for text with names in it (see ``plain``), which fits into its window."""
+
+    LONGEST_LINE = 800  # px
 
     def _adjustText(self) -> None:  # sets the text of both labels; called by the constructor, too
         plain(self.titleLabel)
-        plain(self.contentLabel)
-        super()._adjustText()
+        plain(self.contentLabel).setWordWrap(True)
+        self.titleLabel.setText(self.title)
+        self.contentLabel.setText(breakable(self.content))
+        self._fit()
+
+    def _fit(self) -> None:
+        """As wide as its text, up to the width of the window. (The library breaks the lines after a number of letters
+        that goes by the window's width alone: next to a longer title their ends and the close button lay outside a
+        small window, and the message could be neither read nor closed.)"""
+        label, window = self.contentLabel, self.parentWidget()
+        label.ensurePolished()
+        width = min(label.fontMetrics().size(0, self.content).width() + 2, self.LONGEST_LINE)
+        for _ in range(2 if window else 1):
+            label.setMinimumWidth(0)  # (heightForWidth counts with no less than that)
+            label.setFixedSize(width, label.heightForWidth(width))
+            self.textLayout.invalidate()  # (a layout in a layout keeps the size it had)
+            self.adjustSize()
+            if window:
+                width = max(width - max(self.width() - (window.width() - 2 * Toasts.MARGIN), 0), 120)
 
 
 class Toasts:
@@ -413,6 +438,7 @@ class Toasts:
         bar.closedSignal.connect(lambda b=bar: self._forget(b))
         self._bars.append(bar)
         bar.show()  # sizes itself to its text
+        bar.fitted_to = self._window.width()
         self.relayout()
         bar.raise_()
         # the expiry timer belongs to the toast, so it is gone with it: an ownerless singleShot can fire after the
@@ -432,6 +458,9 @@ class Toasts:
     def relayout(self) -> None:
         y = self.TOP
         for bar in self._bars:
+            if bar.fitted_to != self._window.width():
+                bar.fitted_to = self._window.width()
+                bar._fit()
             bar.move(max(self._window.width() - bar.width() - self.MARGIN, 0), y)
             y += bar.height() + GAP_SM
 

@@ -830,7 +830,8 @@ def test_fit_to_my_voice_says_what_it_needs(isolated_home, fake_sd, qapp, fit_by
         b.call("fit_voice")
         assert pump(lambda: b.obj._fit_timer.isActive())
         b.call("fit_voice")  # pressed again: stops listening
-        assert pump(lambda: not b.obj._fit_timer.isActive()) and b.last("fit_state")["running"] is False
+        b.wait("fit_state", where=lambda v: v["running"] is False)
+        assert not b.obj._fit_timer.isActive()
         monkeypatch.setattr(engine_bridge, "FIT_WAIT_S", 0.05)
         b.call("fit_voice")
         assert pump(lambda: b.obj._fit_timer.isActive())
