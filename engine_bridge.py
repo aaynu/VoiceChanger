@@ -46,6 +46,8 @@ MONITOR_FADE_OUT_MS = 150      # Hear Myself off: the monitor stream stays open 
 AUDIO_WATCHDOG_INTERVAL_MS = 1000  # how often a running engine is checked for a stream that stopped calling back
 HOTKEY_RETRY_INTERVAL_MS = 20_000  # how often a hotkey that another program had is tried again
 MIC_SILENT_AFTER_S = 15.0      # that long without any sound from the microphone since the start: it is muted, or blocked
+EFFECTS_DEAD_S = 0.5           # the voice effects failed on every block for that long: they do not recover by themselves
+EFFECTS_RENEW_S = 60.0         # failing again this soon after a renewal: that did not help
 AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one every ~5 ms): the device is gone
 # Once the device is gone the engine is started again by itself, on the same devices only (never quietly onto another
 # microphone), as soon as they are back: tried this many seconds apart, then every 30 s until it works or the player
@@ -240,6 +242,8 @@ class EngineBridge(QObject):
         self._hk_retry: Optional[QTimer] = None
         self._audio_watchdog: Optional[QTimer] = None
         self._mic_silence_told = ""  # the microphone just said to send only silence, until it does send something
+        self._effects_renewed_at = -1e9  # when the effects were last started afresh
+        self._effects_dead_told = False
         self._mic_told_at = -1.0  # the start of the engine for which that was said
         self._audio_strikes = 0  # consecutive watchdog checks that found the stream silent
         self._recovering = False  # the device stopped: waiting for it to come back, to start the engine again
@@ -1054,6 +1058,7 @@ class EngineBridge(QObject):
                 self._voice_is_back()
             if engine is not None and engine.is_running:
                 self._check_mic_sound(engine)
+                self._check_effects(engine)
             return
         # Twice in a row: the first check after the PC wakes from sleep can come before the stream has resumed
         self._audio_strikes += 1
@@ -1074,6 +1079,28 @@ class EngineBridge(QObject):
             "The microphone or the virtual cable stopped responding (unplugged, or in use by another app). "
             "V-COMMS starts the audio engine again by itself as soon as they are back.",
         )
+
+    def _check_effects(self, engine) -> None:
+        """Effects that fail on every block (an invalid number caught in a filter's memory feeds itself for good) are silence
+        for the team until the next start, and the only sign of it was a number on the Live page. They are renewed, which
+        takes a moment; if they fail again at once, the AI voice gives way to the preset, and without it the player is
+        told."""
+        if engine.effects_silent_for_s() < EFFECTS_DEAD_S:
+            return
+        now, reason = time.monotonic(), engine.last_callback_error or "unknown"
+        again = now - self._effects_renewed_at < EFFECTS_RENEW_S
+        applog.get_logger().error("The voice effects failed on every block; %s (first error: %s)",
+                                  "they fail again after a renewal" if again else "renewed", reason)
+        if again and self.config.enable_onnx:
+            self._ai_voice_failed("The AI voice stopped working", reason)
+        engine.renew_effects()
+        self._effects_renewed_at = now
+        if not again:
+            self._notify("warning", "Your voice was gone for a moment", "The voice effects failed and were started afresh.")
+        elif not self._effects_dead_told:
+            self._effects_dead_told = True
+            self._notify("error", "Your voice does not go out", "The voice effects keep failing. Turn on Bypass to be heard "
+                         "with your own voice, or restart V-COMMS. Settings > Report a problem tells the developer.")
 
     def _check_mic_sound(self, engine) -> None:
         """A microphone that is muted in Windows or with its own button, or that Windows' privacy settings keep from

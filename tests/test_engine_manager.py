@@ -1582,7 +1582,7 @@ def test_callback_silence_is_measured_from_the_last_callback(fake_sd):
     assert manager.callback_silence_s() == 0.0 and not manager.has_called_back
 
 
-@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf, 1e15, -1e4])
 def test_invalid_mic_samples_are_taken_as_silence(fake_sd, bad):
     """One NaN or inf sample from the driver used to poison every filter, delay line and the reverb for good: the voice
     stayed silent (or noise) until a restart. The bad block now counts as silence, and the voice carries on as if the
@@ -1623,6 +1623,54 @@ def test_invalid_effect_output_never_reaches_the_game(fake_sd, monkeypatch):
     assert manager.callback_errors == 1 and "effects produced invalid samples" in manager.last_callback_error
     assert np.all(np.isfinite(manager.monitor_ring._buf))
     manager.stop_engine()
+
+
+def test_the_voice_fades_in_again_after_a_failed_block(fake_sd, monkeypatch):
+    """A block the effects failed on is silence. The next one started at full level in the middle of a wave: a click."""
+    manager, stream, _ = started_engine(fake_sd)
+    real, wave = manager.dsp.process_block, tone(256 * 40, 200.0, amp=0.5)
+    for how in ("raises", "nan") * 10:
+        for i in range(4):
+            stream.run_block(np.repeat(wave[256 * i: 256 * (i + 1), None], 2, axis=1))
+        with monkeypatch.context() as m:
+            if how == "raises":
+                m.setattr(manager.dsp, "process_block", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
+            else:
+                m.setattr(manager.dsp, "process_block", lambda *a, **k: np.full(256, np.nan, np.float32))
+            assert not stream.run_block(np.full((256, 2), 0.3, np.float32)).any()
+        m = 0.5 * np.ones(256, np.float32)  # whatever the effects give next, it comes in from silence
+        monkeypatch.setattr(manager.dsp, "process_block", lambda *a, **k: m)
+        back = stream.run_block(np.full((256, 2), 0.3, np.float32))[:, 0]
+        assert abs(back[0]) < 0.01 and back[-1] == pytest.approx(0.5) and np.diff(back).max() < 0.01, how
+        assert np.allclose(stream.run_block(np.full((256, 2), 0.3, np.float32)), 0.5)
+        monkeypatch.setattr(manager.dsp, "process_block", real)
+    manager.stop_engine()
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_effects_that_fail_for_good_are_renewed(fake_sd, seed):
+    """An invalid number caught in a filter's memory feeds itself: every block was silence until the next start."""
+    rng = np.random.default_rng(seed)
+    manager, stream, _ = started_engine(fake_sd)
+    manager.config.current_params = eng.preset_parameters(list(eng.TACTICAL_PRESETS)[seed % len(eng.TACTICAL_PRESETS)])
+    manager.dsp.update_parameters(manager.config.current_params)
+    voice = [np.repeat(tone(256, float(rng.uniform(100, 250)), amp=0.3)[:, None], 2, axis=1) for _ in range(30)]
+    for block in voice:
+        stream.run_block(block)
+    assert manager.effects_silent_for_s() == 0.0
+    streamer, broken = manager.dsp.onnx_streamer, manager.dsp
+    broken.band_zi[...] = np.nan
+    for block in voice:
+        stream.run_block(block)  # (what the pitch shifter still had plays first)
+    for block in voice:
+        assert not stream.run_block(block).any()
+    assert 30 * 256 / 48000 < manager.effects_silent_for_s() <= 60 * 256 / 48000
+    manager.renew_effects()
+    assert manager.effects_silent_for_s() == 0.0 and manager.dsp is not broken and manager.dsp.onnx_streamer is streamer
+    out = np.concatenate([stream.run_block(block)[:, 0] for block in voice])
+    assert np.abs(out[-2048:]).max() > 0.01 and np.isfinite(out).all() and manager.effects_silent_for_s() == 0.0
+    manager.stop_engine()
+    assert manager.effects_silent_for_s() == 0.0
 
 
 def test_stereo_mic_channel_choice_does_not_flap(fake_sd):

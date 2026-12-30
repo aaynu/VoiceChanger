@@ -2149,6 +2149,46 @@ def test_a_model_still_loading_is_in_a_saved_profile_and_kept_at_quit(isolated_h
         b.close()
 
 
+def test_effects_that_fail_for_good_are_started_afresh(bridge, fake_sd):
+    """The team heard nothing until the next start, and only a number on the Live page changed."""
+    b, block = bridge, np.repeat(0.3 * np.sin(np.arange(256) * 0.03)[:, None], 2, axis=1).astype(np.float32)
+    b.call("toggle_engine")
+    b.wait("engine_state_changed", where=lambda v: v["state"] == "running")
+    engine, stream = b.obj.engine, fake_sd.streams[-1]
+    titles = lambda: [n["title"] for n in b.got["notify"]]
+    for i in range(ITERATIONS):
+        for _ in range(20):
+            stream.run_block(block)
+        b.call("_check_audio_alive")
+        pump(timeout=0.01)
+        assert titles().count("Your voice was gone for a moment") == i, "nothing is wrong"
+        broken = engine.dsp
+        broken.band_zi[...] = np.nan
+        b.obj._effects_renewed_at = -1e9  # (long ago)
+        sent = [stream.run_block(block).any() for _ in range(150)]
+        assert not any(sent[30:])  # (what the pitch shifter still had plays first)
+        b.call("_check_audio_alive")
+        assert pump(lambda: titles().count("Your voice was gone for a moment") == i + 1)
+        assert engine.dsp is not broken and np.abs(np.concatenate([stream.run_block(block) for _ in range(20)])).max() > 0.01
+    # it does not help: said once, and what to do
+    for _ in range(3):
+        engine.dsp.process_block = lambda *a, **k: 1 / 0
+        for _ in range(100):
+            stream.run_block(block)
+        before = engine.dsp
+        b.call("_check_audio_alive")
+        assert pump(lambda: engine.dsp is not before)
+    assert titles().count("Your voice does not go out") == 1
+    # ... and with the AI voice on, that is what gives way
+    b.obj.config.enable_onnx = True
+    engine.dsp.process_block = lambda *a, **k: 1 / 0
+    for _ in range(100):
+        stream.run_block(block)
+    b.call("_check_audio_alive")
+    b.wait("notify", where=lambda n: n["title"] == "The AI voice stopped working")
+    assert not b.obj.config.enable_onnx
+
+
 def test_an_ai_voice_whose_process_dies_comes_back_by_itself(bridge, onnx_models):
     """A crash or reset of the GPU driver mid-match: every conversion failed from then on, and the AI voice was silence
     until the player restarted something. The model loads again by itself, with the preset voice meanwhile; if it breaks

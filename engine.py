@@ -3746,6 +3746,7 @@ class AudioEngineManager:
         self.stalls: int = 0
         self.callback_errors: int = 0         # blocks the DSP chain raised on (sent as silence instead of ending the stream)
         self.last_callback_error: str = ""    # the first of them since the engine started
+        self._bad_run: int = 0                # blocks in a row the effects gave nothing usable for (0 once one is good)
         self._last_cb_t0: float = 0.0
         self._stream_opened_at: float = 0.0  # time.perf_counter() when the running streams were opened
         self._monitor_opened_at: float = 0.0
@@ -3831,6 +3832,24 @@ class AudioEngineManager:
     def _silent_for(self, last_call: float, opened_at: float) -> float:
         since = last_call or opened_at + self.FIRST_CALLBACK_GRACE_S
         return max(0.0, time.perf_counter() - since)
+
+    # A mean square (+12 dBFS) no microphone reaches: a driver's garbage. Sent into the effects as it is, one block of samples
+    # at 1e15 came out as full-scale noise for as long as the filters and the reverb took to forget it
+    MIC_GARBAGE = 16.0
+
+    def effects_silent_for_s(self) -> float:
+        """How long the effects have failed on every single block (0 while they work, or the engine is stopped)."""
+        return self._bad_run * self._stream_block_size / self._stream_rate if self.is_running else 0.0
+
+    def renew_effects(self) -> None:
+        """Fresh effects for the running streams, in place of ones that fail block after block: whatever broke them (an
+        invalid number caught in a filter's memory feeds itself for good) goes with them. The AI voice's model is taken
+        over. A single attribute store hands them to the callback, whose first good block fades in."""
+        old, new = self.dsp, RealTimeDSPChain(self._stream_rate)
+        new.update_parameters(self.config.current_params)
+        new.onnx_streamer, new._next_streamer = old.onnx_streamer, old._next_streamer
+        self._bad_run = 0
+        self.dsp = new
 
     MIC_SILENCE = 3e-10  # mean square, -95 dBFS: below the noise of any open microphone, above a muted one's last bit
 
@@ -3924,6 +3943,11 @@ class AudioEngineManager:
         if self.callback_errors == 1:
             self.last_callback_error = reason
 
+    def _effects_failed(self) -> None:
+        """The voice goes on as silence: the next good block fades in (it used to start in the middle of a wave, a click)."""
+        self._bad_run += 1
+        self._mute_gain = 0.0
+
     @staticmethod
     def _mic_layout_for(ch0: np.ndarray, ch1: np.ndarray, prev: int) -> int:
         """How the two channels of a mic make one voice: 0 their average (a stereo mic: both hear the player), 1 their sum
@@ -3984,11 +4008,11 @@ class AudioEngineManager:
             mono_in = indata
         # meters through math on plain floats: no NumPy scalar objects (or their ufunc dispatch) per block
         in_energy = float(np.dot(mono_in, mono_in))
-        if not math.isfinite(in_energy):
+        if not in_energy <= self.MIC_GARBAGE * frames:  # (NaN is not, either)
             # A driver glitch (some audio "enhancements", a device being handed over) can deliver NaN or inf. One such
             # block poisoned every filter state, delay line and the reverb for good: the voice was gone (or noise) until
             # the engine was restarted. The block is taken as silence instead and counted with the other bad blocks.
-            self._count_bad_block("the microphone sent invalid samples (NaN or inf)")
+            self._count_bad_block("the microphone sent invalid samples (NaN, inf or far too large)")
             mono_in = self._silence[:frames]
             in_energy = 0.0
         if in_energy > self.MIC_SILENCE * frames:
@@ -4007,7 +4031,9 @@ class AudioEngineManager:
                 # voice is left alone: it drops whatever was queued before a pause by itself.)
                 try:
                     self.dsp.process_block(self._silence[:frames], use_onnx=False)
+                    self._bad_run = 0
                 except Exception as exc:
+                    self._bad_run += 1
                     self.callback_errors += 1
                     if self.callback_errors == 1:
                         self.last_callback_error = f"{type(exc).__name__}: {exc}"
@@ -4048,6 +4074,7 @@ class AudioEngineManager:
             if self.callback_errors == 1:
                 self.last_callback_error = f"{type(exc).__name__}: {exc}"
             if not bypassed:
+                self._effects_failed()
                 # sounddevice aborts the stream on any exception that leaves the callback: the voice would be gone
                 # until a restart. Send silence for this block (never the raw mic), count it, and keep streaming.
                 outdata.fill(0.0)
@@ -4071,8 +4098,11 @@ class AudioEngineManager:
         if not math.isfinite(out_energy):
             # never pass NaN or inf on to the game or the headphones (a full-scale burst there, or a muted app)
             self._count_bad_block("the effects produced invalid samples (NaN or inf)")
+            self._effects_failed()
             processed = self._silence[:frames]
             out_energy = 0.0
+        else:
+            self._bad_run = 0
         out_rms = math.sqrt(out_energy / max(frames, 1) + 1e-12)
         self.latest_out_db = max(-80.0, 20.0 * math.log10(out_rms))
 
@@ -4188,6 +4218,7 @@ class AudioEngineManager:
             self.stalls = 0
             self.callback_errors = 0
             self.last_callback_error = ""
+            self._bad_run = 0
             self._mic_layout = -1
             self._mic_layout_votes = 0
             self._mute_gain = 0.0  # the first block fades in: a start in the middle of a word was a click for the team
