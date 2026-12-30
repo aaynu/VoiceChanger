@@ -53,6 +53,7 @@ class LiveView(PageBase):
         super().__init__("liveView", "Live", "Pick a voice, mute or bypass, and watch your levels.", parent)
 
         self._state = "stopped"
+        self._error = ""  # why it could not start
         self._busy = False
         self._button_key = None
         self._tag = ""
@@ -335,6 +336,7 @@ class LiveView(PageBase):
 
     def apply_engine_state(self, data: dict) -> None:
         self._state = data["state"]
+        self._error = data.get("error", "")
         self.bufferStat.set(
             f"{data['block_size']} samples", f"{data['block_ms']:.1f} ms at {data['sample_rate'] / 1000:g} kHz"
         )
@@ -383,11 +385,13 @@ class LiveView(PageBase):
     def _render_engine(self) -> None:
         state = self._state
         if state == "running":
-            self.statusPill.set_status(f"Live  ·  {self._tag}" if self._tag else "Live", "ok")
+            # (green says that the changed voice goes out: not while muted, and least of all in the bypass)
+            self.statusPill.set_status(f"Live  ·  {self._tag}" if self._tag else "Live",
+                                       "busy" if self._tag in ("Muted", "Bypass") else "ok")
         elif state == "starting":
             self.statusPill.set_status("Starting…", "busy")
         elif state == "error":
-            self.statusPill.set_status("Couldn't start", "error")
+            self.statusPill.set_status("Couldn't start", "error", self._error)
         elif state == "waiting":  # the device stopped: the engine starts again by itself once it is back
             self.statusPill.set_status("Waiting for your device…", "busy")
         else:

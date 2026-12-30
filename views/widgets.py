@@ -692,15 +692,16 @@ class StatusPill(QWidget):
         self._font = getFont(13, QFont.Weight.DemiBold)
         self._text = ""
         self._kind = "idle"
+        self._tip = ""  # what there is to say about it
         self.setFixedHeight(32)
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.set_status("Stopped", "idle")
         qconfig.themeChangedFinished.connect(self.update)
 
-    def set_status(self, text: str, kind: str) -> None:
-        if text == self._text and kind == self._kind:
+    def set_status(self, text: str, kind: str, tip: str = "") -> None:
+        if (text, kind, tip) == (self._text, self._kind, self._tip):
             return
-        self._text, self._kind = text, kind
+        self._text, self._kind, self._tip = text, kind, tip
         self.setAccessibleName(text)
         self.updateGeometry()
         self._fit()
@@ -715,7 +716,7 @@ class StatusPill(QWidget):
     def _fit(self) -> None:
         room = max(self.width() - self.MARGINS + 1, 0)
         self._shown = QFontMetrics(self._font).elidedText(self._text, Qt.TextElideMode.ElideMiddle, room)
-        self.setToolTip(plain_tip(self._text) if self._shown != self._text else "")
+        self.setToolTip(plain_tip(self._tip or self._text) if self._tip or self._shown != self._text else "")
 
     def resizeEvent(self, e) -> None:
         super().resizeEvent(e)

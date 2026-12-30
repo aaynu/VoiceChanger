@@ -508,6 +508,55 @@ def test_waiting_for_a_lost_device_is_shown(window):
     assert window.engineNavItem.text() == "Start engine" and window.engineNavItem.isEnabled()
 
 
+def test_the_tray_icon_tells_that_the_voice_is_off(window):
+    """A hotkey mutes the microphone or sends the player's own voice (the bypass), on purpose or by a slip of the hand: the
+    tray went on saying "live", and the pill on the Live page stayed green."""
+    from views.widgets import success_color, warning_color
+
+    def corner():  # of the tray icon, where the dot is
+        image = window.tray.icon().pixmap(32, 32).toImage()
+        return image.pixelColor(int(image.width() * 0.73), int(image.height() * 0.73)).name()
+
+    pill, plain = window.liveView.statusPill, corner()
+    window.bridge.toggle_engine()
+    assert pump(lambda: window.tray.toolTip().endswith("live") and pill._dot() == success_color())
+    for flag, said, tag in (("mic_muted", "microphone muted", "Muted"), ("bypass_effects", "your own voice", "Bypass")):
+        window.bridge.set_flag(flag, True)
+        assert pump(lambda: said in window.tray.toolTip() and pill._text.endswith(tag)), (window.tray.toolTip(), pill._text)
+        assert pill._dot() == warning_color() and corner() == "#ffaa00" != plain
+        window.bridge.set_flag(flag, False)
+        assert pump(lambda: window.tray.toolTip().endswith("live") and pill._dot() == success_color()) and corner() == plain
+    window.bridge.set_flag("mic_muted", True)
+    window.bridge.toggle_engine()
+    assert pump(lambda: window.tray.toolTip().endswith("stopped")) and corner() == plain  # nothing goes out anyway
+
+
+def test_start_waits_for_the_path_test_whatever_the_engine_says(window):
+    """The test stops the engine first; that message switched Start on again in the navigation, in the middle of the test."""
+    payload = dict(window.bridge._engine_payload(), state="stopped", running=False)
+    window.apply_path_test_state({"running": True})
+    window.apply_engine_state(payload)
+    assert not window.engineNavItem.isEnabled() and not window.trayEngineAction.isEnabled()
+    window.apply_engine_state(dict(payload, state="starting"))
+    window.apply_path_test_state({"running": False})  # (the engine that ran before starts again)
+    assert not window.engineNavItem.isEnabled() and not window.trayEngineAction.isEnabled()
+    window.apply_engine_state(dict(payload, state="running", running=True))
+    assert window.engineNavItem.isEnabled() and window.trayEngineAction.isEnabled()
+
+
+def test_a_failed_start_says_why_as_long_as_it_shows(window, fake_sd):
+    """The reason was in a message that goes after seconds; the pill said "Couldn't start" for good, the tray "stopped"."""
+    fake_sd.fail_open = "Invalid sample rate [PaErrorCode -9997]"
+    window.bridge.toggle_engine()
+    pill = window.liveView.statusPill
+    assert pump(lambda: pill._text == "Couldn't start")
+    assert window.bridge.engine.last_error and "sample rate" in pill.toolTip().lower(), pill.toolTip()
+    assert window.tray.toolTip().endswith("couldn't start")
+    fake_sd.fail_open = ""
+    window.bridge.toggle_engine()
+    assert pump(lambda: pill._text.startswith("Live")) and "sample rate" not in pill.toolTip().lower()
+
+
 def test_ai_note_is_current(window):
     text = window.settingsView.aiNote.text()
     assert "RVC v2" in text and "will not work" not in text

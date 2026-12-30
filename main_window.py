@@ -13,7 +13,7 @@ from collections import deque
 from pathlib import Path
 
 from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR, QRectF, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPalette, QPixmap
+from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication, QIcon, QPainter, QPalette, QPen, QPixmap
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon
 from PyQt6 import sip
 import qfluentwidgets
@@ -149,6 +149,9 @@ class MainWindow(FluentWindow):
         self._hubert_asked = False       # the question waits until the player is back at the window
         self._session_ending = False
         self._engine_live = False
+        self._engine_state = "stopped"
+        self._voice_off = ""             # why the team does not hear the changed voice, for the tray icon
+        self._tray_marked = False
         self._first_show = True
         self._theme_key = saved_theme
         self._mica_pref = settings.value("appearance/mica", True, type=bool)
@@ -356,6 +359,9 @@ class MainWindow(FluentWindow):
 
     def apply_flags(self, flags: dict) -> None:
         """Lite mode is a window-level matter too: no Mica, no fades, and memory handed back while hidden."""
+        self._voice_off = ("microphone muted" if flags.get("mic_muted") else
+                           "bypass, your own voice goes out" if flags.get("bypass_effects") else "")
+        self._render_engine_state()
         lite = bool(flags.get("lite_mode"))
         if lite == self._lite:
             return
@@ -373,22 +379,49 @@ class MainWindow(FluentWindow):
 
     def apply_engine_state(self, data: dict) -> None:
         running = data["state"] == "running"
+        self._engine_state = data["state"]
         self._engine_live = data["state"] in ("running", "starting")
         self._apply_animation_policy()
         self.engineNavItem.setText("Stop engine" if running else "Start engine")
         self.engineNavItem.setIcon(FluentIcon.PAUSE if running else FluentIcon.POWER_BUTTON)
-        self.engineNavItem.setEnabled(data["state"] != "starting")
         self.trayEngineAction.setText("Stop engine" if running else "Start engine")
         self.trayEngineAction.setIcon(FluentIcon.PAUSE if running else FluentIcon.POWER_BUTTON)
-        self.trayEngineAction.setEnabled(data["state"] != "starting" and not self._path_test_busy)
-        state = {"running": "live", "waiting": "waiting for your audio device"}.get(data["state"], "stopped")
-        self.tray.setToolTip(f"{APP_NAME}  ·  {state}")
+        self._render_engine_state()
 
     def apply_path_test_state(self, data: dict) -> None:
         self._path_test_busy = bool(data["running"])
         self.liveView.set_busy(bool(data["running"]))
-        self.engineNavItem.setEnabled(not data["running"])
-        self.trayEngineAction.setEnabled(not data["running"])
+        self._render_engine_state()
+
+    def _render_engine_state(self) -> None:
+        """Start and Stop in the navigation and the tray, and what the tray icon says and shows. It said "live" while the
+        microphone was muted or the bypass sent the player's own voice, both of which a hotkey does (or a slip of the
+        hand on one); an amber dot on the icon shows it without opening anything."""
+        state = self._engine_state
+        for item in (self.engineNavItem, self.trayEngineAction):
+            item.setEnabled(state != "starting" and not self._path_test_busy)
+        said = {"running": self._voice_off or "live", "waiting": "waiting for your audio device",
+                "starting": "starting", "error": "couldn't start"}.get(state, "stopped")
+        self.tray.setToolTip(f"{APP_NAME}  ·  {said}")
+        marked = state == "running" and bool(self._voice_off)
+        if marked != self._tray_marked:
+            self._tray_marked = marked
+            self.tray.setIcon(self._marked_icon() if marked else self.windowIcon())
+
+    def _marked_icon(self) -> QIcon:
+        icon = QIcon()
+        for size in (16, 20, 24, 32, 48):
+            pixmap = self.windowIcon().pixmap(size, size)
+            ratio = pixmap.devicePixelRatio()
+            side = pixmap.width() / ratio
+            painter = QPainter(pixmap)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor(0, 0, 0, 160), side / 16))
+            painter.setBrush(QColor(255, 170, 0))
+            painter.drawEllipse(QRectF(side * 0.5, side * 0.5, side * 0.46, side * 0.46))
+            painter.end()
+            icon.addPixmap(pixmap)
+        return icon
 
     def on_path_test_finished(self, data: dict) -> None:
         if data["passed"] and data.get("voicemeeter"):
