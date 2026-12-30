@@ -2033,3 +2033,54 @@ def test_a_narrow_band_never_opens_the_gate_to_everything():
     for params in eng.TACTICAL_PRESETS.values():
         kept = 20 * np.log10(eng.speech_left_by(params.hpf_cutoff_hz, params.lpf_cutoff_hz))
         assert (-5.0 < kept < -3.0) if params.hpf_cutoff_hz == 420.0 else (-0.7 < kept <= 0.0), params.name
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_a_quiet_voice_turned_up_sounds_like_a_loud_one(seed):
+    """The boost comes after the gate, which hears the microphone as it is, and before everything that goes by the level
+    (Radio's overdrive, the consonants): a voice 6 to 18 dB quieter and turned up by as much gives the same sound."""
+    rng = np.random.default_rng(seed)
+    preset, down = list(eng.TACTICAL_PRESETS)[seed % 8], float(rng.uniform(6.0, 18.0))
+    n = 48000 * 2 // 256 * 256
+    t = np.arange(n) / 48000
+    phase = 2 * np.pi * np.cumsum(rng.uniform(90, 220) * 2 ** (0.1 * np.sin(2 * np.pi * 0.7 * t))) / 48000
+    voice = sum(np.sin(k * phase) / k for k in range(1, 12)) + 0.3 * rng.standard_normal(n)
+    voice = (0.12 * voice * np.clip(1.4 * np.sin(np.pi * 2.3 * t) ** 2 - 0.3, 0.0, 1.0)).astype(np.float32)
+
+    def run(sound, params, boost):
+        chain = eng.RealTimeDSPChain(48000)
+        chain.update_parameters(params)
+        chain.boost = boost
+        return np.concatenate([chain.process_block(sound[i : i + 256].copy()).copy() for i in range(0, n, 256)])
+
+    loud, quiet = eng.preset_parameters(preset), eng.preset_parameters(preset)
+    quiet.gate_threshold_db -= down
+    factor = 10 ** (down / 20)
+    level = lambda out: 20 * np.log10(np.sqrt(np.mean(out**2)))
+    normal, turned_up = run(voice, loud, 1.0), run(voice / np.float32(factor), quiet, factor)
+    assert level(normal) > -40.0 and level(turned_up) == pytest.approx(level(normal), abs=0.3), (preset, down)
+    # The pitch shifter may cut the same wave one period earlier or later for a difference in the 7th digit. Without it
+    # the two are the same, sample by sample
+    loud.pitch_semitones = quiet.pitch_semitones = 0.0
+    normal, turned_up = run(voice, loud, 1.0), run(voice / np.float32(factor), quiet, factor)
+    assert np.abs(turned_up - normal).max() < 2e-3, (preset, down)
+    if preset == "Tactical Comms (Radio)":  # (without the boost its overdrive has nothing to bite on)
+        assert np.abs(run(voice / np.float32(factor), quiet, 1.0) * factor - normal).max() > 0.02
+
+
+def test_turning_the_voice_up_or_down_does_not_click():
+    params = eng.preset_parameters("Female Natural (Clear)")
+    params.pitch_semitones = params.formant_semitones = 0.0
+    chain = eng.RealTimeDSPChain(48000)
+    chain.update_parameters(params)
+    tone = (0.05 * np.sin(2 * np.pi * 300 * np.arange(256 * 200) / 48000)).astype(np.float32)
+    boosts = {60: 4.0, 100: 8.0, 101: 1.0, 130: 5.0}
+    out = []
+    for k in range(200):
+        chain.boost = boosts.get(k, chain.boost)
+        out.append(chain.process_block(tone[k * 256 : (k + 1) * 256].copy()).copy())
+    out = np.concatenate(out)
+    steepest = 2 * np.pi * 300 / 48000 * 0.891  # of this tone at the limiter's ceiling
+    assert np.abs(np.diff(out[256 * 20 :])).max() < 1.6 * steepest
+    level = [np.abs(out[256 * k : 256 * (k + 4)]).max() for k in (50, 90, 120, 190)]
+    assert level[1] == pytest.approx(4 * level[0], rel=0.05) and level[2] == pytest.approx(level[0], rel=0.05)

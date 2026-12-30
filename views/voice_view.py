@@ -59,7 +59,7 @@ ROW_TICK_MS = 4         # ... so no single stretch of Python painting is long en
 
 
 FIT_TIP = ("Talk for a few seconds: the pitch is set to where this voice sounds natural, from your own, "
-           "and the noise gate between your words and your room")
+           "the noise gate between your words and your room, and a quiet microphone is turned up")
 
 
 class VoiceView(PageBase):
@@ -98,7 +98,7 @@ class VoiceView(PageBase):
         menu.addAction(Action(FluentIcon.SHARE, "Export current settings…", triggered=self._export_current))
         self.presetsButton.setMenu(menu)
         self.resetButton = PushButton(FluentIcon.SYNC, "Reset to preset")
-        self.resetButton.setToolTip("Every slider back to the preset's own, the noise gate and the fitted pitch too")
+        self.resetButton.setToolTip("Every slider back to the preset's own, and all that Fit to my voice set")
         self.resetButton.clicked.connect(self.resetRequested)
         self.fitButton = PushButton(FluentIcon.MICROPHONE, "Fit to my voice")
         self.fitButton.setToolTip(FIT_TIP)

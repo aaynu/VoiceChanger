@@ -3101,6 +3101,8 @@ class RealTimeDSPChain:
         self._gate_open = False
         self._gate_hold_s = 0.0  # time left before an open gate may close
         self.level_at_gate = 0.0  # what it was judged by: the last block's rms, after the band filter
+        self.boost = 1.0  # a quiet microphone's voice is turned up by this right after the gate, which hears it as it is
+        self._gate_gain = 0.0  # gate and boost at the end of the last block
         self._gate_attack_len = max(1, int(0.001 * sample_rate))  # samples the gain takes to rise when it opens
         self.slow_rms: float = 0.01
         self._applied_out_gain: float = 1.0    # output gain the last block ended on
@@ -3466,21 +3468,24 @@ class RealTimeDSPChain:
             alpha = 1.0 - 0.35 ** blocks_elapsed
         else:
             alpha = 1.0 - 0.92 ** blocks_elapsed
-        prev_gate = self.gate_env
+        prev_gate, boost = self.gate_env, self.boost
         self.gate_env = alpha * target_gate + (1.0 - alpha) * prev_gate
-        if abs(self.gate_env - prev_gate) < 1e-6:
-            np.multiply(x, self.gate_env, out=x)
+        prev_gain, gain = self._gate_gain, self.gate_env * boost
+        self._gate_gain = gain
+        block_rms *= boost  # (what follows compares it with the turned-up voice)
+        if abs(gain - prev_gain) < 1e-6:
+            np.multiply(x, gain, out=x)
         else:
             # Ramp from the last block's gain to the new one instead of stepping at the block edge (a step, up to 0.65
             # when the gate opens, is an audible click on every word onset and tail). Opening, the ramp takes 1 ms and
             # the block carries on at the new gain: ramped across the whole block, the first 5 ms of every word after
             # a pause went out at a third of its level on average, and a word-initial "p", "t" or "k" burst lives there.
             # Closing, it ramps across the block.
-            m = min(n, self._gate_attack_len) if self.gate_env > prev_gate else n
+            m = min(n, self._gate_attack_len) if self.gate_env > prev_gate + 1e-6 else n
             ramp = scratch_a[:m]
-            np.multiply(self._ramp_steps[:m], (self.gate_env - prev_gate) / m, out=ramp)
-            np.add(ramp, prev_gate, out=ramp)
-            scratch_a[m:].fill(self.gate_env)
+            np.multiply(self._ramp_steps[:m], (gain - prev_gain) / m, out=ramp)
+            np.add(ramp, prev_gain, out=ramp)
+            scratch_a[m:].fill(gain)
             np.multiply(x, scratch_a, out=x)
         np.add(x, self._hush[:n], out=x)  # (again: a shut gate leaves nothing of the one above)
 
@@ -3766,6 +3771,7 @@ class AudioEngineManager:
         self.last_error = ""
         self.failed_device = ""  # the device last_error is about, when only one of them did not open
         self.dsp = RealTimeDSPChain(config.sample_rate)
+        self._boost = 1.0  # see set_boost
         self.apply_quick_ai()
         self.monitor_ring = WaitFreeSpscRingBuffer(max_lag_samples=self.MONITOR_MAX_LAG)
         self._stream_block_size: int = int(config.block_size)  # the block size the running streams were opened with
@@ -3887,9 +3893,14 @@ class AudioEngineManager:
         over. A single attribute store hands them to the callback, whose first good block fades in."""
         old, new = self.dsp, RealTimeDSPChain(self._stream_rate)
         new.update_parameters(self.config.current_params)
+        new.boost = self._boost
         new.onnx_streamer, new._next_streamer = old.onnx_streamer, old._next_streamer
         self._bad_run = 0
         self.dsp = new
+
+    def set_boost(self, db: float) -> None:
+        """Turns the voice up by this, for a microphone that is too quiet: now, and at every start."""
+        self._boost = self.dsp.boost = 10.0 ** (db / 20.0)
 
     MIC_SILENCE = 3e-10  # mean square, -95 dBFS: below the noise of any open microphone, above a muted one's last bit
 
@@ -4255,6 +4266,7 @@ class AudioEngineManager:
         try:
             self.dsp = RealTimeDSPChain(self.config.sample_rate)
             self.dsp.update_parameters(self.config.current_params)
+            self.dsp.boost = self._boost
             self.apply_quick_ai()
             # The AI model (and HuBERT, ~360 MB) is only loaded when the AI voice is on; switching it on later loads it
             # then (EngineBridge.set_flag). Loading it on every start costs seconds and memory for a voice not in use.
@@ -5128,25 +5140,37 @@ def fitted_pitch(params: VoiceParameters, voice_hz: float) -> Optional[float]:
     return round(min(max(12.0 * math.log2(float(target) / voice_hz), least), most), 1)
 
 
-def fitted_gate(params: VoiceParameters, heard: Sequence[Tuple[float, float, float]]) -> Tuple[float, bool]:
-    """The noise gate threshold (dBFS) that lets this player's words through and keeps their room out, and whether it can
-    do both. ``heard``: looks at a few seconds of talking, pauses included: the level, the level at the gate, and the pitch
-    (0 where there was no voice). Speech goes through whole up to 16 to 18 dB under the level of its vowels (at 12 dB, 1 to
-    3% of it is cut), and the room's noise no longer opens the gate from 6 dB over its own level. The noise is what the
-    quietest looks heard, by the louder ones of their blocks (mains hum swings by 20 dB from one to the next) but not by the
-    loudest (a word may start right there). A threshold with room on both sides stays; otherwise it goes to the middle."""
+def room_and_voice(params: VoiceParameters, heard: Sequence[Tuple[float, float, float]]) -> Tuple[float, float]:
+    """How loud the player's room and their vowels are (dBFS). ``heard``: looks at a few seconds of talking, pauses
+    included: the level, the level at the noise gate, and the pitch (0 where there was no voice). The room is what the
+    quietest looks heard, by the louder ones of their blocks (mains hum swings by 20 dB from one to the next) but not by
+    the loudest (a word may start right there)."""
     db = lambda level: 20.0 * math.log10(max(float(level), 1e-6))
     looks = sorted(heard)
     levels = [at_gate for _level, at_gate, _hz in looks]
-    noise = max(db(np.percentile(levels[: max(3, len(looks) * 15 // 100)], 85)) - 3.0, db(np.percentile(levels, 10)))
+    room = max(db(np.percentile(levels[: max(3, len(looks) * 15 // 100)], 85)) - 3.0, db(np.percentile(levels, 10)))
     said = np.array([at_gate for _level, at_gate, hz in looks if hz])
     voice = db(np.median(said[said >= 0.25 * np.percentile(said, 95)]))
     left = db(speech_left_by(params.hpf_cutoff_hz, params.lpf_cutoff_hz))
-    if noise + 6.0 <= params.gate_threshold_db + left <= voice - 16.0:
-        return params.gate_threshold_db, True
+    return room - left, voice - left
+
+
+def fitted_gate(threshold: float, room: float, voice: float) -> Tuple[float, bool]:
+    """The noise gate threshold (dBFS) that lets this player's words through and keeps their room out, and whether it can
+    do both. Speech goes through whole up to 16 to 18 dB under the level of its vowels (at 12 dB, 1 to 3% of it is cut),
+    and the room's noise no longer opens the gate from 6 dB over its own level. A threshold with room on both sides stays
+    as it is; otherwise it goes to the middle."""
+    if room + 6.0 <= threshold <= voice - 16.0:
+        return threshold, True
     lo, hi = PARAM_RANGES["gate_threshold_db"]
-    gate = float(min(max(round(0.5 * ((noise + 8.0) + (voice - 18.0)) - left), lo), hi))
-    return gate, gate + left >= noise + 5.0
+    gate = float(min(max(round(0.5 * ((room + 8.0) + (voice - 18.0))), lo), hi))
+    return gate, gate >= room + 5.0
+
+
+def fitted_boost(voice: float) -> float:
+    """By how much (dB) to turn a voice up whose microphone is too quiet: Radio's overdrive had nothing to bite on, and the
+    team heard a player at -45 dBFS a quarter as loud as the others. Up to the usual -26 dBFS, by 18 dB at most."""
+    return 0.0 if voice > -32.0 else round(min(-26.0 - voice, 18.0), 1)
 
 
 def prewarm_filter_designs(sample_rate: int = 48000, extra: Iterable[VoiceParameters] = ()) -> None:

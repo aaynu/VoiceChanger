@@ -125,6 +125,8 @@ VOICE_PARAMS_KEY = "voice/params"
 VOICE_GATE_KEY = "voice/noise_gate"
 # The pitch the player talks at (Hz), measured by Fit to my voice: every built-in voice that aims at a pitch is fitted to it
 VOICE_PITCH_KEY = "voice/own_pitch_hz"
+# How much the voice is turned up, and the microphone that is so quiet: [name, dB]
+VOICE_BOOST_KEY = "voice/own_boost"
 
 # Whether the player left the audio engine running: the next launch starts it again (see _resume_engine). Only Start
 # and Stop change it; quitting, signing out and a device that stops responding leave it as it was.
@@ -306,6 +308,7 @@ class EngineBridge(QObject):
         self._auto_monitor = ""  # the headphones Hear Myself uses because Windows does, not because they were picked
         self._own_gate: Optional[float] = None  # the noise gate set by hand, for every built-in preset (dBFS)
         self._own_pitch: Optional[float] = None  # what the player talks at (Hz), see fit_voice
+        self._own_boost: Tuple[str, float] = ("", 0.0)  # the quiet microphone, and how much its voice is turned up (dB)
         self._fit_timer: Optional[QTimer] = None
         self._fit_heard: List[Tuple[float, float, float]] = []  # (level, level at the gate, pitch or 0) of each look
         self._fit_until, self._fit_floor, self._fit_skip = 0.0, 1.0, 0
@@ -582,6 +585,11 @@ class EngineBridge(QObject):
         pitch = _remembered_value(settings.value(VOICE_PITCH_KEY), float)
         if pitch is not None and 60.0 <= pitch <= 450.0:
             self._own_pitch = pitch
+        try:
+            mic, boost = json.loads(_remembered_value(settings.value(VOICE_BOOST_KEY), str) or "")
+            self._own_boost = (str(mic), min(18.0, max(0.0, float(boost))))  # (a NaN gives 0)
+        except (ValueError, TypeError):
+            pass
         gate = _remembered_value(settings.value(VOICE_GATE_KEY), float)
         if gate is not None and math.isfinite(gate):
             lo, hi = eng.PARAM_RANGES["gate_threshold_db"]
@@ -610,6 +618,10 @@ class EngineBridge(QObject):
             self._settings.remove(VOICE_PITCH_KEY)
         else:
             self._settings.setValue(VOICE_PITCH_KEY, self._own_pitch)
+        if self._own_boost[1]:
+            self._settings.setValue(VOICE_BOOST_KEY, json.dumps(self._own_boost))
+        else:
+            self._settings.remove(VOICE_BOOST_KEY)
 
     def _adopt_gate(self) -> None:
         """The voice came with its sliders (a profile): a gate that is not the built-in preset's own was set by hand."""
@@ -926,7 +938,7 @@ class EngineBridge(QObject):
                 if in_idx is not None and out_idx is not None:
                     self._sync_device_names()
                     self._finish_ai_load()
-                    ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
+                    ok = self._start_streams()
                     # the restart opens the streams with the buffer size picked since the last start: show that one
                     # (the Live page kept the old size and delay), and check Hear Myself like Start does (moving the
                     # cable onto the headphones closes the headphone stream)
@@ -937,6 +949,16 @@ class EngineBridge(QObject):
                     if ok:
                         self._check_monitor()
                         self._check_ai_model()
+
+    def _start_streams(self) -> bool:
+        """Starts the engine on the selected devices, or again on others; the voice is turned up for the microphone that
+        was found too quiet, and for no other."""
+        self.engine.set_boost(self._boost())
+        return self.engine.start_engine(self._selected["input"], self._selected["output"], self._selected["monitor"])
+
+    def _boost(self) -> float:
+        mic, boost = self._own_boost
+        return boost if mic == self._label_for("input") else 0.0
 
     def _warn_of_a_loop(self) -> None:
         """CABLE Output, the end of the cable the game listens to, picked as the microphone (its name invites it): V-COMMS
@@ -963,7 +985,7 @@ class EngineBridge(QObject):
             self._selected[role] = before
             self._sync_device_names()
             self._remember(f"{role}_device_name")
-            ok = self.engine.start_engine(self._selected["input"], self._selected["output"], self._selected["monitor"])
+            ok = self._start_streams()
             self.devices_changed.emit(self._devices_payload())
         kept = f" V-COMMS goes on with {_short_device_name(self._label_for(role))}." if ok else ""
         self._notify("error", "Couldn't switch audio device", f"{error}{kept}")
@@ -1051,7 +1073,7 @@ class EngineBridge(QObject):
         self._stand_ins = {role: (self._gone(role), self._label_for(role)) for role in ("input", "output") if self._gone(role)}
         self.engine_state_changed.emit({**self._engine_payload(), "state": "starting", "text": "Starting…"})
         self._finish_ai_load()
-        ok = self.engine.start_engine(in_idx, out_idx, self._selected["monitor"])
+        ok = self._start_streams()
         self._running_block_size = self.config.block_size  # the buffer size only changes at the next start
         self.engine_state_changed.emit(self._engine_payload())
         self._remember_engine(ok)
@@ -1252,7 +1274,7 @@ class EngineBridge(QObject):
         self._notify("warning", "Your microphone is very quiet",
                      "If you have been talking, your team heard little of it: the noise gate takes your voice for background "
                      f"noise. Raise the volume of {_short_device_name(mic)} in Windows' Sound settings, or press Fit to my "
-                     "voice on the Voice page, which lowers the noise gate.")
+                     "voice on the Voice page, which lowers the noise gate and turns your voice up.")
 
     def _judge_room(self) -> None:
         """A fan, the PC or mains hum louder than the noise gate goes out all the time, through the pitch shifter, and
@@ -1327,7 +1349,7 @@ class EngineBridge(QObject):
         self._remember_engine(False)  # as at launch: a start that takes the process down is not tried at every launch
         self._settings.sync()
         self._finish_ai_load()
-        ok = engine.start_engine(self._selected["input"], self._selected["output"], self._selected["monitor"])
+        ok = self._start_streams()
         self._remember_engine(True)  # running, or still meant to: the next launch starts it (or waits) again
         self._running_block_size = cfg.block_size
         if ok:
@@ -1517,13 +1539,19 @@ class EngineBridge(QObject):
             return
         if self.config.active_preset in eng.TACTICAL_PRESETS:  # (a saved preset has its own gate: nothing to do with it)
             self._own_gate = self._own_pitch = None
+        self._turn_up(0.0)
         self.apply_preset(self.config.active_preset)
+
+    def _turn_up(self, db: float) -> None:
+        self._own_boost = (self._label_for("input"), db) if db else ("", 0.0)
+        self.engine.set_boost(db)
 
     @pyqtSlot()
     def fit_voice(self) -> None:
         """Fit to my voice: listens to the player talk for a few seconds, shifts them to where the voice they picked sounds
-        natural (see eng.fitted_pitch) and sets the noise gate between their words and their room (see eng.fitted_gate),
-        now and whenever they pick one of the built-in voices. Pressed again while it listens, it stops."""
+        natural (see eng.fitted_pitch), sets the noise gate between their words and their room (see eng.fitted_gate), now
+        and whenever they pick one of the built-in voices, and turns them up if their microphone is too quiet (see
+        eng.fitted_boost). Pressed again while it listens, it stops."""
         if self._fit_timer.isActive():
             self._end_fit()
         elif not self.engine.is_running:
@@ -1574,8 +1602,10 @@ class EngineBridge(QObject):
         voiced = sorted(hz for _level, _at_gate, hz in self._fit_heard if hz)
         hz = voiced[len(voiced) // 2]
         pitch = None if cfg.enable_onnx else eng.fitted_pitch(cfg.current_params, hz)  # (the AI voice has its own pitch)
-        gate, clear = eng.fitted_gate(cfg.current_params, self._fit_heard)
+        room, voice = eng.room_and_voice(cfg.current_params, self._fit_heard)
         before, told = cfg.current_params.gate_threshold_db, []
+        gate, clear = eng.fitted_gate(before, room, voice)
+        boost, boosted = eng.fitted_boost(voice), self._boost()
         if pitch is not None:
             self._own_pitch = hz
             self.set_param("pitch_semitones", pitch)
@@ -1587,18 +1617,23 @@ class EngineBridge(QObject):
                         ("over the noise of your room." if gate > before else "so that all of your words get through."))
         else:
             told.append(f"The noise gate ({gate:.0f} dB) fits your voice and your room as it is.")
+        turned = abs(boost - boosted) > 1.0
+        if turned:
+            self._turn_up(boost)
+            told.append(f"Your microphone is quiet, so your voice is turned up by {boost:.0f} dB." if boost else
+                        "Your microphone is loud enough now: your voice is no longer turned up.")
         if not clear:
             told.append("There is a lot of noise in your room, and some of it still gets through: move the microphone closer "
                         "to your mouth.")
-        if pitch is not None or gate != before:
+        if pitch is not None or gate != before or turned:
             self._flush_params()
             self._remember_voice()
             self.params_changed.emit(self._params_payload())
             told.append("The other built-in voices follow when you pick them. Reset to preset undoes it.")
         if not clear:
             self._room_not_told()
-        applog.get_logger().info("Fit to my voice: pitch %s, noise gate %.0f dB (was %.0f)%s", pitch, gate, before,
-                                 "" if clear else ", noisy")
+        applog.get_logger().info("Fit to my voice: pitch %s, noise gate %.0f dB (was %.0f), turned up by %.1f dB; the voice "
+                                 "is at %.0f dBFS, the room at %.0f", pitch, gate, before, self._boost(), voice, room)
         self._notify("success" if clear else "warning", "Fitted to your voice", " ".join(told))
 
     @pyqtSlot(str, float)
@@ -1967,6 +2002,7 @@ class EngineBridge(QObject):
                 setattr(cfg, f.name, getattr(defaults, f.name))
         cfg.current_params = eng.preset_parameters(cfg.active_preset)
         self._own_gate = self._own_pitch = None
+        self._turn_up(0.0)
         self.engine.dsp.update_parameters(cfg.current_params)
         self.engine.let_the_ai_voice_fade()  # (its switch is off by now; its model gone at once cut it off mid-word)
         self.engine.dsp.onnx_streamer.unload()

@@ -668,6 +668,65 @@ def test_the_noise_gate_is_fitted_to_the_players_voice_and_room(isolated_home, f
         b.close()
 
 
+@pytest.mark.parametrize("seed", range(20))
+def test_a_quiet_microphone_is_turned_up(isolated_home, fake_sd, qapp, fit_by_hand, seed):
+    """At -45 dBFS a player went out a quarter as loud as the others, however they set the voice, and Radio lost its
+    overdrive. Turned up by Fit to my voice, for that microphone only."""
+    rng = np.random.default_rng(seed)
+    quiet = seed % 4 != 3
+    level = float(rng.uniform(-50.0, -36.0) if quiet else rng.uniform(-27.0, -20.0))
+    preset = list(eng.TACTICAL_PRESETS)[seed % 8]
+    sound = talking(10.0, level, rng)
+    b = Bridge()
+    b.sd = fake_sd
+
+    def goes_out():
+        stream = [s for s in fake_sd.streams if s.kind == "duplex"][-1]
+        channels = stream.kwargs["channels"][0]
+        out = [stream.run_block(np.repeat(sound[i : i + 256, None], channels, axis=1))[:, 0] for i in range(0, 48000 * 3, 256)]
+        out = np.concatenate(out)
+        return 20 * np.log10(np.sqrt(np.mean(out[np.abs(out) > 0.05 * np.abs(out).max()] ** 2)))
+
+    try:
+        b.wait("ready")
+        b.call("apply_preset", preset)
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        before = goes_out()
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        fit_by_hand(b, sound)
+        told = b.wait("notify", where=lambda n: n["title"] == "Fitted to your voice")["text"]
+        engine, boost = b.obj.engine, 20 * np.log10(b.obj.engine.dsp.boost)
+        assert ("Your microphone is quiet, so your voice is turned up by" in told) == quiet
+        if not quiet:
+            assert boost == 0.0 and abs(goes_out() - before) < 3.0
+            return
+        assert 3.0 < boost < 18.01 and level + boost > -36.0 and level + boost < -20.0
+        assert -36.0 < goes_out() < -14.0, (preset, level, boost)
+        engine.renew_effects()  # (as after a failure)
+        assert 20 * np.log10(engine.dsp.boost) == pytest.approx(boost)
+        b.call("select_device", "input", 5)  # the headset's microphone is not known to be quiet
+        assert pump(lambda: b.obj._selected["input"] == 5 and engine.dsp.boost == 1.0)
+        b.call("select_device", "input", 0)
+        assert pump(lambda: engine.dsp.boost > 1.4)
+    finally:
+        b.close()
+    b = Bridge()  # the next launch, which starts the engine by itself
+    try:
+        b.wait("ready")
+        assert pump(lambda: b.obj.engine.is_running)
+        assert 20 * np.log10(b.obj.engine.dsp.boost) == pytest.approx(boost)
+        b.call("reset_to_preset")
+        assert pump(lambda: b.obj.engine.dsp.boost == 1.0)
+        b.call("toggle_engine")
+        b.call("toggle_engine")
+        assert pump(lambda: len([v for v in b.got["engine_state_changed"] if v["state"] == "running"]) >= 2)
+        assert b.obj.engine.dsp.boost == 1.0
+    finally:
+        b.close()
+
+
 def test_a_fit_in_too_much_noise_says_so(isolated_home, fake_sd, qapp, fit_by_hand):
     rng = np.random.default_rng(5)
     b = Bridge()
