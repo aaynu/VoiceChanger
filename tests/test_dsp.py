@@ -1757,6 +1757,28 @@ def test_a_splice_moved_for_a_burst_still_lands_in_phase(semitones):
     assert all(quiet or shifter.SPLICE_MIN + 1 < d < shifter.SPLICE_MAX - 1 for d, quiet in landed), max(landed)
 
 
+@pytest.mark.parametrize("block", [64, 128, 256, 512])
+@pytest.mark.parametrize("semitones, at_most_ms", [(1.0, 12.0), (3.0, 12.0), (5.5, 13.0), (8.0, 14.5)])
+def test_a_high_voice_is_no_later_than_it_has_to_be(semitones, at_most_ms, block):
+    """The head always turned back with 330 samples in hand, whatever the pitch and the buffer: the voice was 14 to 17 ms
+    late, 2.5 to 5 ms more than needed. What the splice search compares with must still have been recorded."""
+    shifter = eng.CubicPeriodLockedPitchShifter(SR)
+    find, recorded, delays = shifter._find_period_locked_delay, [], []
+
+    def spy(w, search_dir):
+        recorded.append(shifter._written - (w - shifter.delay_a))  # how much there is from where head A reads on
+        return find(w, search_dir)
+
+    shifter._find_period_locked_delay = spy
+    for freq in (90.0, 120.0, 160.0, 220.0):
+        y = spoken(freq, 1.5, seed=int(freq))
+        for i in range(0, len(y) - block + 1, block):
+            shifter.process_into(y[i : i + block], semitones)
+            if i > SR // 2:
+                delays.append(shifter.delay_a / 48.0)
+    assert np.mean(delays) < at_most_ms - (block < 256) and min(recorded) >= shifter.REF_LEN and len(recorded) > 8
+
+
 def chain_output(x, name, block=256):
     """What a preset makes of ``x`` with everything but the shift, the formants and the consonants off."""
     p = eng.VoiceParameters(**{**asdict(eng.TACTICAL_PRESETS[name]), "reverb_mix": 0.0, "drive_db": 0.0, "ring_mod_mix": 0.0,
@@ -1907,7 +1929,7 @@ def test_the_shifter_gives_both_voices_when_the_pitch_changes(pitches, n):
             s.process_into(x[i : i + n].copy(), before)
         assert (ps.change() is None) == (i > 0 or not before)
     new, old = x[at : at + n].copy(), x[at : at + n].copy()
-    stayed.upper_bound, stayed.lower_bound = 1e9, -1e9  # (the voice being left starts no splice)
+    stayed.upper_bound, stayed._lower_extra = 1e9, -1e9  # (the voice being left starts no splice)
     stayed._burst_needs_delay = lambda *a: False
     ps.process_into(new, after)
     stayed.process_into(old, before)

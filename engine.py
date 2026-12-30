@@ -699,15 +699,18 @@ class CubicPeriodLockedPitchShifter:
     MIN_JUMP = 260    # ~185 Hz fundamental period @ 48 kHz
     MAX_JUMP = 1028   # ~46 Hz fundamental period @ 48 kHz
     SPAN = (MAX_JUMP - MIN_JUMP) + REF_LEN  # 1024 samples
-    DELAY_FLOOR = 64.0    # head delay limits (a backstop: see _safe_delay)
+    DELAY_FLOOR = 8.0     # head delay limits (a backstop: see _safe_delay)
     DELAY_CEIL = 4096.0
     # Where the heads run. Pitch down, the delay grows to about UPPER_BOUND, then a splice jumps it back by a few pitch
     # periods; pitch up, it shrinks to about LOWER_BOUND and jumps forward. The shifted voice is as late as the delay:
     # with 1700 / 500 it ran 28 ms behind at -4.2 semitones (the delay never came below ~670) and 19-20 ms at +5.5 / +8.
-    # 1300 / 330 take ~8.5 and ~3.4 ms off that with the same splices (same jumps, same rate, the same in-phase match on
+    # 1300 / 330 took ~8.5 and ~3.4 ms off that with the same splices (same jumps, same rate, the same in-phase match on
     # speech), now that a splice can only pick a jump that lands inside [SPLICE_MIN, SPLICE_MAX].
     UPPER_BOUND = 1300.0
-    LOWER_BOUND = 330.0
+    # Pitch up, the bound is as low as the head allows. It moves on by |rate| * n between two looks at it and must still be
+    # behind the voice when the crossfade ends, and the REF_LEN samples it is about to read, which the search compares
+    # with, must have been recorded. A fixed 330 left 1.5 to 4 ms unused with every preset.
+    LOWER_JITTER = 100.0  # and up to this much more, never the same: splices at a steady rate would be heard as a buzz
     SPLICE_MIN = 160.0
     SPLICE_MAX = 2200.0
     # An attack (the burst of a p, t or k): a stretch of ATTACK_CELL samples whose second difference has ATTACK_RATIO
@@ -727,7 +730,8 @@ class CubicPeriodLockedPitchShifter:
         self.delay_b: float = 1024.0
         self.xfade_pos: int = self.XFADE_LEN
         self.upper_bound: float = self.UPPER_BOUND + 20.0
-        self.lower_bound: float = self.LOWER_BOUND - 20.0
+        self.lower_bound: float = 330.0            # set for every piece (see LOWER_JITTER)
+        self._lower_extra: float = 0.5 * self.LOWER_JITTER
         self._jitter_state: int = 0x5DEECE66D
         self._written: int = 0             # samples recorded in all, the clock the attacks are noted by
         self._attacks: List[int] = [-self.CAPACITY] * 8  # where the last ones started (a ring)
@@ -1053,6 +1057,8 @@ class CubicPeriodLockedPitchShifter:
             # as a crackle) on most splices of the higher presets.
             ahead = self.delay_a + rate * float(n + self.XFADE_LEN)
             head = float(self._written - n) - self.delay_a  # the position head A reads next
+            self.lower_bound = self._lower_extra + max(
+                self.DELAY_FLOOR + 8.0 - rate * n, self.REF_LEN - n + rate * self.XFADE_LEN)
             if rate > 0.0 and ahead > self.upper_bound and not (
                 # The jump would go over the burst of a consonant, which then was not heard at all (one in seven at -4
                 # semitones, one in five at -7: "back" became "ba"): put it off until head A has played the burst
@@ -1065,7 +1071,7 @@ class CubicPeriodLockedPitchShifter:
             elif rate < 0.0 and (ahead < self.lower_bound or self._burst_needs_delay(head, rate, ahead)):
                 self.delay_b = self._find_period_locked_delay(w, search_dir=1)
                 self.xfade_pos = 0
-                self.lower_bound = self.LOWER_BOUND + 0.5 * self._next_bound_jitter()
+                self._lower_extra = self.LOWER_JITTER * (0.5 + self._next_bound_jitter() / 280.0)
 
         va = self._va[:n]
         next_da = self._interp_cubic_head(w, n, self.delay_a, rate, self._da[:n], self._ra[:n], va)
