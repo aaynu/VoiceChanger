@@ -1992,12 +1992,21 @@ class EngineBridge(QObject):
         if self.engine.is_running:
             self._notify("warning", "Stop the audio engine first", "Stop the audio engine before running the test.")
             return
+        if eng.sound_system_error or any(self._gone(role) for role in DEVICE_ROLES):
+            self._scan_devices(refresh=True)  # as for Start: it may have been plugged in since
+            self.devices_changed.emit(self._devices_payload())
         in_idx, out_idx = self._selected["input"], self._selected["output"]
         if in_idx is None or out_idx is None:
             what = "microphone" if in_idx is None else "output device"
             self._notify("error", f"No {what} found", eng.sound_system_error or
                          f"Windows lists no {what}. Connect one, press Rescan devices, then run the test again.")
             return
+
+        for role, what in (("input", "microphone"), ("output", "output device")):
+            if self._gone(role):  # (a pass on the webcam's microphone says nothing about the headset's)
+                self._notify("warning", f"Your {what} isn't connected",
+                             f"The test uses {_short_device_name(self._label_for(role))} instead of "
+                             f"{_short_device_name(self._gone(role))}.")
 
         cfg = self.config
         params = eng.VoiceParameters(**asdict(cfg.current_params))
@@ -2027,7 +2036,12 @@ class EngineBridge(QObject):
         self.path_test_state.emit({"running": False})
         # With another output than VB-CABLE nothing is checked on the game's side, and all the rest can pass
         cable = any(step["stage"] == "Cable" and step["status"] == "pass" for step in steps)
-        self.path_test_finished.emit({"passed": result["passed"], "cable_checked": cable, "steps": steps})
+        heard_on = next((m.group(1) for m in (re.search(r"reached '([^']+)'", step["text"]) for step in steps) if m), "")
+        self.path_test_finished.emit({
+            "passed": result["passed"], "cable_checked": cable, "steps": steps,
+            "heard_on": heard_on,  # what the game has to listen to: "CABLE Output", "CABLE-A Output"...
+            "voicemeeter": any(step["status"] == "skip" and "VoiceMeeter" in step["text"] for step in steps),
+        })
 
     # ======================================================================================================
     # profiles & ONNX

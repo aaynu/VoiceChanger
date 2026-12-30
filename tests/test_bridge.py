@@ -2396,6 +2396,37 @@ def test_path_test(bridge, fake_sd, seed):
     assert bridge.last("path_test_state") == {"running": False}
 
 
+def test_the_path_test_looks_for_a_microphone_plugged_in_since(isolated_home, fake_sd, qapp):
+    """It tested another microphone in place of the chosen one, without a word, and said that everything works; one plugged
+    in after the start was not seen until Rescan."""
+    settings = appdata.qsettings()
+    settings.setValue("devices/input", "Headset Microphone (USB Headset) [Windows WASAPI]")
+    settings.sync()
+    used = []
+    real_rec = fake_sd.rec
+    fake_sd.rec = lambda *a, device=None, **k: used.append(device) or real_rec(*a, device=device, **k)
+    fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+    fake_sd.playrec_fn = lambda sent: sent * 0.9
+    fake_sd.devices[5]["max_input_channels"] = 0
+    b = Bridge()
+    title = "Your microphone isn't connected"
+    try:
+        for i in range(3):
+            b.call("run_path_test")
+            b.wait("path_test_finished", count=2 * i + 1, timeout=20)
+            told = [n for n in b.notes("warning") if n["title"] == title]
+            assert len(told) == i + 1 and "uses Microphone (Realtek Audio) instead of Headset" in told[-1]["text"]
+            fake_sd.devices[5]["max_input_channels"] = 1  # plugged in
+            b.call("run_path_test")
+            result = b.wait("path_test_finished", count=2 * i + 2, timeout=20)
+            assert result["passed"] and used[-2:] == [0, 5] and result["heard_on"] == "CABLE Output"
+            assert len([n for n in b.notes("warning") if n["title"] == title]) == i + 1
+            fake_sd.devices[5]["max_input_channels"] = 0
+            b.call("rescan_devices")
+    finally:
+        b.close()
+
+
 def test_the_path_test_says_when_the_cable_was_not_checked(bridge, fake_sd):
     """With the speakers as the output, everything that was tested passed, and nothing on the game's side was tested."""
     fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)

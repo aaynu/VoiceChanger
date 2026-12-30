@@ -894,6 +894,65 @@ def test_audio_path_test(fake_sd, seed):
     assert abs(ms - delay / 48) < 2
 
 
+CABLES = {
+    "CABLE Input (VB-Audio Virtual Cable)": "CABLE Output (VB-Audio Virtual Cable)",
+    "CABLE In 16ch (VB-Audio Virtual Cable)": "CABLE Output (VB-Audio Virtual Cable)",
+    "CABLE-A Input (VB-Audio Cable A)": "CABLE-A Output (VB-Audio Cable A)",
+    "CABLE-B Input (VB-Audio Cable B)": "CABLE-B Output (VB-Audio Cable B)",
+    "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)": "Hi-Fi Cable Output (VB-Audio Hi-Fi Cable)",
+    "To the game (VB-Audio Virtual Cable)": "CABLE Output (VB-Audio Virtual Cable)",  # renamed in Windows
+}
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_the_path_test_listens_to_the_other_end_of_the_same_cable(fake_sd, seed):
+    """Every cable of VB-Audio's was listened to on "CABLE Output": with VB-CABLE A+B the test failed on a setup that
+    worked, and with both installed it recorded the wrong one."""
+    rng = np.random.default_rng(seed)
+    name = list(CABLES)[seed % len(CABLES)]
+    ends = sorted(set(CABLES.values()))
+    rng.shuffle(ends)
+    fake_sd.devices[CABLE_IN]["name"] = name
+    fake_sd.devices[CABLE_OUT]["name"] = "Stereo Mix (Realtek Audio)"
+    first = len(fake_sd.devices)
+    fake_sd.devices += [{"name": end, "hostapi": 0, "max_input_channels": 2, "max_output_channels": 0} for end in ends]
+    heard = []
+
+    def playrec(data, device=None, **kwargs):
+        heard.append(fake_sd.devices[device[0]]["name"])
+        return np.asarray(data)[:, :1] * 0.9
+
+    fake_sd.playrec = playrec
+    fake_sd.rec_result = mic_take(0.3)
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
+    assert passed and heard == [CABLES[name]], lines
+    assert f"reached '{CABLES[name].split(' (')[0]}'" in lines[-1]
+    fake_sd.devices[first + ends.index(CABLES[name])]["max_input_channels"] = 0  # that end switched off in Windows
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
+    assert not passed and "could not find" in lines[-1] and name in lines[-1] and len(heard) == 1  # and no other in its place
+
+
+def test_the_path_test_does_not_call_voicemeeter_a_mistake(fake_sd):
+    fake_sd.devices[CABLE_IN]["name"] = "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"
+    fake_sd.rec_result = mic_take(0.3)
+    passed, lines = eng.run_audio_path_test(MIC, CABLE_IN, eng.VoiceParameters())
+    assert passed and lines[-1].startswith("[SKIP]") and "VoiceMeeter output" in lines[-1] and "not VB-CABLE" not in lines[-1]
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_any_virtual_cable_is_found_as_the_output(seed):
+    """With only CABLE-A or VoiceMeeter installed the output was the speakers."""
+    rng = np.random.default_rng(seed)
+    order = ["CABLE Input (VB-Audio Virtual Cable)", "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)",
+             "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"]
+    outputs = ["Speakers (Realtek Audio)", "Headphones (USB)", "Speakers (Virtual Desktop Audio)"] + order[seed % 4:]
+    rng.shuffle(outputs)
+    entries = [(i, f"{name} [Windows WASAPI]") for i, name in enumerate(outputs)]
+    speakers = outputs.index("Speakers (Realtek Audio)")
+    _, out, mon = eng.pick_device_targets(eng.AppConfig(), [(9, "Mic")], entries, 9, speakers)
+    assert out == (outputs.index(order[seed % 4]) if seed % 4 < 3 else 0) and (mon == speakers or out == speakers)
+
+
 def test_the_path_test_times_the_dsp_as_the_engine_runs_it(fake_sd, monkeypatch):
     """Before the first Start other threads could keep the GIL for 5 ms at a time, and an ordinary thread also waits for
     a game on its CPU: the path test measured those, not the DSP, and announced crackling on a PC with none."""

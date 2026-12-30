@@ -25,6 +25,7 @@ from qfluentwidgets import (
 )
 
 import winintegration as wi
+from views.devices_view import VOICEMEETER_RESULT
 from views.dialogs import FastMessageBox
 from views.widgets import ElidedComboBox, muted
 
@@ -265,13 +266,17 @@ class FirstRunDialog(FastMessageBox):
         self._update_test_enabled()
 
     def _test_finished(self, data: dict) -> None:
+        if data.get("passed") and data.get("voicemeeter"):
+            self._show_test_result(VOICEMEETER_RESULT, "ok")
+            return
         if data.get("passed") and not data.get("cable_checked"):
             self._show_test_result("Your microphone and the effects work, but the output device is not VB-CABLE, so VALORANT "
                                    "would not hear you. Pick CABLE Input as the output on the Devices page, then test again.",
                                    "warn")
             return
         if data.get("passed"):
-            self._show_test_result("Passed: your voice reaches CABLE Output, which is what VALORANT listens to.", "ok")
+            heard_on = data.get("heard_on") or "CABLE Output"
+            self._show_test_result(f"Passed: your voice reaches {heard_on}, which is what VALORANT listens to.", "ok")
             return
         failed = next((s for s in data.get("steps", []) if s.get("status") == "fail"), None)
         why = f"{failed['stage']}: {failed['text']}" if failed and failed.get("stage") else (failed or {}).get("text", "")

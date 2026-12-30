@@ -1077,6 +1077,34 @@ def test_the_setup_leaves_a_microphone_that_is_waited_for_alone(window):
         dialog.deleteLater()
 
 
+@pytest.mark.parametrize("name, end", [("CABLE-A Input (VB-Audio Cable A)", "CABLE-A Output (VB-Audio Cable A)"),
+                                       ("VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)", "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)")])
+def test_the_setup_names_the_cable_that_was_tested(isolated_home, fake_sd, qapp, monkeypatch, name, end):
+    """"Your voice reaches CABLE Output" with CABLE-A in use, and with VoiceMeeter that VALORANT would not hear a thing."""
+    import firstrun
+
+    fake_sd.devices[2]["name"], fake_sd.devices[3]["name"] = name, end
+    fake_sd.rec_result = (0.2 * np.sin(2 * np.pi * 300 * np.arange(96000) / 48000)).astype(np.float32)
+    fake_sd.playrec_fn = lambda sent: sent * 0.9
+    window = build_window()
+    toasts = []
+    monkeypatch.setattr(window.toasts, "show", lambda level, title, text, ms: toasts.append((level, title)))
+    dialog = firstrun.FirstRunDialog(window)
+    try:
+        assert pump(lambda: name in window.devicesView.outputCombo.full_text())
+        dialog.testButton.click()
+        assert pump(lambda: toasts, timeout=20)
+        top = window.devicesView.resultsLayout.itemAt(0).widget()
+        if "CABLE-A" in name:
+            assert "your voice reaches CABLE-A Output," in dialog.testText.text() and toasts == [("success", "Audio path test passed")]
+        else:
+            assert "VoiceMeeter decides" in dialog.testText.text() and "VoiceMeeter decides" in top.content
+            assert toasts == [("info", "Audio path test passed up to VoiceMeeter")]
+    finally:
+        dialog.close()
+        close_window(window)
+
+
 def test_a_path_test_without_the_cable_never_says_valorant_hears_you(window, fake_sd, monkeypatch):
     """The output was the speakers: the setup said "Passed: your voice reaches CABLE Output, which is what VALORANT
     listens to", the Devices page and a green toast agreed, and in the match nobody heard a word."""

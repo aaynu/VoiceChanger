@@ -23,6 +23,8 @@ from styles import GAP, GAP_SM
 from .widgets import Card, ElidedComboBox, GroupCard, PageBase, PageSlider, PlainInfoBar, muted, set_switch
 
 CABLE_NOT_CHECKED = "Audio path test: the cable was not checked"
+VOICEMEETER_RESULT = ("Your microphone and the effects work. From here VoiceMeeter decides where your voice goes: in VALORANT, "
+                      "pick the VoiceMeeter output that you send it to as the input device.")
 STAGE_TITLES = {"Mic": "Microphone", "DSP": "Voice effects", "Cable": "Virtual cable"}
 STEP_ICONS = {
     "pass": InfoBarIcon.SUCCESS,
@@ -256,6 +258,8 @@ class DevicesView(PageBase):
         self._clear_results()
         if not data["passed"]:
             verdict = (InfoBarIcon.ERROR, "Audio path test failed", "Fix the highlighted step, then run the test again.")
+        elif data.get("voicemeeter"):
+            verdict = (InfoBarIcon.SUCCESS, "Audio path test passed up to VoiceMeeter", VOICEMEETER_RESULT)
         elif not data["cable_checked"]:
             verdict = (InfoBarIcon.WARNING, CABLE_NOT_CHECKED,
                        "Your microphone and the effects work. VALORANT only hears you through a virtual cable.")

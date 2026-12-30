@@ -4521,6 +4521,31 @@ def _take_finished(seconds: float) -> bool:
     return False
 
 
+def _cable_other_end(out_info: Dict) -> Optional[Dict]:
+    """The recording device a game listens to, for a virtual cable's playback device: the one with the same name and
+    "Output" for "Input", or of the same driver (the name in brackets; the player may have renamed the device itself).
+    VB-Audio's further cables are named "CABLE-A Input (VB-Audio Cable A)" and "Hi-Fi Cable Input (...)": looked for by
+    "CABLE Output" alone, their other end was not found, or VB-CABLE's own was listened to, and a working setup failed."""
+    recorders = [
+        {**dev, "index": idx} for idx, dev in enumerate(sd.query_devices())
+        if dev["max_input_channels"] > 0 and dev["hostapi"] == out_info["hostapi"]
+    ]
+
+    def parts(name: str) -> Tuple[str, str]:
+        name, _, driver = name.strip().upper().partition("(")
+        return name.strip(), driver.rstrip(") ")
+
+    name, driver = parts(out_info["name"])
+    wanted = re.sub(r"\bINPUT\b", "OUTPUT", name)
+    tests = [lambda n, d: n == wanted and d == driver, lambda n, d: n == wanted and wanted != name,
+             lambda n, d: bool(driver) and d == driver and "CABLE" in d]
+    for same in tests:
+        for dev in recorders:
+            if same(*parts(dev["name"])):
+                return dev
+    return None
+
+
 def run_audio_path_test(
     in_idx: int,
     out_idx: int,
@@ -4532,8 +4557,8 @@ def run_audio_path_test(
     Verifies the full routing chain on real hardware, one stage at a time:
       1. Records 2 s from the selected mic and checks that it picks up sound.
       2. Runs that recording through the DSP chain and checks output and block timing.
-      3. If the output is VB-CABLE, plays a 1 kHz tone into "CABLE Input" while recording
-         "CABLE Output" (what Valorant hears) and checks that the tone arrives.
+      3. If the output is VB-CABLE (or another of VB-Audio's cables), plays a 1 kHz tone into "CABLE Input" while
+         recording "CABLE Output" (what Valorant hears) and checks that the tone arrives.
     Must not run while the audio engine holds the devices.
     """
     if not SOUNDDEVICE_AVAILABLE:
@@ -4641,24 +4666,24 @@ def run_audio_path_test(
 
     # 3. VB-CABLE loopback (what the game actually receives)
     out_info = sd.query_devices(out_idx)
+    if "VOICEMEETER" in out_info["name"].upper():
+        lines.append(
+            f"[SKIP] Cable: output '{out_info['name']}' is part of VoiceMeeter, which decides where your voice goes from "
+            "there. In the game, pick the VoiceMeeter output that you send it to as the microphone."
+        )
+        return passed, lines
     if "CABLE" not in out_info["name"].upper():
         lines.append(
             f"[SKIP] Cable: output '{out_info['name']}' is not VB-CABLE, so the game-side check was skipped."
         )
         return passed, lines
 
-    cable_rec_idx = None
-    for idx, dev in enumerate(sd.query_devices()):
-        if (
-            dev["max_input_channels"] > 0
-            and dev["hostapi"] == out_info["hostapi"]
-            and "CABLE OUTPUT" in dev["name"].upper()
-        ):
-            cable_rec_idx = idx
-            break
-    if cable_rec_idx is None:
-        lines.append("[FAIL] Cable: could not find the 'CABLE Output' recording device.")
+    listener = _cable_other_end(out_info)
+    if listener is None:
+        lines.append(f"[FAIL] Cable: could not find the recording device that belongs to '{out_info['name']}' (for CABLE "
+                     "Input it is CABLE Output). Turn it on in Windows' Sound settings, under More sound settings, Recording.")
         return False, lines
+    cable_rec_idx, heard_on = listener["index"], listener["name"].partition("(")[0].strip()
 
     lead = int(0.25 * sample_rate)
     t = np.arange(int(1.5 * sample_rate), dtype=np.float32) / sample_rate
@@ -4680,7 +4705,7 @@ def run_audio_path_test(
 
     onset = np.flatnonzero(np.abs(captured) > 0.025)
     if onset.size == 0:
-        lines.append("[FAIL] Cable: nothing arrived on 'CABLE Output'. Check that VB-CABLE is enabled in Windows.")
+        lines.append(f"[FAIL] Cable: nothing arrived on '{heard_on}'. Check that the cable is enabled in Windows.")
         return False, lines
 
     segment = captured[onset[0] : onset[0] + sample_rate // 2]
@@ -4693,7 +4718,7 @@ def run_audio_path_test(
         lines.append(f"[FAIL] Cable: signal arrived but is distorted (strongest tone at {peak_hz:.0f} Hz).")
     else:
         lines.append(
-            f"[PASS] Cable: test tone reached 'CABLE Output' at {level_db:.1f} dBFS, "
+            f"[PASS] Cable: test tone reached '{heard_on}' at {level_db:.1f} dBFS, "
             f"about {max(latency_ms, 0.0):.0f} ms after it was sent."
         )
     return passed, lines
@@ -5201,7 +5226,10 @@ def pick_device_targets(
     if in_target is None:
         in_target = next((i for i, (_, label) in enumerate(inputs) if "CABLE" not in label.upper()), 0)
 
-    cable_idx = next((i for i, (_, label) in enumerate(outputs) if "CABLE INPUT" in label.upper()), None)
+    # VB-CABLE, else another of VB-Audio's cables ("CABLE-A Input", "Hi-Fi Cable Input"), else VoiceMeeter: with only one
+    # of those installed the output was the speakers, and the player was told to get a virtual cable
+    cable_idx = next((i for pattern in (r"^CABLE INPUT\b", r"\bCABLE.* INPUT\b", r"\bVOICEMEETER.* INPUT\b")
+                      for i, (_, label) in enumerate(outputs) if re.search(pattern, label.upper())), None)
     out_target = _find_device(config.output_device_name, outputs, twins)
     if out_target is None:
         out_target = cable_idx if cable_idx is not None else 0
