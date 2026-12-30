@@ -1779,6 +1779,32 @@ def test_a_high_voice_is_no_later_than_it_has_to_be(semitones, at_most_ms, block
     assert np.mean(delays) < at_most_ms - (block < 256) and min(recorded) >= shifter.REF_LEN and len(recorded) > 8
 
 
+@pytest.mark.parametrize("block", [64, 128, 256, 512])
+@pytest.mark.parametrize("semitones", [-2.0, -4.2, -7.0])
+def test_a_deep_voice_is_later_only_for_a_low_speaker(semitones, block):
+    """The head always waited until the longest pitch period there is (46 Hz) fitted into its jump: every voice was 20 ms
+    late, 4 to 5 ms more than one from ~80 Hz up needs. A lower one keeps the room, and all of them jump in phase."""
+    late = {}
+    for freq in (62.0, 100.0, 120.0, 160.0, 220.0):
+        shifter = eng.CubicPeriodLockedPitchShifter(SR)
+        find, match, delays = shifter._find_period_locked_delay, [], []
+
+        def spy(w, search_dir, shifter=shifter, find=find, match=match):
+            delay = find(w, search_dir)
+            match.append(shifter._splice_corr)
+            return delay
+
+        shifter._find_period_locked_delay = spy
+        y = spoken(freq, 2.5, seed=int(freq))
+        for i in range(0, len(y) - block + 1, block):
+            shifter.process_into(y[i : i + block], semitones)
+            if i > SR:
+                delays.append(shifter.delay_a / 48.0)
+        late[freq] = np.mean(delays)
+        assert min(match[2:]) > 0.9 and len(match) > 6, (freq, min(match[2:]))
+    assert max(late[f] for f in (100.0, 120.0, 160.0, 220.0)) < 18.0 and late[62.0] < 21.0, late
+
+
 def chain_output(x, name, block=256):
     """What a preset makes of ``x`` with everything but the shift, the formants and the consonants off."""
     p = eng.VoiceParameters(**{**asdict(eng.TACTICAL_PRESETS[name]), "reverb_mix": 0.0, "drive_db": 0.0, "ring_mod_mix": 0.0,

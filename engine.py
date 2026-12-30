@@ -707,6 +707,10 @@ class CubicPeriodLockedPitchShifter:
     # 1300 / 330 took ~8.5 and ~3.4 ms off that with the same splices (same jumps, same rate, the same in-phase match on
     # speech), now that a splice can only pick a jump that lands inside [SPLICE_MIN, SPLICE_MAX].
     UPPER_BOUND = 1300.0
+    # That is for the lowest voices, whose period (up to 750 samples) has to fit into the jump. For the others the delay only
+    # has to hold the shortest of their last jumps, one pitch period or a few, twice: 1000 is enough from ~100 Hz up, 5 ms
+    # less.
+    UPPER_LEAST = 1000.0
     # Pitch up, the bound is as low as the head allows. It moves on by |rate| * n between two looks at it and must still be
     # behind the voice when the crossfade ends, and the REF_LEN samples it is about to read, which the search compares
     # with, must have been recorded. A fixed 330 left 1.5 to 4 ms unused with every preset.
@@ -730,6 +734,7 @@ class CubicPeriodLockedPitchShifter:
         self.delay_b: float = 1024.0
         self.xfade_pos: int = self.XFADE_LEN
         self.upper_bound: float = self.UPPER_BOUND + 20.0
+        self._jump_least: float = 0.5 * self.UPPER_BOUND  # pitch down: the shortest of the last jumps in the voice
         self.lower_bound: float = 330.0            # set for every piece (see LOWER_JITTER)
         self._lower_extra: float = 0.5 * self.LOWER_JITTER
         self._jitter_state: int = 0x5DEECE66D
@@ -1067,7 +1072,10 @@ class CubicPeriodLockedPitchShifter:
             ):
                 self.delay_b = self._find_period_locked_delay(w, search_dir=-1)
                 self.xfade_pos = 0
-                self.upper_bound = self.UPPER_BOUND + self._next_bound_jitter()
+                if self._splice_corr > 0.7:  # (in the voice; between words a jump says nothing about its pitch)
+                    self._jump_least = min(self.delay_a - self.delay_b, 1.1 * self._jump_least)
+                self.upper_bound = self._next_bound_jitter() + min(
+                    max(2.05 * self._jump_least + 60.0, self.UPPER_LEAST), self.UPPER_BOUND)
             elif rate < 0.0 and (ahead < self.lower_bound or self._burst_needs_delay(head, rate, ahead)):
                 self.delay_b = self._find_period_locked_delay(w, search_dir=1)
                 self.xfade_pos = 0
