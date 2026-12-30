@@ -52,6 +52,9 @@ DROPOUTS_HEARD = 12            # map being loaded makes several at once, and is 
 DROPOUT_SECONDS = 8
 GATE_LOOK_MS = 100             # how often the noise gate is looked at after a start, until enough of the voice was heard:
 GATE_LOOKS = 40                # that often a vowel was there (6 to 8 s of talking)
+FIT_LOOK_MS = 50               # Fit to my voice: how often it looks at the pitch,
+FIT_LOOKS = 40                 # until it has heard this many vowels (3 to 5 s of talking),
+FIT_WAIT_S = 20.0              # or for this long
 EFFECTS_DEAD_S = 0.5           # the voice effects failed on every block for that long: they do not recover by themselves
 EFFECTS_RENEW_S = 60.0         # failing again this soon after a renewal: that did not help
 AUDIO_LOST_AFTER_S = 3.0       # that long without a callback (normally one every ~5 ms): the device is gone
@@ -119,6 +122,8 @@ VOICE_PRESET_KEY = "voice/preset"
 VOICE_PARAMS_KEY = "voice/params"
 # The noise gate the player set by hand: it belongs to their mic and room, so every built-in preset plays with it
 VOICE_GATE_KEY = "voice/noise_gate"
+# The pitch the player talks at (Hz), measured by Fit to my voice: every built-in voice that aims at a pitch is fitted to it
+VOICE_PITCH_KEY = "voice/own_pitch_hz"
 
 # Whether the player left the audio engine running: the next launch starts it again (see _resume_engine). Only Start
 # and Stop change it; quitting, signing out and a device that stops responding leave it as it was.
@@ -198,6 +203,7 @@ class EngineBridge(QObject):
     presets_changed = pyqtSignal(object)  # {"presets": [tile data], "custom_names": [str]}: built-ins, then the player's own
     preset_changed = pyqtSignal(str)      # active preset name
     params_changed = pyqtSignal(object)   # {voice parameter: value}
+    fit_state = pyqtSignal(object)        # {"running": bool, "heard": 0..1}: Fit to my voice listens to the player
     flags_changed = pyqtSignal(object)    # {bypass_effects, mic_muted, hear_myself, enable_onnx, monitor_volume}
     devices_changed = pyqtSignal(object)  # {"inputs": [(id, label)], "outputs": [...], "selected": {role: id}, ...}
     engine_state_changed = pyqtSignal(object)  # {"state": stopped|starting|running|error, "text": str, ...}
@@ -295,6 +301,10 @@ class EngineBridge(QObject):
         self._seen_outputs: List[str] = []  # the outputs at the last start
         self._auto_monitor = ""  # the headphones Hear Myself uses because Windows does, not because they were picked
         self._own_gate: Optional[float] = None  # the noise gate set by hand, for every built-in preset (dBFS)
+        self._own_pitch: Optional[float] = None  # what the player talks at (Hz), see fit_voice
+        self._fit_timer: Optional[QTimer] = None
+        self._fit_heard: List[float] = []
+        self._fit_until = 0.0
         self._voice_timer: Optional[QTimer] = None
 
     # ======================================================================================================
@@ -357,6 +367,9 @@ class EngineBridge(QObject):
         self._gate_timer = QTimer(self)
         self._gate_timer.setInterval(GATE_LOOK_MS)
         self._gate_timer.timeout.connect(self._look_at_gate)
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setInterval(FIT_LOOK_MS)
+        self._fit_timer.timeout.connect(self._listen_for_pitch)
         self._hk_retry = QTimer(self)
         self._hk_retry.setInterval(HOTKEY_RETRY_INTERVAL_MS)
         self._hk_retry.timeout.connect(self._retry_hotkeys)
@@ -402,7 +415,7 @@ class EngineBridge(QObject):
         if self._pending or (self._voice_timer is not None and self._voice_timer.isActive()):
             self._remember_voice()  # the last slider moves, still waiting for their flush or for the save delay
         for timer in (self._flush_timer, self._telemetry_timer, self._hk_watchdog, self._audio_watchdog, self._hk_retry,
-                      self._voice_timer, self._gate_timer):
+                      self._voice_timer, self._gate_timer, self._fit_timer):
             if timer is not None:
                 timer.stop()
         if self._hotkeys is not None:
@@ -562,6 +575,9 @@ class EngineBridge(QObject):
                 cfg.current_params = eng._profile_params(raw)  # every number checked and clamped like a profile's
                 cfg.current_params.name = preset
                 self._voice_restored = True
+        pitch = _remembered_value(settings.value(VOICE_PITCH_KEY), float)
+        if pitch is not None and 60.0 <= pitch <= 450.0:
+            self._own_pitch = pitch
         gate = _remembered_value(settings.value(VOICE_GATE_KEY), float)
         if gate is not None and math.isfinite(gate):
             lo, hi = eng.PARAM_RANGES["gate_threshold_db"]
@@ -586,6 +602,10 @@ class EngineBridge(QObject):
             self._settings.remove(VOICE_GATE_KEY)
         else:
             self._settings.setValue(VOICE_GATE_KEY, self._own_gate)
+        if self._own_pitch is None:
+            self._settings.remove(VOICE_PITCH_KEY)
+        else:
+            self._settings.setValue(VOICE_PITCH_KEY, self._own_pitch)
 
     def _adopt_gate(self) -> None:
         """The voice came with its sliders (a profile): a gate that is not the built-in preset's own was set by hand."""
@@ -1443,6 +1463,9 @@ class EngineBridge(QObject):
             # The gate was tuned to the player's mic and room (a loud keyboard, a fan): every preset hotkey put it back
             # to the preset's own, mid-match, and the noise went through again. A saved preset has its own on purpose.
             params.gate_threshold_db = self._own_gate
+        if self._own_pitch is not None and name in eng.TACTICAL_PRESETS:
+            fitted = eng.fitted_pitch(params, self._own_pitch)
+            params.pitch_semitones = params.pitch_semitones if fitted is None else fitted
         self._pending.clear()
         cfg = self.config
         cfg.active_preset = name
@@ -1458,8 +1481,73 @@ class EngineBridge(QObject):
             self._notify("info", "Nothing to reset to", "The active preset is no longer available. Pick another one.")
             return
         if self.config.active_preset in eng.TACTICAL_PRESETS:  # (a saved preset has its own gate: nothing to do with it)
-            self._own_gate = None
+            self._own_gate = self._own_pitch = None
         self.apply_preset(self.config.active_preset)
+
+    @pyqtSlot()
+    def fit_voice(self) -> None:
+        """Fit to my voice: listens to the player talk for a few seconds and shifts them to where the voice they picked
+        sounds natural (see eng.fitted_pitch), now and whenever they pick one of the built-in voices. Pressed again while
+        it listens, it stops."""
+        if self._fit_timer.isActive():
+            self._end_fit()
+            return
+        cfg = self.config
+        name = cfg.active_preset.partition(" (")[0]
+        if cfg.enable_onnx:
+            why = ("Switch the AI voice off first", "The AI voice has a pitch of its own. This fits the preset voices.")
+        elif eng.fitted_pitch(cfg.current_params, 120.0) is None:
+            why = ("This voice needs no fitting", f"{name} does not aim at a pitch. Pick one of the female voices or Deep Shadow first.")
+        elif not self.engine.is_running:
+            why = ("Start the audio engine first", "V-COMMS listens to you talk for a few seconds, then sets the pitch.")
+        elif cfg.mic_muted:
+            why = ("Your microphone is muted", "Unmute it, then press Fit to my voice again and talk for a few seconds.")
+        else:
+            self._fit_heard = []
+            self._fit_until = time.monotonic() + FIT_WAIT_S
+            self._fit_timer.start()
+            self.fit_state.emit({"running": True, "heard": 0.0})
+            return
+        self._notify("info", *why)
+
+    def _end_fit(self) -> None:
+        self._fit_timer.stop()
+        self.fit_state.emit({"running": False, "heard": 0.0})
+
+    @pyqtSlot()
+    def _listen_for_pitch(self) -> None:
+        engine = self.engine
+        if engine is None or not engine.is_running or self.config.enable_onnx:
+            self._end_fit()
+            return
+        _level, hz, is_open = engine.voice_at_the_gate(0.0)
+        if hz and is_open and not self.config.mic_muted:
+            self._fit_heard.append(hz)
+            self.fit_state.emit({"running": True, "heard": len(self._fit_heard) / FIT_LOOKS})
+        if len(self._fit_heard) >= FIT_LOOKS:
+            self._end_fit()
+            self._use_own_pitch(sorted(self._fit_heard)[len(self._fit_heard) // 2])
+        elif time.monotonic() > self._fit_until:
+            self._end_fit()
+            self._notify("warning", "Didn't hear enough of you",
+                         "Press Fit to my voice and talk for a few seconds, the way you talk in a match.")
+
+    def _use_own_pitch(self, hz: float) -> None:
+        cfg = self.config
+        fitted = eng.fitted_pitch(cfg.current_params, hz)
+        if fitted is None:  # (another voice was picked meanwhile)
+            self._notify("info", "This voice needs no fitting", "Pick one of the female voices or Deep Shadow, then try again.")
+            return
+        self._own_pitch = hz
+        self.set_param("pitch_semitones", fitted)
+        self._flush_params()
+        self._remember_voice()
+        self.params_changed.emit(self._params_payload())
+        applog.get_logger().info("The pitch was fitted to the player's voice: %+.1f semitones", fitted)
+        self._notify("success", "Fitted to your voice",
+                     f"You talk at about {hz:.0f} Hz. {cfg.active_preset.partition(' (')[0]} now plays you at about "
+                     f"{hz * 2.0 ** (fitted / 12.0):.0f} Hz ({fitted:+.1f} semitones). The other voices follow when you pick "
+                     "them. Reset to preset undoes it.")
 
     @pyqtSlot(str, float)
     def set_param(self, name: str, value: float) -> None:
@@ -1826,7 +1914,7 @@ class EngineBridge(QObject):
             if f.name != "current_params":
                 setattr(cfg, f.name, getattr(defaults, f.name))
         cfg.current_params = eng.preset_parameters(cfg.active_preset)
-        self._own_gate = None
+        self._own_gate = self._own_pitch = None
         self.engine.dsp.update_parameters(cfg.current_params)
         self.engine.let_the_ai_voice_fade()  # (its switch is off by now; its model gone at once cut it off mid-word)
         self.engine.dsp.onnx_streamer.unload()

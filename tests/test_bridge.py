@@ -25,7 +25,7 @@ from conftest import ITERATIONS, SEEDS
 SIGNALS = ["ready", "catalog_ready", "presets_changed", "preset_changed", "params_changed", "flags_changed",
            "devices_changed", "engine_state_changed", "status_updated", "path_test_state", "path_test_finished",
            "onnx_changed", "hubert_download_requested", "profile_changed", "hotkeys_changed", "hotkey_capture_ready",
-           "notify", "report_ready", "report_finished"]
+           "notify", "report_ready", "report_finished", "fit_state"]
 
 
 def pump(until=None, timeout=5.0):
@@ -499,6 +499,133 @@ def test_a_voice_that_stays_under_the_noise_gate_is_told(isolated_home, fake_sd,
         b.call("toggle_engine")
         start()
         assert len(gate_by_hand(b, talking(16.0, -62.0, rng))) == 2
+    finally:
+        b.close()
+
+
+FEMALE = [name for name in eng.TACTICAL_PRESETS if name.startswith("Female")]
+
+
+@pytest.fixture
+def fit_by_hand(watched_by_hand, monkeypatch):
+    import engine_bridge
+
+    monkeypatch.setattr(engine_bridge, "FIT_LOOK_MS", 10_000_000, raising=False)
+
+    def talk(b, sound):
+        """Plays this into the microphone while Fit to my voice listens, 20 looks a second."""
+        stream = [s for s in b.sd.streams if s.kind == "duplex"][-1]
+        for n, i in enumerate(range(0, len(sound) - 255, 256)):
+            stream.run_block(np.repeat(sound[i : i + 256, None], stream.kwargs["channels"][0], axis=1))
+            if n % 9 == 8:
+                QMetaObject.invokeMethod(b.obj, "_listen_for_pitch", Qt.ConnectionType.BlockingQueuedConnection)
+                if not b.obj._fit_timer.isActive():
+                    break
+        pump(timeout=0.05)
+
+    return talk
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_the_voices_are_fitted_to_the_players_own_pitch(isolated_home, fake_sd, qapp, fit_by_hand, seed):
+    """The female voices went up by the same step for everybody: a man who talks at 80 Hz came out at 109 Hz on Female
+    Natural, a man's voice with a woman's formants."""
+    rng = np.random.default_rng(seed)
+    hz = float(rng.uniform(80.0, 220.0))
+    t = np.arange(48000 * 8) / 48000
+    glide = 2 ** (0.05 * np.sin(2 * np.pi * rng.uniform(0.4, 0.9) * t))
+    phase = 2 * np.pi * np.cumsum(hz * glide) / 48000
+    x = sum(np.sin(k * phase + rng.uniform(0, 6)) / k for k in range(1, 16))
+    x *= np.clip(1.5 * np.sin(np.pi * 2.5 * t) ** 2 - 0.3, 0.0, 1.0) * 0.05
+    x = (x + 1e-4 * rng.standard_normal(len(t))).astype(np.float32)
+    first = str(rng.choice(FEMALE))
+    b = Bridge()
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        b.call("apply_preset", first)
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        b.call("fit_voice")
+        assert b.wait("fit_state") == {"running": True, "heard": 0.0}
+        fit_by_hand(b, x)
+        assert "You talk at about" in b.wait("notify", where=lambda n: n["title"] == "Fitted to your voice")["text"]
+        assert b.last("fit_state")["running"] is False
+        assert abs(12 * np.log2(b.obj._own_pitch / hz)) < 0.6
+
+        def lands_at():
+            return hz * 2 ** (b.obj.engine.dsp._snapshot.params.pitch_semitones / 12)
+
+        aims = {"Female Natural (Clear)": 200, "Female Bright (Young)": 220, "Female Husky (Low)": 175, "Female Cute (Airy)": 240}
+        for name in [first, *FEMALE]:  # the one it was fitted on, and the others once picked
+            if name != b.obj.config.active_preset:
+                b.call("apply_preset", name)
+                assert pump(lambda: b.last("preset_changed") == name)
+                pump(timeout=0.02)
+            reach = float(np.clip(aims[name], hz * 2 ** (2 / 12), hz * 2))  # (2 to 12 semitones up)
+            assert abs(12 * np.log2(lands_at() / reach)) < 0.7, (name, hz, lands_at())
+            assert b.last("params_changed")["pitch_semitones"] == b.obj.config.current_params.pitch_semitones
+        b.call("apply_preset", "Tactical Comms (Radio)")  # aims at no pitch
+        b.wait("preset_changed", where=lambda v: v.startswith("Tactical"))
+        assert b.obj.config.current_params.pitch_semitones == 0.0
+        b.call("apply_preset", "Female Cute (Airy)")
+        fitted = b.obj._own_pitch
+    finally:
+        b.close()
+    b = Bridge()  # the next launch
+    b.sd = fake_sd
+    try:
+        b.wait("ready")
+        assert b.obj._own_pitch == pytest.approx(fitted)
+        b.call("reset_to_preset")
+        b.wait("preset_changed", count=2)
+        assert b.obj.config.current_params.pitch_semitones == 8.0 and b.obj._own_pitch is None
+        b.call("apply_preset", "Female Natural (Clear)")
+        b.wait("preset_changed", where=lambda v: v == "Female Natural (Clear)")
+        assert b.obj.config.current_params.pitch_semitones == 5.5
+    finally:
+        b.close()
+
+
+def test_fit_to_my_voice_says_what_it_needs(isolated_home, fake_sd, qapp, fit_by_hand, monkeypatch):
+    import engine_bridge
+
+    b = Bridge()
+    b.sd = fake_sd
+    silence = np.zeros(48000, np.float32)
+    try:
+        b.wait("ready")
+        b.call("apply_preset", "Cybernetic Agent (KAY/O)")
+        b.call("fit_voice")
+        assert "KAY" not in b.wait("notify", where=lambda n: n["title"] == "This voice needs no fitting")["text"].split("Pick")[1]
+        b.call("apply_preset", "Deep Shadow (Omen)")
+        b.call("fit_voice")
+        b.wait("notify", where=lambda n: n["title"] == "Start the audio engine first")
+        b.call("toggle_engine")
+        assert pump(lambda: b.obj.engine.is_running)
+        b.call("set_flag", "mic_muted", True)
+        b.call("fit_voice")
+        b.wait("notify", where=lambda n: n["title"] == "Your microphone is muted")
+        b.call("set_flag", "mic_muted", False)
+        assert b.got["fit_state"] == []
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        b.call("fit_voice")  # pressed again: stops listening
+        assert pump(lambda: not b.obj._fit_timer.isActive()) and b.last("fit_state")["running"] is False
+        monkeypatch.setattr(engine_bridge, "FIT_WAIT_S", 0.05)
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        time.sleep(0.06)
+        fit_by_hand(b, silence)
+        b.wait("notify", where=lambda n: n["title"] == "Didn't hear enough of you")
+        monkeypatch.setattr(engine_bridge, "FIT_WAIT_S", 20.0)
+        b.call("fit_voice")
+        assert pump(lambda: b.obj._fit_timer.isActive())
+        b.call("toggle_engine")  # stopped meanwhile
+        assert pump(lambda: not b.obj.engine.is_running)
+        QMetaObject.invokeMethod(b.obj, "_listen_for_pitch", Qt.ConnectionType.BlockingQueuedConnection)
+        assert not b.obj._fit_timer.isActive() and b.obj._own_pitch is None
+        assert b.obj.config.current_params.pitch_semitones == -4.2
     finally:
         b.close()
 

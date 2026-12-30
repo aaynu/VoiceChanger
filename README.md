@@ -124,6 +124,7 @@ These are the defaults. Change any of them in **Settings > Global hotkeys**: pre
 
 ## Presets, Reset, Performance and Support
 
+* **Fit to my voice** (Voice page): talk for a few seconds and V-COMMS sets the pitch so that the voice you picked lands where it sounds natural (about 200 Hz for Female Natural), whatever pitch you talk at. The other female voices and Deep Shadow follow when you pick them; *Reset to preset* undoes it.
 * **Custom presets:** **Voice > Presets > Save as preset** keeps your current sliders under your own name (up to 24). They sit next to the four built-in voices on the **Live** page, each with a `...` menu to rename, export or delete it; the four hotkeys (`Ctrl + Alt + F1`-`F4` by default) stay on the built-ins. Presets are shared as small `.json` files (*Import preset*): the file is read as plain data, limited to 64 KB, and every value is clamped to its slider's range. They are stored in `custom_presets.json` next to the profile file.
 * **Reset all settings** (Settings > Reset) restores the first-launch effects, switches, devices, buffer size, hotkeys and theme and rewrites the auto-loaded profile. Custom presets are kept unless you tick *Also delete my custom presets*.
 * **Quicker AI voice** (Settings > AI voice conversion): RVC voices are converted 80 ms at a time instead of 160, so they come out about 80 ms sooner, for more work on the graphics card. A PC that cannot keep up goes back to the usual delay by itself.

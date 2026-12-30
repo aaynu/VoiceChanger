@@ -3898,24 +3898,31 @@ class AudioEngineManager:
             return 0.0
         return max(0.0, time.perf_counter() - self._stream_opened_at)
 
-    def voice_at_the_gate(self, above: float) -> Tuple[float, bool, bool]:
-        """What the microphone has just picked up (the last 64 ms): its level, whether that is a voice louder than
-        ``above``, and whether the noise gate is open. A voice repeats at its pitch (70 to 400 Hz); breath, keys and hiss
-        do not. For the bridge, now and then: it reads the band filter's history, which the callback keeps anyway."""
+    def voice_at_the_gate(self, above: float) -> Tuple[float, float, bool]:
+        """What the microphone has just picked up (the last 64 ms): its level, the pitch of the voice in Hz (0 when there is
+        none louder than ``above``), and whether the noise gate is open. A voice repeats at its pitch (70 to 400 Hz); breath,
+        keys and hiss do not. For the bridge, now and then: it reads the band filter's history, which the callback keeps
+        anyway."""
         dsp = self.dsp
         pos, history = dsp._band_hist_pos, dsp._band_hist
         x = np.concatenate((history[pos:], history[:pos]))[-len(_VOICE_WINDOW) :]
         x = (x - x.mean()) * _VOICE_WINDOW
         level, is_open = math.sqrt(float(np.dot(x, x) / np.dot(_VOICE_WINDOW, _VOICE_WINDOW))), dsp._gate_open
         if not level > above:
-            return level, False, is_open
+            return level, 0.0, is_open
         power = np.abs(np.fft.rfft(x, 6144)) ** 2
         hz = self._stream_rate / 6144.0
         power[: int(80.0 / hz)] = 0.0  # (rumble and mains hum, and what lies over the voice's first harmonics)
         power[int(1000.0 / hz) :] = 0.0
         repeats = np.fft.irfft(power) / _VOICE_WINDOW_REPEATS
-        lags = repeats[int(self._stream_rate / 400.0) : int(self._stream_rate / 70.0)]
-        return level, bool(lags.max() > 0.6 * repeats[0] > 0.0), is_open
+        first = int(self._stream_rate / 400.0)
+        lags = repeats[first : int(self._stream_rate / 70.0)]
+        best = float(lags.max())
+        if not best > 0.6 * repeats[0] > 0.0:
+            return level, 0.0, is_open
+        # (it repeats after two and three periods as well: the first peak that is about as high)
+        peaks = np.flatnonzero((lags[1:-1] >= lags[:-2]) & (lags[1:-1] > lags[2:]) & (lags[1:-1] > 0.9 * best))
+        return level, self._stream_rate / (first + (int(peaks[0]) + 1 if len(peaks) else int(lags.argmax()))), is_open
 
     @property
     def has_called_back(self) -> bool:
@@ -5097,6 +5104,21 @@ PROFILE_FILENAME = "tactical_voice_profile.json"  # auto-loaded from the folder 
 def preset_parameters(name: str) -> VoiceParameters:
     """A fresh, independent copy of a tactical preset's parameters."""
     return VoiceParameters(**asdict(TACTICAL_PRESETS[name]))
+
+
+def fitted_pitch(params: VoiceParameters, voice_hz: float) -> Optional[float]:
+    """The shift, in semitones, that takes a player who talks at ``voice_hz`` to where a voice with these formants sounds
+    natural; None for a voice that aims at no pitch (Radio, KAY/O, Pitch Clean). The female voices went up by the same step
+    for everybody: a man who talks at 80 Hz came out at 109 Hz on Female Natural and at 126 Hz on Female Cute, a man's
+    voice with a woman's formants. Women talk at 165 to 255 Hz, around 200 on average. A shift of 12 semitones costs no
+    quality over one of 5.5 (DNSMOS 3.4 for both)."""
+    if params.formant_semitones >= 1.5 and params.pitch_semitones >= 2.0:
+        target, least, most = np.interp(params.formant_semitones, (1.8, 2.4, 3.0, 3.3), (175.0, 200.0, 220.0, 240.0)), 2.0, 12.0
+    elif params.formant_semitones <= -1.5 and params.pitch_semitones <= -2.0:
+        target, least, most = 95.0, -7.0, -2.5
+    else:
+        return None
+    return round(min(max(12.0 * math.log2(float(target) / voice_hz), least), most), 1)
 
 
 def prewarm_filter_designs(sample_rate: int = 48000, extra: Iterable[VoiceParameters] = ()) -> None:

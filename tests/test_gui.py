@@ -522,6 +522,21 @@ def test_waiting_for_a_lost_device_is_shown(window):
     assert window.engineNavItem.text() == "Start engine" and window.engineNavItem.isEnabled()
 
 
+def test_the_fit_button_shows_that_it_listens(window):
+    button = window.voiceView.fitButton
+    assert button.text() == "Fit to my voice"
+    window.bridge.apply_preset("Female Natural (Clear)")
+    window.bridge.toggle_engine()
+    assert pump(lambda: window.bridge.engine.is_running)
+    button.click()
+    assert pump(lambda: button.text() == "Listening… 0%") and "Click to stop" in button.toolTip()
+    window.bridge.fit_state.emit({"running": True, "heard": 0.35})
+    assert pump(lambda: button.text() == "Listening… 35%")
+    button.click()
+    assert pump(lambda: button.text() == "Fit to my voice") and "Talk for a few seconds" in button.toolTip()
+    window.bridge.toggle_engine()
+
+
 def test_the_tray_icon_tells_that_the_voice_is_off(window):
     """A hotkey mutes the microphone or sends the player's own voice (the bypass), on purpose or by a slip of the hand: the
     tray went on saying "live", and the pill on the Live page stayed green."""
